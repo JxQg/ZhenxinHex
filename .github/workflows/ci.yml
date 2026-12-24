@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-backend-linux:
+    name: Backend Check (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (core / lcu / server)
+        run: >
+          cargo clippy
+          -p zhenxin-core
+          -p zhenxin-lcu
+          -p zhenxin-server
+          --all-targets
+          -- -D warnings
+
+      - name: Test (core / lcu / server)
+        run: >
+          cargo test
+          -p zhenxin-core
+          -p zhenxin-lcu
+          -p zhenxin-server
+
+  check-workspace-windows:
+    name: Workspace Check (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test (workspace)
+        run: cargo test --workspace
+
+  docker-smoke:
+    name: Docker Smoke Test (server)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build server image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: crates/zhenxin-server/Dockerfile
+          push: false
+          load: true
+          tags: zhenxinhex-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify health endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name zhenxinhex-smoke \
+            -p 127.0.0.1:8787:8787 \
+            -e MEMBER_TOKEN=ci-member-token \
+            -e ADMIN_TOKEN=ci-admin-token \
+            zhenxinhex-server:ci
+          trap 'docker logs zhenxinhex-smoke || true; docker rm -f zhenxinhex-smoke || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8787/api/health; then
+              echo
+              echo "Health check passed"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Server health endpoint did not respond in time"
+          exit 1

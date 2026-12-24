@@ -1,0 +1,236 @@
+name: Release Build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version, e.g. v0.1.0 (required for manual run)'
+        required: false
+        default: ''
+      notes:
+        description: 'Extra release notes (optional)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  resolve-version:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag_version: ${{ steps.meta.outputs.tag_version }}
+      clean_version: ${{ steps.meta.outputs.clean_version }}
+      image_name: ${{ steps.meta.outputs.image_name }}
+    steps:
+      - name: Parse version and image name
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${{ github.ref_name }}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "::error::Missing version. Push a v* tag or provide the 'version' input."
+            exit 1
+          fi
+          case "$VERSION" in
+            v*) TAG_VERSION="$VERSION" ;;
+            *) TAG_VERSION="v$VERSION" ;;
+          esac
+          CLEAN_VERSION="${TAG_VERSION#v}"
+          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_NAME="ghcr.io/${OWNER_LOWER}/zhenxinhex-server"
+          echo "tag_version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "clean_version=${CLEAN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Tag: ${TAG_VERSION}, Clean: ${CLEAN_VERSION}, Image: ${IMAGE_NAME}"
+
+  build-windows-client:
+    name: Build Windows Client (x86_64)
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Sync workspace version
+        shell: pwsh
+        env:
+          CLEAN_VERSION: ${{ needs.resolve-version.outputs.clean_version }}
+        run: |
+          $content = Get-Content -LiteralPath Cargo.toml -Raw -Encoding UTF8
+          $pattern = '(?ms)(\[workspace\.package\].*?^version\s*=\s*")([^"]+)(")'
+          $updated = [regex]::Replace($content, $pattern, "`${1}$($env:CLEAN_VERSION)`${3}", 1)
+          if ($updated -eq $content) {
+            Write-Warning "Cargo.toml workspace version unchanged or pattern not matched"
+          }
+          Set-Content -LiteralPath Cargo.toml -Value $updated -Encoding UTF8
+          Write-Host "Updated Cargo.toml version to $($env:CLEAN_VERSION)"
+
+      - name: Build release binary (GPUI)
+        run: cargo build --release -p zhenxin-app --bin ZhenxinHex
+
+      - name: Package portable zip and checksum
+        shell: pwsh
+        env:
+          CLEAN_VERSION: ${{ needs.resolve-version.outputs.clean_version }}
+        run: |
+          $pkgName = "ZhenxinHex-$($env:CLEAN_VERSION)-windows-x64"
+          $outDir = "dist/$pkgName"
+          $zipPath = "dist/$pkgName.zip"
+          $shaPath = "$zipPath.sha256"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item -LiteralPath "crates/zhenxin-app/assets/app-icon.svg" -Destination "$outDir/"
+          Copy-Item -LiteralPath "target/release/ZhenxinHex.exe" -Destination "$outDir/"
+          if (Test-Path -LiteralPath README.md) { Copy-Item -LiteralPath README.md -Destination "$outDir/" }
+          if (Test-Path -LiteralPath LICENSE) { Copy-Item -LiteralPath LICENSE -Destination "$outDir/" }
+          Compress-Archive -Path "$outDir/*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $pkgName.zip" | Set-Content -LiteralPath $shaPath -Encoding ASCII
+          Write-Host "Packaged $zipPath ($hash)"
+
+      - name: Upload Windows client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-client
+          path: |
+            dist/ZhenxinHex-*.zip
+            dist/ZhenxinHex-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  build-push-server-docker:
+    name: Build & Push Server Docker (GHCR)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.resolve-version.outputs.image_name }}
+          tags: |
+            type=semver,pattern=v{{version}},value=${{ needs.resolve-version.outputs.tag_version }}
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ needs.resolve-version.outputs.tag_version }}
+            type=raw,value=latest
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: crates/zhenxin-server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [resolve-version, build-windows-client, build-push-server-docker]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Windows client artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-client
+          path: release-assets
+
+      - name: Generate changelog
+        id: cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: .github/cliff.toml
+          args: --verbose --latest --strip header
+        env:
+          OUTPUT: CHANGELOG.md
+
+      - name: Compose release notes
+        shell: bash
+        env:
+          EXTRA_NOTES: ${{ github.event.inputs.notes }}
+          TAG_VERSION: ${{ needs.resolve-version.outputs.tag_version }}
+          CLEAN_VERSION: ${{ needs.resolve-version.outputs.clean_version }}
+          IMAGE_NAME: ${{ needs.resolve-version.outputs.image_name }}
+        run: |
+          set -euo pipefail
+          MINOR_TAG="v$(echo "${CLEAN_VERSION}" | cut -d. -f1-2)"
+          {
+            if [ -n "$EXTRA_NOTES" ]; then
+              printf '%s\n\n' "$EXTRA_NOTES"
+            fi
+            echo "## 下载与部署"
+            echo
+            echo "### Windows 桌面客户端（便携包）"
+            echo "- 解压运行 \`ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip\` 即可使用（纯 Rust + GPUI，无需 WebView2）。"
+            echo "- 校验文件：\`ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip.sha256\`"
+            echo
+            echo "### 服务端 Docker 镜像（GHCR）"
+            echo "- 拉取指定版本：\`docker pull ${IMAGE_NAME}:${TAG_VERSION}\`"
+            echo "- 其他标签：\`latest\`、\`${MINOR_TAG}\`"
+            echo "- 快速启动：参见仓库 \`README.md\`、\`docs/DEPLOYMENT.md\` 与 \`docker-compose.yml\`"
+            echo
+            echo "## 变更日志"
+            if [ -f CHANGELOG.md ]; then
+              cat CHANGELOG.md
+            else
+              echo "暂无自动生成的变更日志。"
+            fi
+          } > release-body.md
+
+      - name: Verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          test -f "release-assets/ZhenxinHex-${{ needs.resolve-version.outputs.clean_version }}-windows-x64.zip"
+          test -f "release-assets/ZhenxinHex-${{ needs.resolve-version.outputs.clean_version }}-windows-x64.zip.sha256"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag_version }}
+          name: ZhenxinHex ${{ needs.resolve-version.outputs.tag_version }}
+          body_path: release-body.md
+          draft: false
+          prerelease: false
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

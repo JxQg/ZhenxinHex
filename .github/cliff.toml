@@ -1,0 +1,51 @@
+[changelog]
+header = """
+## 变更日志
+"""
+body = """
+{% if version %}\
+    {% if previous.version %}\
+        ### [{{ version | trim_start_matches(pat="v") }}](https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}/compare/{{ previous.version }}...{{ version }})
+    {% else %}\
+        ### {{ version | trim_start_matches(pat="v") }}
+    {% endif %}\
+{% else %}\
+    ### [未发布]
+{% endif %}\
+
+{% for group, commits in commits | group_by(attribute="group") %}
+    #### {{ group | upper_first }}
+    {% for commit in commits %}
+        - {{ commit.message | upper_first }} ([{{ commit.id | truncate(length=7, end="") }}](https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}/commit/{{ commit.id }}))\
+          {% if commit.github.username %} by @{{ commit.github.username }}{%- endif -%}
+    {% endfor %}
+{% endfor %}
+"""
+trim = true
+footer = """
+"""
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+split_commits = false
+commit_parsers = [
+    { message = "(?i)^feat(\\(.+?\\))?[：:]", group = "新功能" },
+    { message = "(?i)^fix(\\(.+?\\))?[：:]", group = "问题修复" },
+    { message = "(?i)^docs?(\\(.+?\\))?[：:]", group = "文档更新" },
+    { message = "(?i)^perf(\\(.+?\\))?[：:]", group = "性能优化" },
+    { message = "(?i)^refactor(\\(.+?\\))?[：:]", group = "架构重构" },
+    { message = "(?i)^style(\\(.+?\\))?[：:]", group = "界面与样式" },
+    { message = "(?i)^test(\\(.+?\\))?[：:]", group = "测试补充" },
+    { message = "(?i)^ci(\\(.+?\\))?[：:]", group = "持续集成" },
+    { message = "^chore\\(release\\): prepare for", skip = true },
+    { message = "(?i)^chore(\\(.+?\\))?[：:]", skip = true },
+    { body = ".*security", group = "安全改进" },
+    { message = ".*", skip = true },
+]
+protect_breaking_commits = false
+filter_commits = false
+tag_pattern = "v?[0-9].*"
+skip_tags = "beta|alpha"
+ignore_tags = ""
+sort_commits = "oldest"

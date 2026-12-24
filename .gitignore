@@ -1,0 +1,38 @@
+# Rust 构建与发布产物
+/target/
+/dist/
+/release/
+**/*.rs.bk
+*.pdb
+*.exe
+*.msi
+*.zip
+*.sha256
+
+# 环境变量与本地数据
+.env
+.env.*
+!.env.example
+/data/
+*.sqlite3*
+*.db
+*.db-wal
+*.db-shm
+roster-cache.json
+
+# 日志与临时文件
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*.swn
+*~
+
+# 编辑器与操作系统
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini

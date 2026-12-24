@@ -1,0 +1,18 @@
+services:
+  server:
+    image: ghcr.io/jxqg/zhenxinhex-server:latest
+    # Local build: uncomment build, then run docker compose up --build
+    # build:
+    #   context: .
+    #   dockerfile: crates/zhenxin-server/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    # On Linux grant UID 10001 write access to ./data before starting.
+    volumes:
+      - ./data:/data
+    environment:
+      MEMBER_TOKEN: ${MEMBER_TOKEN:?Set MEMBER_TOKEN in .env}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?Set ADMIN_TOKEN in .env}
+      DATABASE_PATH: ${DATABASE_PATH:-/data/zhenxinhex.sqlite3}
+      BIND_ADDR: ${BIND_ADDR:-0.0.0.0:8787}

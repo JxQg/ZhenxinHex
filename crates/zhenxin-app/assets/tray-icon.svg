@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-100 -100 200 200" width="64" height="64">
+  <polygon points="-47.3,-82.0 47.3,-82.0 94.7,0 47.3,82.0 -47.3,82.0 -94.7,0" fill="#0f172a" stroke="#38bdf8" stroke-width="17" stroke-linejoin="round"/>
+  <path d="M-44 -42 H44 V-20 L-14 20 H44 V42 H-44 V20 L14 -20 H-44 Z" fill="#e0f2fe"/>
+  <circle cx="34" cy="0" r="10.5" fill="#f59e0b"/>
+</svg>

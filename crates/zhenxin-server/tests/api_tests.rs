@@ -1,0 +1,298 @@
+use axum::{body::Body, http::Request, Router};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use zhenxin_core::*;
+use zhenxin_server::{router, Config};
+
+fn setup() -> (tempfile::TempDir, Router) {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = router(Config {
+        member_token: "member".into(),
+        admin_token: "admin".into(),
+        database_path: tmp.path().join("test.sqlite3"),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+    })
+    .unwrap();
+    (tmp, app)
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Value,
+    expected: u16,
+) -> Value {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if !token.is_empty() {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        expected,
+        "{method} {path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
+}
+
+async fn read(app: &Router, path: &str) -> Value {
+    call(app, "GET", path, "member", Value::Null, 200).await
+}
+
+fn account(i: i32) -> Value {
+    json!({"puuid":format!("p{i}"),"platformId":"CN","gameName":format!("G{i}"),"tagLine":"123"})
+}
+
+fn game(id: i64, count: i32) -> MatchIngestPayload {
+    let participants = (1..=10)
+        .map(|i| IngestParticipant {
+            participant_id: i,
+            team_id: if i <= 5 { 100 } else { 200 },
+            win: i <= 5,
+            puuid: if i == 1 {
+                "alt".into()
+            } else if i <= count {
+                format!("p{i}")
+            } else {
+                format!("guest{i}")
+            },
+            champion_id: i,
+            kills: i,
+            assists: 1,
+            deaths: 2,
+            ..Default::default()
+        })
+        .collect();
+    MatchIngestPayload {
+        platform_id: "CN".into(),
+        game_id: id,
+        game_creation_ms: id * 1000,
+        game_duration: 1800,
+        game_mode: "CLASSIC".into(),
+        game_type: "MATCHED_GAME".into(),
+        participants,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn role_boundaries() {
+    let (_tmp, app) = setup();
+    call(&app, "GET", "/api/health", "", Value::Null, 200).await;
+    for token in ["", "wrong"] {
+        call(&app, "GET", "/api/roster", token, Value::Null, 401).await;
+    }
+    for (method, path) in [
+        ("POST", "/api/roster/players"),
+        ("DELETE", "/api/roster/accounts/abc"),
+        ("PUT", "/api/admin/config"),
+        ("POST", "/api/admin/recompute"),
+        ("PATCH", "/api/admin/matches/CN/1/override"),
+    ] {
+        call(&app, method, path, "member", json!({}), 403).await;
+    }
+    for token in ["member", "admin"] {
+        assert_eq!(
+            call(&app, "GET", "/api/auth/whoami", token, Value::Null, 200).await["role"],
+            token
+        );
+    }
+}
+
+#[tokio::test]
+async fn ingest_alias_replay_and_history() {
+    let (_tmp, app) = setup();
+    let mut id = String::new();
+    for i in 1..=6 {
+        let mut req = account(i);
+        req["displayName"] = json!(format!("P{i}"));
+        let player = call(&app, "POST", "/api/roster/players", "admin", req, 200).await;
+        if i == 1 {
+            id = player["id"].as_str().unwrap().to_string();
+        }
+    }
+    let req = json!({"matches":[game(1,5),game(2,6)]});
+    let path = "/api/matches/ingest";
+    let before = call(&app, "POST", path, "member", req.clone(), 200).await;
+    assert_eq!(before["inserted"], 2);
+    assert_eq!(before["validCustom"], 0);
+    let accounts = format!("/api/roster/players/{id}/accounts");
+    let mut alias = account(1);
+    alias["puuid"] = json!("alt");
+    alias["isPrimary"] = json!(true);
+    let p = call(&app, "POST", &accounts, "admin", alias, 200).await;
+    assert_eq!(p["accounts"][0]["puuid"], "alt");
+    assert_eq!(p["rating"]["gamesCount"], 1);
+    assert_eq!(read(&app, "/api/roster").await["validMatches"], 1);
+    let detail = read(&app, "/api/matches/CN/2").await;
+    assert_eq!(detail["matchedRosterCount"], 6);
+    assert!(detail["deltas"][0]["delta"].as_i64().unwrap() > 0);
+    assert!(detail["deltas"][9]["delta"].is_null());
+    let repeated = call(&app, "POST", path, "member", req, 200).await;
+    assert_eq!(repeated["skippedExisting"], 2);
+    assert_eq!(repeated["recomputed"].as_bool(), Some(false));
+    let known = call(
+        &app,
+        "POST",
+        "/api/matches/known-ids",
+        "member",
+        json!({"platformId":"CN","gameIds":[1,2,2,3]}),
+        200,
+    )
+    .await;
+    assert_eq!(known["knownGameIds"], json!([1, 2]));
+    call(
+        &app,
+        "PUT",
+        "/api/admin/config",
+        "admin",
+        json!({"minRosterMatches":5}),
+        200,
+    )
+    .await;
+    let history = read(
+        &app,
+        "/api/players/alt/record?champion_id=1&page=2&page_size=1",
+    )
+    .await;
+    assert_eq!(history["player"]["id"], id);
+    assert_eq!(history["totalMatches"], 2);
+    assert_eq!(history["matches"][0]["gameId"], 1);
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2);
+    for (index, limit) in [0, 100, 50, 20].into_iter().enumerate() {
+        assert_eq!(history["samples"][index]["limit"], limit);
+        assert_eq!(history["samples"][index]["stats"]["gamesCount"], 2);
+    }
+    for (flag, valid) in [(Some(false), false), (Some(true), true), (None, true)] {
+        let detail = call(
+            &app,
+            "PATCH",
+            "/api/admin/matches/CN/1/override",
+            "admin",
+            json!({"manualOverride":flag}),
+            200,
+        )
+        .await;
+        assert_eq!(detail["isValidCustom"], valid);
+        assert_eq!(detail["deltas"][0]["delta"].is_number(), valid);
+    }
+    let lobby = call(&app, "POST", "/api/lobby/resolve", "member", json!({"members":[
+        {"puuid":"alt","gameName":"Alias","tagLine":"1"},{"puuid":"new","gameName":"New","tagLine":"2"}]}), 200).await;
+    assert_eq!(lobby["members"][0]["playerId"], id);
+    assert_eq!(lobby["members"][1]["isRosterMember"].as_bool(), Some(false));
+    assert_eq!(lobby["members"][1]["score"], lobby["displayBase"]);
+    call(
+        &app,
+        "DELETE",
+        "/api/roster/accounts/alt",
+        "admin",
+        Value::Null,
+        204,
+    )
+    .await;
+    let after = read(&app, &format!("/api/players/{id}/record")).await;
+    assert_eq!(after["totalMatches"], 0);
+    assert_eq!(
+        after["player"]["accounts"][0]["isPrimary"].as_bool(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn batch_is_atomic_and_platform_scoped() {
+    let (_tmp, app) = setup();
+    let mut invalid = game(2, 5);
+    invalid.participants[1].participant_id = 1;
+    let path = "/api/matches/ingest";
+    call(
+        &app,
+        "POST",
+        path,
+        "member",
+        json!({"matches":[game(1,5),invalid]}),
+        409,
+    )
+    .await;
+    assert_eq!(read(&app, "/api/roster").await["totalMatches"], 0);
+    let mut other = game(1, 5);
+    other.platform_id = "EUW1".into();
+    let result = call(
+        &app,
+        "POST",
+        path,
+        "member",
+        json!({"matches":[game(1,5),other]}),
+        200,
+    )
+    .await;
+    assert_eq!(result["inserted"], 2);
+}
+
+#[tokio::test]
+async fn invalid_config_and_duplicate_account_roll_back() {
+    let (_tmp, app) = setup();
+    let mut data = account(1);
+    data["displayName"] = json!("Alpha");
+    let profile = call(
+        &app,
+        "POST",
+        "/api/roster/players",
+        "admin",
+        data.clone(),
+        200,
+    )
+    .await;
+    data["displayName"] = json!("Beta");
+    call(&app, "POST", "/api/roster/players", "admin", data, 409).await;
+    call(
+        &app,
+        "PUT",
+        "/api/admin/config",
+        "admin",
+        json!({"perfWeight":0.31}),
+        400,
+    )
+    .await;
+    let roster = read(&app, "/api/roster").await;
+    assert_eq!(roster["players"].as_array().unwrap().len(), 1);
+    assert_eq!(roster["config"], json!(ScoringConfig::default()));
+    let path = format!("/api/roster/players/{}", profile["id"].as_str().unwrap());
+    let updated = call(
+        &app,
+        "PATCH",
+        &path,
+        "admin",
+        json!({"note":"changed"}),
+        200,
+    )
+    .await;
+    assert_eq!(updated["note"], "changed");
+    call(
+        &app,
+        "POST",
+        "/api/admin/recompute",
+        "admin",
+        Value::Null,
+        200,
+    )
+    .await;
+    call(&app, "DELETE", &path, "admin", Value::Null, 204).await;
+    assert_eq!(read(&app, "/api/roster").await["players"], json!([]));
+}

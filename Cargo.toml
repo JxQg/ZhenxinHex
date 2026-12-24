@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zhenxin-core",
+    "crates/zhenxin-lcu",
+    "crates/zhenxin-server",
+    "crates/zhenxin-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["ZhenxinHex Contributors"]
+repository = "https://github.com/JxQg/ZhenxinHex"
+
+[workspace.dependencies]
+zhenxin-core = { path = "crates/zhenxin-core" }
+zhenxin-lcu = { path = "crates/zhenxin-lcu" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+axum = "0.8.9"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+subtle = "2"
+moka = { version = "0.12", features = ["future"] }
+regex = "1"
+urlencoding = "2"
+futures = "0.3"
+base64 = "0.22"
+dirs = "6"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+gpui-kit = "1.1.0"
+tray-icon = "0.29.0"
+winresource = "0.1.34"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

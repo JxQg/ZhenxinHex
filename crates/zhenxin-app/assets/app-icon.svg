@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-100 -100 200 200" width="512" height="512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#1a263a"/>
+      <stop offset="100%" stop-color="#0d1117"/>
+    </radialGradient>
+    <linearGradient id="metal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#b0c7e0"/>
+      <stop offset="100%" stop-color="#2a3b56"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+  <rect x="-90" y="-90" width="180" height="180" rx="28" fill="url(#bg)" stroke="#2b3b54" stroke-width="3"/>
+  <polygon points="-38.1,-66.0 38.1,-66.0 76.2,0 38.1,66.0 -38.1,66.0 -76.2,0" fill="url(#metal)"/>
+  <polygon points="-33.8,-58.5 33.8,-58.5 67.5,0 33.8,58.5 -33.8,58.5 -67.5,0" fill="#0b111c"/>
+  <polygon points="-32.4,-56.2 32.4,-56.2 64.9,0 32.4,56.2 -32.4,56.2 -64.9,0" fill="none" stroke="url(#cyan)" stroke-width="4.8"/>
+  <polygon points="0,-65.8 6.8,-62.2 0,-58.6 -6.8,-62.2" fill="url(#gold)" stroke="#090d14" stroke-width="1.4"/>
+  <polygon points="0,58.6 6.8,62.2 0,65.8 -6.8,62.2" fill="url(#gold)" stroke="#090d14" stroke-width="1.4"/>
+  <polygon points="-36,-34 25,-34 13,-17 -36,-17" fill="url(#cyan)"/>
+  <polygon points="-13,17 36,17 36,34 -25,34" fill="url(#cyan)"/>
+  <polygon points="14,-34 37,-34 -14,34 -37,34" fill="url(#gold)" stroke="#090d14" stroke-width="4" stroke-linejoin="round"/>
+</svg>
