@@ -27,6 +27,7 @@ jobs:
       clean_version: ${{ steps.meta.outputs.clean_version }}
       image_name: ${{ steps.meta.outputs.image_name }}
       target_ref: ${{ steps.meta.outputs.target_ref }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Parse version and image name
         id: meta
@@ -57,13 +58,19 @@ jobs:
             echo "::error::Invalid SemVer version '$VERSION'. Expected format like v0.1.0 or v0.1.0-rc.1."
             exit 1
           fi
+          if [[ "$CLEAN_VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
           OWNER_LOWER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           IMAGE_NAME="ghcr.io/${OWNER_LOWER}/zhenxinhex-server"
           echo "tag_version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "clean_version=${CLEAN_VERSION}" >> "$GITHUB_OUTPUT"
           echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
           echo "target_ref=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
-          echo "Tag: ${TAG_VERSION}, Clean: ${CLEAN_VERSION}, Image: ${IMAGE_NAME}, Ref: ${TARGET_SHA}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Tag: ${TAG_VERSION}, Clean: ${CLEAN_VERSION}, Prerelease: ${IS_PRERELEASE}, Image: ${IMAGE_NAME}, Ref: ${TARGET_SHA}"
 
   build-windows-client:
     name: Build Windows Client (x86_64)
@@ -122,13 +129,76 @@ jobs:
           "$hash  $pkgName.zip" | Set-Content -LiteralPath $shaPath -Encoding ASCII
           Write-Host "Packaged $zipPath ($hash)"
 
+      - name: Build Windows installer (Inno Setup) and checksum
+        shell: pwsh
+        env:
+          CLEAN_VERSION: ${{ needs.resolve-version.outputs.clean_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Find-Iscc {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            $found = Get-Item -Path @(
+              "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup*\ISCC.exe"
+            ) -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { return $found.FullName }
+            return $null
+          }
+          function Get-IsccVersion([string]$Path) {
+            $raw = (Get-Item -LiteralPath $Path).VersionInfo.FileVersion
+            if ($raw -match '(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
+            return [version]'0.0.0'
+          }
+          $minVersion = [version]'6.3.0'
+          $iscc = Find-Iscc
+          if (-not $iscc -or (Get-IsccVersion $iscc) -lt $minVersion) {
+            if ($iscc) {
+              Write-Host "Found Inno Setup at $iscc (version $(Get-IsccVersion $iscc)), upgrading to >= $minVersion via Chocolatey..."
+            } else {
+              Write-Host "ISCC.exe not found, installing Inno Setup via Chocolatey..."
+            }
+            choco upgrade innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install/upgrade Inno Setup" }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after installation"
+          }
+          $isccVer = Get-IsccVersion $iscc
+          if ($isccVer -lt $minVersion) {
+            throw "Inno Setup version $isccVer at $iscc is older than required $minVersion (needed for x64compatible)"
+          }
+          Write-Host "Using Inno Setup compiler: $iscc (v$isccVer)"
+          $isccDir = Split-Path -Parent $iscc
+          $isccArgs = @("/DMyAppVersion=$($env:CLEAN_VERSION)")
+          if (Test-Path -LiteralPath (Join-Path $isccDir "Languages\ChineseSimplified.isl")) {
+            Write-Host "Found ChineseSimplified.isl, enabling Simplified Chinese installer UI"
+            $isccArgs += "/DHasChineseSimplified=1"
+          }
+          $isccArgs += "packaging\windows\ZhenxinHex.iss"
+          & $iscc @isccArgs
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
+
+          $setupName = "ZhenxinHex-$($env:CLEAN_VERSION)-windows-x64-setup.exe"
+          $setupPath = "dist/$setupName"
+          if (-not (Test-Path -LiteralPath $setupPath)) {
+            throw "Expected installer not found at $setupPath"
+          }
+          $setupShaPath = "$setupPath.sha256"
+          $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  $setupName" | Set-Content -LiteralPath $setupShaPath -Encoding ASCII
+          Write-Host "Built installer $setupPath ($setupHash)"
+
       - name: Upload Windows client artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-client
           path: |
-            dist/ZhenxinHex-*.zip
-            dist/ZhenxinHex-*.zip.sha256
+            dist/ZhenxinHex-*-windows-x64-setup.exe
+            dist/ZhenxinHex-*-windows-x64-setup.exe.sha256
+            dist/ZhenxinHex-*-windows-x64.zip
+            dist/ZhenxinHex-*-windows-x64.zip.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -183,8 +253,8 @@ jobs:
           images: ${{ needs.resolve-version.outputs.image_name }}
           tags: |
             type=semver,pattern=v{{version}},value=${{ needs.resolve-version.outputs.tag_version }}
-            type=semver,pattern=v{{major}}.{{minor}},value=${{ needs.resolve-version.outputs.tag_version }}
-            type=raw,value=latest
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ needs.resolve-version.outputs.tag_version }},enable=${{ needs.resolve-version.outputs.is_prerelease == 'false' }}
+            type=raw,value=latest,enable=${{ needs.resolve-version.outputs.is_prerelease == 'false' }}
             type=sha,prefix=sha-
 
       - name: Build and push multi-arch server image
@@ -354,9 +424,11 @@ jobs:
             fi
             echo "## 下载与部署"
             echo
-            echo "### Windows 桌面客户端（便携包）"
-            echo "- 解压运行 \`ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip\` 即可使用（纯 Rust + GPUI，无需 WebView2）。"
-            echo "- 校验文件：\`ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip.sha256\`"
+            echo "### Windows 桌面客户端（安装包 & 便携包）"
+            echo "- **安装版（推荐）**：下载运行 \`ZhenxinHex-${CLEAN_VERSION}-windows-x64-setup.exe\` 按向导安装（纯 Rust + GPUI，无需 WebView2，支持开始菜单/桌面快捷方式与覆盖升级）。"
+            echo "- 安装包校验文件：\`ZhenxinHex-${CLEAN_VERSION}-windows-x64-setup.exe.sha256\`"
+            echo "- **便携版**：解压运行 \`ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip\` 即可使用。"
+            echo "- 便携包校验文件：\`ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip.sha256\`"
             echo
             echo "### 服务端 Docker 镜像（GHCR）"
             echo "- 拉取指定版本：\`docker pull ${IMAGE_NAME}:${TAG_VERSION}\`"
@@ -373,11 +445,20 @@ jobs:
 
       - name: Verify release assets
         shell: bash
+        env:
+          CLEAN_VERSION: ${{ needs.resolve-version.outputs.clean_version }}
         run: |
           set -euo pipefail
           ls -lh release-assets
-          test -f "release-assets/ZhenxinHex-${{ needs.resolve-version.outputs.clean_version }}-windows-x64.zip"
-          test -f "release-assets/ZhenxinHex-${{ needs.resolve-version.outputs.clean_version }}-windows-x64.zip.sha256"
+          (
+            cd release-assets
+            test -f "ZhenxinHex-${CLEAN_VERSION}-windows-x64-setup.exe"
+            test -f "ZhenxinHex-${CLEAN_VERSION}-windows-x64-setup.exe.sha256"
+            test -f "ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip"
+            test -f "ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip.sha256"
+            sha256sum -c "ZhenxinHex-${CLEAN_VERSION}-windows-x64-setup.exe.sha256"
+            sha256sum -c "ZhenxinHex-${CLEAN_VERSION}-windows-x64.zip.sha256"
+          )
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -386,7 +467,7 @@ jobs:
           name: ZhenxinHex ${{ needs.resolve-version.outputs.tag_version }}
           body_path: release-body.md
           draft: false
-          prerelease: false
+          prerelease: ${{ needs.resolve-version.outputs.is_prerelease == 'true' }}
           files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

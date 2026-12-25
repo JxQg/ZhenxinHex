@@ -53,8 +53,8 @@ curl http://127.0.0.1:8787/api/health
 
 ### 2. 运行 Windows 桌面客户端
 
-1. 前往 GitHub Releases（[JxQg/ZhenxinHex](https://github.com/JxQg/ZhenxinHex)）下载 `ZhenxinHex-<version>-windows-x64.zip` 与对应 `.sha256` 校验文件。
-2. 解压后直接运行 `ZhenxinHex.exe`。
+1. 前往 GitHub Releases（[JxQg/ZhenxinHex](https://github.com/JxQg/ZhenxinHex)）下载安装版 `ZhenxinHex-<version>-windows-x64-setup.exe`（推荐）或便携版 `ZhenxinHex-<version>-windows-x64.zip` 及对应 `.sha256` 校验文件。
+2. 安装版双击向导完成安装并启动，便携版解压后直接运行 `ZhenxinHex.exe`。
 3. 首次打开进入顶栏 **设置** 页面，填写：
    - **服务端地址**：例如 `http://127.0.0.1:8787` 或你的 HTTPS 域名。
    - **成员访问令牌 (Token)**：普通成员填 `MEMBER_TOKEN` 或通用访问令牌。
@@ -94,7 +94,7 @@ docker build -f crates/zhenxin-server/Dockerfile -t zhenxinhex-server:local .
 ## 自动化构建与发布
 
 - **CI（`.github/workflows/ci.yml`）**：在 `push` / `pull_request` 到 `main` / `master` 时执行 Linux 后端检查、Windows 全 Workspace 检查以及 Docker 镜像健康检查冒烟测试。
-- **Release（`.github/workflows/release.yml`）**：推送 `v*` 标签或手动触发时，自动同步 `Cargo.toml` 版本号、打包 Windows 便携包与 `.sha256`、构建并推送多架构（`linux/amd64`、`linux/arm64`）服务端镜像至 GHCR，并发布 GitHub Release。
+- **Release（`.github/workflows/release.yml`）**：推送 `v*` 标签或手动触发时，自动同步 `Cargo.toml` 版本号、构建 Windows 安装包（Inno Setup）与便携包及各自 `.sha256` 校验文件、构建并推送多架构（`linux/amd64`、`linux/arm64`）服务端镜像至 GHCR，并发布 GitHub Release。
 
 ## 延伸文档
 
