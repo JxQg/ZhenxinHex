@@ -9,13 +9,14 @@ use zhenxin_core::{
     ResolvedLobbyMember, RosterResponse, ScoringConfig, TeamPlan,
 };
 
-/// 左侧导航栏主页面。
+/// 融合顶栏主导航页面。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavTab {
     #[default]
     Record,
     Roster,
     Room,
+    Admin,
     Settings,
 }
 
@@ -24,10 +25,59 @@ impl NavTab {
         match self {
             Self::Record => "战绩",
             Self::Roster => "名单榜",
-            Self::Room => "分组",
+            Self::Room => "均衡分组",
+            Self::Admin => "管理",
             Self::Settings => "设置",
         }
     }
+}
+
+/// 右侧多态联动抽屉页签。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockTab {
+    #[default]
+    Room,
+    Friends,
+}
+
+impl DockTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Room => "房间",
+            Self::Friends => "好友",
+        }
+    }
+}
+
+/// 从对局详情一键添加成员的目标玩家信息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParticipantAddTarget {
+    pub puuid: String,
+    pub platform_id: String,
+    pub game_name: String,
+    pub tag_line: String,
+    pub display_name: String,
+}
+
+/// 战绩查询键，用于按请求内容去重与拦截乱序旧响应。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordQueryKey {
+    pub player_id: String,
+    pub champion_id: Option<i32>,
+    pub page: usize,
+    pub page_size: usize,
+}
+
+/// 操作反馈的目标作用域，避免异步结果路由到无关页面。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeedbackScope {
+    #[default]
+    Global,
+    RecordDetail,
+    Roster,
+    Friends,
+    Room,
+    Admin,
 }
 
 /// 当前连接的 LOL 客户端召唤师摘要。
@@ -52,6 +102,88 @@ impl SummonerSnapshot {
             self.game_name.clone()
         } else {
             self.display_name.clone()
+        }
+    }
+}
+
+/// 召唤师查找来源，用于隔离名单添加与管理员绑号状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupTarget {
+    RosterAdd,
+    AdminBind,
+}
+
+/// 独立的 LCU 召唤师查找状态。
+#[derive(Clone, Debug, Default)]
+pub struct LookupState {
+    pub seq: u64,
+    pub query: String,
+    pub loading: bool,
+    pub result: Option<SummonerSnapshot>,
+    pub error: Option<String>,
+}
+
+impl LookupState {
+    pub fn invalidate(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.query.clear();
+        self.loading = false;
+        self.result = None;
+        self.error = None;
+    }
+}
+
+/// 清洗从游戏客户端复制的 Riot ID / 召唤师名（移除不可见双向隔离与零宽字符）。
+pub fn sanitize_riot_query(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .map(|c| if c == '＃' { '#' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 当前连接的 LOL 客户端好友摘要。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FriendSnapshot {
+    pub puuid: String,
+    pub platform_id: String,
+    pub game_name: String,
+    pub tag_line: String,
+    pub display_name: String,
+    pub availability: String,
+    pub group_name: String,
+}
+
+impl FriendSnapshot {
+    /// 返回用于界面展示与新增名单的完整 Riot ID 或名称。
+    pub fn full_name(&self) -> String {
+        if !self.game_name.is_empty() && !self.tag_line.is_empty() {
+            format!("{}#{}", self.game_name, self.tag_line)
+        } else if !self.game_name.is_empty() {
+            self.game_name.clone()
+        } else {
+            self.display_name.clone()
+        }
+    }
+
+    /// 返回在线状态的中文文案。
+    pub fn availability_label(&self) -> &'static str {
+        match self.availability.as_str() {
+            "chat" => "在线",
+            "dnd" => "游戏中",
+            "away" => "离开",
+            "mobile" => "手机在线",
+            "offline" => "离线",
+            _ => "未知",
         }
     }
 }
@@ -102,10 +234,6 @@ pub struct ServerStatus {
 }
 
 impl ServerStatus {
-    pub fn is_admin(&self) -> bool {
-        matches!(self.role, Some(AuthRole::Admin))
-    }
-
     pub fn role_label(&self) -> &'static str {
         match self.role {
             Some(AuthRole::Admin) => "Admin",
@@ -113,6 +241,15 @@ impl ServerStatus {
             None => "未认证",
         }
     }
+}
+
+/// 管理员服务器密钥的服务端校验状态。
+#[derive(Clone, Debug, Default)]
+pub struct AdminAuthStatus {
+    pub configured: bool,
+    pub verified: bool,
+    pub checking: bool,
+    pub error: Option<String>,
 }
 
 /// 增量/全量同步任务状态。
@@ -159,16 +296,24 @@ impl RosterState {
 pub struct RecordViewState {
     pub selected_player_id: Option<String>,
     pub record: Option<PlayerRecordResponse>,
+    pub record_req_id: u64,
+    pub pending_record_query: Option<RecordQueryKey>,
+    pub loaded_record_query: Option<RecordQueryKey>,
     /// 统计窗口：20 / 50 / 100 / 0（全部）。
     pub sample_limit: usize,
     pub champion_filter: Option<i32>,
     pub page: usize,
     pub page_size: usize,
     pub selected_match: Option<MatchDetailResponse>,
+    pub detail_req_id: u64,
+    pub detail_target: Option<(String, i64)>,
+    pub detail_dirty: bool,
+    pub detail_feedback: Option<(bool, String)>,
+    pub detail_error: Option<String>,
     pub loading_record: bool,
-    #[allow(dead_code)]
     pub loading_detail: bool,
     pub error: Option<String>,
+    pub error_expires_at: Option<std::time::Instant>,
 }
 
 impl Default for RecordViewState {
@@ -176,14 +321,23 @@ impl Default for RecordViewState {
         Self {
             selected_player_id: None,
             record: None,
+            record_req_id: 0,
+            pending_record_query: None,
+            loaded_record_query: None,
             sample_limit: 20,
             champion_filter: None,
             page: 1,
             page_size: 15,
             selected_match: None,
+            detail_req_id: 0,
+            detail_target: None,
+            detail_dirty: false,
+            detail_feedback: None,
+            detail_error: None,
             loading_record: false,
             loading_detail: false,
             error: None,
+            error_expires_at: None,
         }
     }
 }
@@ -211,6 +365,7 @@ pub struct RoomViewState {
     pub pending_pair_member: Option<String>,
     pub plans: Vec<TeamPlan>,
     pub current_plan_idx: usize,
+    pub resolve_req_id: u64,
     pub resolving: bool,
     pub in_custom_lobby: bool,
     pub error: Option<String>,
@@ -284,59 +439,135 @@ impl RoomViewState {
 #[derive(Clone, Debug)]
 pub enum AppEvent {
     LcuUpdated(LcuStatus),
-    ServerStatusUpdated(ServerStatus),
-    SyncUpdated(SyncStatus),
+    ServerStatusUpdated {
+        config_gen: u64,
+        status: ServerStatus,
+    },
+    AdminStatusUpdated {
+        config_gen: u64,
+        status: AdminAuthStatus,
+    },
+    SyncUpdated {
+        config_gen: u64,
+        status: SyncStatus,
+        inserted_matches: usize,
+    },
     RosterUpdated {
+        config_gen: u64,
         roster: RosterResponse,
         from_offline_cache: bool,
     },
-    RosterError(String),
-    RecordLoaded(Box<Result<PlayerRecordResponse, String>>),
-    MatchDetailLoaded(Result<MatchDetailResponse, String>),
+    RosterError {
+        config_gen: u64,
+        error: String,
+    },
+    RecordLoaded {
+        config_gen: u64,
+        req_id: u64,
+        query: RecordQueryKey,
+        result: Box<Result<PlayerRecordResponse, String>>,
+    },
+    MatchDetailLoaded {
+        config_gen: u64,
+        req_id: u64,
+        platform_id: String,
+        game_id: i64,
+        result: Box<Result<MatchDetailResponse, String>>,
+    },
+    MatchOverridden {
+        config_gen: u64,
+        req_id: u64,
+        platform_id: String,
+        game_id: i64,
+        result: Box<Result<MatchDetailResponse, String>>,
+    },
     LobbyResolved {
+        config_gen: u64,
+        req_id: u64,
         in_custom_lobby: bool,
         members: Vec<ResolvedLobbyMember>,
         display_base: i32,
         error: Option<String>,
     },
     ActionFeedback {
+        config_gen: u64,
+        scope: FeedbackScope,
         ok: bool,
         message: String,
     },
-    /// 管理员新增/绑定账号时通过 LCU 查找到的召唤师信息。
-    SummonerLookedUp(Result<SummonerSnapshot, String>),
-    /// 异步加载完成的图标 PNG 原始字节（键形如 `champ:1`, `item:3031`, `spell:4`）。
+    EnrollFinished {
+        config_gen: u64,
+        puuid: String,
+        scope: FeedbackScope,
+        ok: bool,
+        message: String,
+    },
+    /// 新增/绑定账号时通过 LCU 查找到的召唤师信息。
+    SummonerLookedUp {
+        target: LookupTarget,
+        seq: u64,
+        query: String,
+        result: Result<SummonerSnapshot, String>,
+    },
+    /// 从 LCU 读取的好友列表（附带发起请求时的账号与大区标识）。
+    FriendsLoaded {
+        puuid: String,
+        platform_id: String,
+        result: Result<Vec<FriendSnapshot>, String>,
+    },
+    /// 异步加载完成的图标 PNG 原始字节（键形如 `champ:1`, `item:3031`, `spell:4`, `aug:kiwi:101`）。
     IconLoaded {
+        icon_gen: u64,
         key: String,
         bytes: std::sync::Arc<[u8]>,
     },
+    /// 游戏资源中文名称与图标路径目录。
+    AssetCatalogLoaded(zhenxin_lcu::GameAssetCatalog),
 }
 
 /// UI 线程向后台 Tokio 线程发送的命令。
 #[derive(Clone, Debug)]
 pub enum AppCommand {
     ReloadConfig {
+        config_gen: u64,
         server_url: String,
         token: String,
+        admin_token: String,
         auto_sync: bool,
+        auto_enroll_self: bool,
         uploader_name: String,
     },
     TestServerConnection,
+    VerifyAdminKey,
     RefreshRoster,
     SyncSelfMatches,
     SyncRosterMatches,
+    LoadFriends,
+    AutoEnrollSelf {
+        scope: FeedbackScope,
+        display_name: String,
+        puuid: String,
+        platform_id: String,
+        game_name: String,
+        tag_line: String,
+    },
     LoadPlayerRecord {
+        config_gen: u64,
+        req_id: u64,
         id: String,
         champion_id: Option<i32>,
         page: usize,
         page_size: usize,
     },
     LoadMatchDetail {
+        config_gen: u64,
+        req_id: u64,
         platform_id: String,
         game_id: i64,
     },
     ResolveLiveLobby,
     CreatePlayer {
+        scope: FeedbackScope,
         display_name: String,
         note: Option<String>,
         puuid: String,
@@ -368,6 +599,8 @@ pub enum AppCommand {
         player_id: String,
     },
     LookupSummonerByName {
+        target: LookupTarget,
+        seq: u64,
         query: String,
     },
     UpdateScoringConfig {
@@ -375,11 +608,21 @@ pub enum AppCommand {
     },
     RecomputeRatings,
     OverrideMatch {
+        config_gen: u64,
+        req_id: u64,
         platform_id: String,
         game_id: i64,
         manual_override: Option<bool>,
     },
     RequestIcon {
+        icon_gen: u64,
         key: String,
+    },
+    RetryIcons {
+        icon_gen: u64,
+        keys: Vec<String>,
+    },
+    ClearIconCache {
+        icon_gen: u64,
     },
 }

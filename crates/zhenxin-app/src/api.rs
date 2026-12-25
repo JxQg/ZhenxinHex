@@ -6,6 +6,7 @@
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::fmt;
 use std::time::Duration;
 use zhenxin_core::{
     BindAccountRequest, CreatePlayerRequest, IngestRequest, IngestResponse, KnownIdsRequest,
@@ -13,6 +14,36 @@ use zhenxin_core::{
     MatchOverrideRequest, PlayerProfile, PlayerRecordResponse, RosterResponse, ScoringConfig,
     UpdatePlayerRequest, WhoAmIResponse,
 };
+
+/// 结构化服务端 API 错误（保留 HTTP 状态码供鉴权吊销与冲突核实使用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn other(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_auth_failure(&self) -> bool {
+        matches!(self.status, Some(401 | 403))
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        self.status == Some(409)
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
 /// 服务端 API 客户端。
 #[derive(Clone)]
@@ -24,12 +55,12 @@ pub struct ServerClient {
 
 impl ServerClient {
     /// 创建服务端客户端实例（保留系统代理与正常 TLS 校验）。
-    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self, String> {
+    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self, ApiError> {
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(8))
             .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+            .map_err(|e| ApiError::other(format!("初始化 HTTP 客户端失败: {e}")))?;
         let base_url = base_url.into().trim().trim_end_matches('/').to_string();
         let token = token.into().trim().to_string();
         Ok(Self {
@@ -43,9 +74,9 @@ impl ServerClient {
         format!("{}{}", self.base_url, path)
     }
 
-    fn ensure_base_url(&self) -> Result<(), String> {
+    fn ensure_base_url(&self) -> Result<(), ApiError> {
         if self.base_url.is_empty() {
-            return Err("尚未配置服务端地址".to_string());
+            return Err(ApiError::other("尚未配置服务端地址"));
         }
         Ok(())
     }
@@ -56,12 +87,12 @@ impl ServerClient {
         path: &str,
         body: Option<&B>,
         with_auth: bool,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, ApiError> {
         self.ensure_base_url()?;
         let mut req = self.http.request(method, self.url(path));
         if with_auth {
             if self.token.is_empty() {
-                return Err("尚未配置访问令牌 (Token)".to_string());
+                return Err(ApiError::other("尚未配置访问令牌 (Token)"));
             }
             req = req.bearer_auth(&self.token);
         }
@@ -70,17 +101,23 @@ impl ServerClient {
         }
         let resp = req.send().await.map_err(|e| {
             if e.is_timeout() {
-                "连接服务端超时，请检查网络或地址".to_string()
+                ApiError::other("连接服务端超时，请检查网络或地址")
             } else if e.is_connect() {
-                format!("无法连接到服务端 ({})，请确认服务已启动", self.base_url)
+                ApiError::other(format!(
+                    "无法连接到服务端 ({})，请确认服务已启动",
+                    self.base_url
+                ))
             } else {
-                format!("网络请求失败: {e}")
+                ApiError::other(format!("网络请求失败: {e}"))
             }
         })?;
         let status = resp.status();
         if !status.is_success() {
             let detail = resp.text().await.unwrap_or_default();
-            return Err(format_http_error(status, &detail));
+            return Err(ApiError {
+                status: Some(status.as_u16()),
+                message: format_http_error(status, &detail),
+            });
         }
         Ok(resp)
     }
@@ -91,34 +128,37 @@ impl ServerClient {
         path: &str,
         body: Option<&B>,
         with_auth: bool,
-    ) -> Result<T, String> {
+    ) -> Result<T, ApiError> {
         let resp = self.send_raw(method, path, body, with_auth).await?;
         resp.json::<T>()
             .await
-            .map_err(|e| format!("解析服务端响应失败: {e}"))
+            .map_err(|e| ApiError::other(format!("解析服务端响应失败: {e}")))
     }
 
     /// 健康检查（公开接口）。
     #[allow(dead_code)]
-    pub async fn health(&self) -> Result<serde_json::Value, String> {
+    pub async fn health(&self) -> Result<serde_json::Value, ApiError> {
         self.request_json::<serde_json::Value, ()>(Method::GET, "/api/health", None, false)
             .await
     }
 
     /// 校验当前令牌并返回角色、版本与评分配置。
-    pub async fn whoami(&self) -> Result<WhoAmIResponse, String> {
+    pub async fn whoami(&self) -> Result<WhoAmIResponse, ApiError> {
         self.request_json::<WhoAmIResponse, ()>(Method::GET, "/api/auth/whoami", None, true)
             .await
     }
 
     /// 拉取名单排行榜及当前配置。
-    pub async fn get_roster(&self) -> Result<RosterResponse, String> {
+    pub async fn get_roster(&self) -> Result<RosterResponse, ApiError> {
         self.request_json::<RosterResponse, ()>(Method::GET, "/api/roster", None, true)
             .await
     }
 
-    /// 管理员：新增名单玩家及其主账号。
-    pub async fn create_player(&self, req: &CreatePlayerRequest) -> Result<PlayerProfile, String> {
+    /// 新增名单玩家及其主账号（普通成员与管理员均可调用）。
+    pub async fn create_player(
+        &self,
+        req: &CreatePlayerRequest,
+    ) -> Result<PlayerProfile, ApiError> {
         self.request_json(Method::POST, "/api/roster/players", Some(req), true)
             .await
     }
@@ -128,14 +168,14 @@ impl ServerClient {
         &self,
         player_id: &str,
         req: &UpdatePlayerRequest,
-    ) -> Result<PlayerProfile, String> {
+    ) -> Result<PlayerProfile, ApiError> {
         let path = format!("/api/roster/players/{}", encode_path_segment(player_id));
         self.request_json(Method::PATCH, &path, Some(req), true)
             .await
     }
 
     /// 管理员：删除名单玩家。
-    pub async fn delete_player(&self, player_id: &str) -> Result<(), String> {
+    pub async fn delete_player(&self, player_id: &str) -> Result<(), ApiError> {
         let path = format!("/api/roster/players/{}", encode_path_segment(player_id));
         let _ = self
             .send_raw::<()>(Method::DELETE, &path, None, true)
@@ -148,7 +188,7 @@ impl ServerClient {
         &self,
         player_id: &str,
         req: &BindAccountRequest,
-    ) -> Result<PlayerProfile, String> {
+    ) -> Result<PlayerProfile, ApiError> {
         let path = format!(
             "/api/roster/players/{}/accounts",
             encode_path_segment(player_id)
@@ -158,7 +198,7 @@ impl ServerClient {
     }
 
     /// 管理员：解绑指定 PUUID 账号。
-    pub async fn unbind_account(&self, puuid: &str) -> Result<(), String> {
+    pub async fn unbind_account(&self, puuid: &str) -> Result<(), ApiError> {
         let path = format!("/api/roster/accounts/{}", encode_path_segment(puuid));
         let _ = self
             .send_raw::<()>(Method::DELETE, &path, None, true)
@@ -167,13 +207,13 @@ impl ServerClient {
     }
 
     /// 查询服务端已入库的对局 ID，用于上传去重。
-    pub async fn known_ids(&self, req: &KnownIdsRequest) -> Result<KnownIdsResponse, String> {
+    pub async fn known_ids(&self, req: &KnownIdsRequest) -> Result<KnownIdsResponse, ApiError> {
         self.request_json(Method::POST, "/api/matches/known-ids", Some(req), true)
             .await
     }
 
     /// 批量上传对局详情。
-    pub async fn ingest_matches(&self, req: &IngestRequest) -> Result<IngestResponse, String> {
+    pub async fn ingest_matches(&self, req: &IngestRequest) -> Result<IngestResponse, ApiError> {
         self.request_json(Method::POST, "/api/matches/ingest", Some(req), true)
             .await
     }
@@ -185,7 +225,7 @@ impl ServerClient {
         champion_id: Option<i32>,
         page: usize,
         page_size: usize,
-    ) -> Result<PlayerRecordResponse, String> {
+    ) -> Result<PlayerRecordResponse, ApiError> {
         let mut query = format!("?page={page}&page_size={page_size}");
         if let Some(cid) = champion_id {
             query.push_str(&format!("&champion_id={cid}"));
@@ -200,7 +240,7 @@ impl ServerClient {
         &self,
         platform_id: &str,
         game_id: i64,
-    ) -> Result<MatchDetailResponse, String> {
+    ) -> Result<MatchDetailResponse, ApiError> {
         let path = format!(
             "/api/matches/{}/{game_id}",
             encode_path_segment(platform_id)
@@ -213,19 +253,19 @@ impl ServerClient {
     pub async fn resolve_lobby(
         &self,
         req: &LobbyResolveRequest,
-    ) -> Result<LobbyResolveResponse, String> {
+    ) -> Result<LobbyResolveResponse, ApiError> {
         self.request_json(Method::POST, "/api/lobby/resolve", Some(req), true)
             .await
     }
 
     /// 管理员：更新服务端评分配置并触发重算。
-    pub async fn update_config(&self, config: &ScoringConfig) -> Result<ScoringConfig, String> {
+    pub async fn update_config(&self, config: &ScoringConfig) -> Result<ScoringConfig, ApiError> {
         self.request_json(Method::PUT, "/api/admin/config", Some(config), true)
             .await
     }
 
     /// 管理员：手动触发全量历史对局重算。
-    pub async fn recompute(&self) -> Result<serde_json::Value, String> {
+    pub async fn recompute(&self) -> Result<serde_json::Value, ApiError> {
         self.request_json::<serde_json::Value, ()>(Method::POST, "/api/admin/recompute", None, true)
             .await
     }
@@ -236,7 +276,7 @@ impl ServerClient {
         platform_id: &str,
         game_id: i64,
         req: &MatchOverrideRequest,
-    ) -> Result<MatchDetailResponse, String> {
+    ) -> Result<MatchDetailResponse, ApiError> {
         let path = format!(
             "/api/admin/matches/{}/{game_id}/override",
             encode_path_segment(platform_id)

@@ -25,5 +25,9 @@ tracing-subscriber.workspace = true
 zhenxin-core.workspace = true
 zhenxin-lcu.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+winapi = { version = "0.3.9", features = ["winuser", "windef"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

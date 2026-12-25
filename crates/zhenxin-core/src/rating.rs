@@ -2,11 +2,12 @@ use crate::{
     complete_teams, ConfidenceLevel, IngestParticipant, MatchIngestPayload, PlayerRating,
     PlayerStats, ScoringConfig,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const DEFAULT_MU: f64 = 25.0;
 pub const DEFAULT_SIGMA: f64 = 25.0 / 3.0;
 pub const BETA: f64 = DEFAULT_SIGMA / 2.0;
+pub const MIN_RANKED_GAMES: usize = 10;
 
 pub fn display_score(mu: f64, config: &ScoringConfig) -> i32 {
     (config.display_base as f64 + (mu - DEFAULT_MU) * config.display_scale).round() as i32
@@ -15,8 +16,8 @@ pub fn display_score(mu: f64, config: &ScoringConfig) -> i32 {
 pub fn confidence_of(games_count: usize) -> ConfidenceLevel {
     match games_count {
         0..=4 => ConfidenceLevel::Provisional,
-        5..=14 => ConfidenceLevel::Settling,
-        _ => ConfidenceLevel::Established,
+        MIN_RANKED_GAMES.. => ConfidenceLevel::Established,
+        _ => ConfidenceLevel::Settling,
     }
 }
 
@@ -86,9 +87,14 @@ struct Totals {
 impl Totals {
     fn metrics(&self, p: &IngestParticipant) -> [f64; 6] {
         let ka = p.kills.max(0) as f64 + p.assists.max(0) as f64;
+        let kp = if self.kills <= 0.0 {
+            0.0
+        } else {
+            (ka / self.kills).clamp(0.0, 1.0)
+        };
         [
             (ka / p.deaths.max(1) as f64).ln_1p(),
-            ka / self.kills.max(1.0),
+            kp,
             p.total_damage_to_champions.max(0) as f64 / self.damage.max(1.0),
             p.total_damage_taken.max(0) as f64 / self.damage_taken.max(1.0),
             p.total_heal.max(0) as f64 / self.heal.max(1.0),
@@ -157,6 +163,127 @@ fn performance(metrics: &[[f64; 6]]) -> Vec<f64> {
         *v = (*v).clamp(-1.0, 1.0);
     }
     scores
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchParticipantScore {
+    pub participant_id: i32,
+    pub score: f64,
+    pub kill_participation: f64,
+    pub damage_share: f64,
+    pub damage_taken_share: f64,
+    pub heal_share: f64,
+    pub is_mvp: bool,
+    pub is_svp: bool,
+}
+
+pub fn score_match_participants(game: &MatchIngestPayload) -> HashMap<i32, MatchParticipantScore> {
+    let mut by_team: BTreeMap<i32, Vec<&IngestParticipant>> = BTreeMap::new();
+    for p in &game.participants {
+        by_team.entry(p.team_id).or_default().push(p);
+    }
+
+    let mut result: HashMap<i32, MatchParticipantScore> =
+        HashMap::with_capacity(game.participants.len());
+    let mut best_winner: Option<(i32, f64, i32, i32)> = None;
+    let mut best_loser: Option<(i32, f64, i32, i32)> = None;
+
+    for (team_id, members) in by_team {
+        let t = totals(game, team_id);
+        let metrics: Vec<[f64; 6]> = members.iter().map(|p| t.metrics(p)).collect();
+        let perf = if members.len() >= 2 {
+            performance(&metrics)
+        } else {
+            vec![0.0; members.len()]
+        };
+
+        for ((p, m), rel) in members.into_iter().zip(metrics).zip(perf) {
+            let ka = p.kills.max(0) as f64 + p.assists.max(0) as f64;
+            let kda = ka / p.deaths.max(1) as f64;
+            let kp = if m[1].is_finite() {
+                m[1].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let damage_share = if m[2].is_finite() {
+                m[2].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let damage_taken_share = if m[3].is_finite() {
+                m[3].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let heal_share = if m[4].is_finite() {
+                m[4].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let base = if p.win { 7.5 } else { 6.0 };
+            let kda_bonus = ((kda.ln_1p() - 1.2) * 0.6).clamp(-1.0, 1.8);
+            let kp_bonus = ((kp - 0.45) * 2.0).clamp(-0.8, 1.2);
+            let raw = base + rel * 2.5 + kda_bonus * 0.4 + kp_bonus * 0.4;
+            let score = if raw.is_finite() {
+                raw.clamp(1.0, 15.0)
+            } else {
+                base
+            };
+
+            let kda_net = p.kills.saturating_add(p.assists).saturating_sub(p.deaths);
+            let cand = (
+                p.participant_id,
+                score,
+                p.total_damage_to_champions,
+                kda_net,
+            );
+            let slot = if p.win {
+                &mut best_winner
+            } else {
+                &mut best_loser
+            };
+            let replace = match *slot {
+                None => true,
+                Some((best_id, best_score, best_dmg, best_net)) => score
+                    .total_cmp(&best_score)
+                    .then_with(|| p.total_damage_to_champions.cmp(&best_dmg))
+                    .then_with(|| kda_net.cmp(&best_net))
+                    .then_with(|| best_id.cmp(&p.participant_id))
+                    .is_gt(),
+            };
+            if replace {
+                *slot = Some(cand);
+            }
+
+            result.insert(
+                p.participant_id,
+                MatchParticipantScore {
+                    participant_id: p.participant_id,
+                    score,
+                    kill_participation: kp,
+                    damage_share,
+                    damage_taken_share,
+                    heal_share,
+                    is_mvp: false,
+                    is_svp: false,
+                },
+            );
+        }
+    }
+
+    if let Some((pid, ..)) = best_winner {
+        if let Some(entry) = result.get_mut(&pid) {
+            entry.is_mvp = true;
+        }
+    }
+    if let Some((pid, ..)) = best_loser {
+        if let Some(entry) = result.get_mut(&pid) {
+            entry.is_svp = true;
+        }
+    }
+
+    result
 }
 
 pub fn replay_all_matches(
@@ -275,6 +402,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn confidence_changes_at_five_and_ten_games() {
+        for (games, expected) in [
+            (0, ConfidenceLevel::Provisional),
+            (4, ConfidenceLevel::Provisional),
+            (5, ConfidenceLevel::Settling),
+            (9, ConfidenceLevel::Settling),
+            (10, ConfidenceLevel::Established),
+            (15, ConfidenceLevel::Established),
+        ] {
+            assert_eq!(confidence_of(games), expected, "{games} games");
+        }
+    }
+
+    #[test]
     fn upset_and_alias_replay() {
         let ids = ["a".to_owned(), "b".to_owned()];
         let map = HashMap::from([
@@ -314,6 +455,7 @@ mod tests {
         let pure =
             DEFAULT_SIGMA.powi(2) / (2.0 * (DEFAULT_SIGMA.powi(2) + BETA.powi(2))).sqrt() / 2.0;
         assert!((d[0].mu_after - DEFAULT_MU - pure).abs() < 1e-10);
+        assert!(d[0].sigma_after < DEFAULT_SIGMA);
         assert!(d[0].delta > 0 && d[1].delta < 0 && d[2].delta > d[0].delta && d[3].delta < 0);
         assert_eq!(result.ratings["a"].games_count, 2);
         assert_ne!(
@@ -469,5 +611,111 @@ mod tests {
         let a = [(29.0, 4.0)];
         let b = [(22.0, 6.0)];
         assert!((predict_win_prob(&a, &b) + predict_win_prob(&b, &a) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn score_match_assigns_single_mvp_and_svp_with_finite_scores() {
+        let mut participants = Vec::new();
+        for i in 1..=5 {
+            participants.push(IngestParticipant {
+                participant_id: i,
+                team_id: 100,
+                win: true,
+                kills: if i == 2 { 12 } else { 2 },
+                deaths: if i == 2 { 1 } else { 4 },
+                assists: if i == 2 { 10 } else { 3 },
+                total_damage_to_champions: if i == 2 { 32000 } else { 9000 },
+                total_damage_taken: if i == 2 { 18000 } else { 12000 },
+                total_heal: if i == 2 { 6000 } else { 2000 },
+                ..Default::default()
+            });
+        }
+        for i in 6..=10 {
+            participants.push(IngestParticipant {
+                participant_id: i,
+                team_id: 200,
+                win: false,
+                kills: if i == 8 { 9 } else { 1 },
+                deaths: if i == 8 { 2 } else { 6 },
+                assists: if i == 8 { 6 } else { 2 },
+                total_damage_to_champions: if i == 8 { 28000 } else { 7000 },
+                total_damage_taken: if i == 8 { 19000 } else { 11000 },
+                total_heal: if i == 8 { 4500 } else { 1500 },
+                ..Default::default()
+            });
+        }
+        let game = MatchIngestPayload {
+            participants,
+            ..Default::default()
+        };
+        let scored = score_match_participants(&game);
+        assert_eq!(scored.len(), 10);
+        assert!(scored
+            .values()
+            .all(|s| s.score.is_finite() && (1.0..=15.0).contains(&s.score)));
+        assert_eq!(scored.values().filter(|s| s.is_mvp).count(), 1);
+        assert_eq!(scored.values().filter(|s| s.is_svp).count(), 1);
+        assert!(scored[&2].is_mvp);
+        assert!(scored[&8].is_svp);
+        assert!(scored[&2].score > scored[&1].score);
+        assert!(scored[&8].score > scored[&6].score);
+
+        // 全零边界数据也必须安全且唯一给出 MVP / SVP。
+        let zero_game = MatchIngestPayload {
+            participants: vec![
+                IngestParticipant {
+                    participant_id: 1,
+                    team_id: 100,
+                    win: true,
+                    ..Default::default()
+                },
+                IngestParticipant {
+                    participant_id: 2,
+                    team_id: 100,
+                    win: true,
+                    ..Default::default()
+                },
+                IngestParticipant {
+                    participant_id: 3,
+                    team_id: 200,
+                    win: false,
+                    ..Default::default()
+                },
+                IngestParticipant {
+                    participant_id: 4,
+                    team_id: 200,
+                    win: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let zero_scores = score_match_participants(&zero_game);
+        assert!(zero_scores.values().all(|s| s.score.is_finite()));
+        assert!(zero_scores[&1].is_mvp);
+        assert!(!zero_scores[&2].is_mvp);
+        assert!(zero_scores[&3].is_svp);
+        assert!(!zero_scores[&4].is_svp);
+    }
+
+    #[test]
+    fn zero_team_kills_with_assists_clamps_kill_participation() {
+        let game = MatchIngestPayload {
+            participants: vec![IngestParticipant {
+                participant_id: 1,
+                team_id: 100,
+                win: false,
+                kills: 0,
+                deaths: 3,
+                assists: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let scored = score_match_participants(&game);
+        assert!(scored[&1].score.is_finite());
+        assert_eq!(scored[&1].kill_participation, 0.0);
+        let stats = aggregate_stats([(&game, &game.participants[0])]);
+        assert_eq!(stats.avg_kill_participation, 0.0);
     }
 }

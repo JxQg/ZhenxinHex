@@ -53,14 +53,31 @@ async fn credentials(refresh: bool) -> Result<Credentials, LcuError> {
     Ok(c)
 }
 
+fn validate_lcu_path(path: &str) -> Result<String, LcuError> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\\')
+        || trimmed.contains('#')
+        || trimmed.contains('\0')
+    {
+        return Err(LcuError::Invalid("非法的 LCU 请求路径".into()));
+    }
+    let path_only = trimmed.split('?').next().unwrap_or(trimmed);
+    for seg in path_only.split('/') {
+        if seg == "." || seg == ".." {
+            return Err(LcuError::Invalid("LCU 请求路径禁止相对跳转".into()));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn request(path: &str) -> Result<Response, LcuError> {
+    let validated = validate_lcu_path(path)?;
     for retry in [false, true] {
         let c = credentials(retry).await?;
-        let url = format!(
-            "https://127.0.0.1:{}/{}",
-            c.port,
-            path.trim_start_matches('/')
-        );
+        let url = format!("https://127.0.0.1:{}/{validated}", c.port);
         match LOCAL
             .get(url)
             .basic_auth("riot", Some(&c.token))

@@ -1,4 +1,4 @@
-//! ZhenxinHex 视觉主题与色彩令牌（深色哑光电竞风 / 浅色模式双主题）。
+//! ZhenxinHex 视觉主题与色彩令牌（海克斯鎏金战术台深/浅双主题）。
 //!
 //! 提供统一的 `Palette` 结构体供自绘组件（侧栏、状态栏、趋势图、对局行等）使用，
 //! 并同步更新 `gpui_kit::component::Theme` 的 `colors` 与 `tokens`，保证内置组件观感一致。
@@ -47,11 +47,14 @@ pub struct Palette {
     pub text_secondary: Hsla,
     /// 弱化提示文本。
     pub text_muted: Hsla,
-    /// 品牌主强调色 / 蓝方强调色（海克斯青）。
+    /// 品牌主强调色（海克斯鎏金）。
     pub accent: Hsla,
     pub accent_soft: Hsla,
     pub accent_hover: Hsla,
     pub accent_fg: Hsla,
+    /// 蓝方阵营强调色。
+    pub blue: Hsla,
+    pub blue_soft: Hsla,
     /// 红方 / 负向 / 危险色。
     pub red: Hsla,
     pub red_soft: Hsla,
@@ -77,60 +80,64 @@ impl Palette {
         }
     }
 
-    /// 深色哑光电竞风（默认）。
+    /// 深色海克斯鎏金战术台（默认）。
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            bg_canvas: hex(0x0D1117),
-            bg_chrome: hex(0x101620),
-            bg_card: hex(0x141A23),
-            bg_elevated: hex(0x1C2430),
-            bg_hover: hex(0x232D3D),
-            border: hex(0x263142),
-            border_strong: hex(0x334155),
-            text_primary: hex(0xE6EDF3),
-            text_secondary: hex(0x9FB0C3),
-            text_muted: hex(0x6E7F94),
-            accent: hex(0x38BDF8),
-            accent_soft: hexa(0x38BDF8, 0.14),
-            accent_hover: hex(0x7DD3FC),
-            accent_fg: hex(0x08131E),
-            red: hex(0xF43F5E),
-            red_soft: hexa(0xF43F5E, 0.14),
+            bg_canvas: hex(0x0A0F18),
+            bg_chrome: hex(0x0D131F),
+            bg_card: hex(0x111824),
+            bg_elevated: hex(0x172030),
+            bg_hover: hex(0x1E2A3D),
+            border: hex(0x223047),
+            border_strong: hex(0x334563),
+            text_primary: hex(0xE8EEF6),
+            text_secondary: hex(0x9EB0C7),
+            text_muted: hex(0x7386A0),
+            accent: hex(0xC8AA6E),
+            accent_soft: hexa(0xC8AA6E, 0.14),
+            accent_hover: hex(0xDCC28A),
+            accent_fg: hex(0x0B0F17),
+            blue: hex(0x3B82F6),
+            blue_soft: hexa(0x3B82F6, 0.14),
+            red: hex(0xE11D48),
+            red_soft: hexa(0xE11D48, 0.14),
             green: hex(0x10B981),
             green_soft: hexa(0x10B981, 0.14),
             amber: hex(0xF59E0B),
-            amber_soft: hexa(0xF59E0B, 0.14),
-            blue_team_bg: hexa(0x38BDF8, 0.08),
-            red_team_bg: hexa(0xF43F5E, 0.08),
+            amber_soft: hexa(0xF59E0B, 0.16),
+            blue_team_bg: hexa(0x3B82F6, 0.08),
+            red_team_bg: hexa(0xE11D48, 0.08),
         }
     }
 
-    /// 浅色清爽模式。
+    /// 浅色哑光金模式。
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            bg_canvas: hex(0xF1F5F9),
-            bg_chrome: hex(0xE8EEF5),
+            bg_canvas: hex(0xF4F6F9),
+            bg_chrome: hex(0xE9EEF5),
             bg_card: hex(0xFFFFFF),
-            bg_elevated: hex(0xF8FAFC),
-            bg_hover: hex(0xE2E8F0),
-            border: hex(0xCBD5E1),
-            border_strong: hex(0x94A3B8),
-            text_primary: hex(0x0F172A),
-            text_secondary: hex(0x334155),
-            text_muted: hex(0x64748B),
-            accent: hex(0x0284C7),
-            accent_soft: hexa(0x0284C7, 0.12),
-            accent_hover: hex(0x0369A1),
+            bg_elevated: hex(0xF7F9FC),
+            bg_hover: hex(0xE6ECF4),
+            border: hex(0xD2DCE8),
+            border_strong: hex(0xB4C2D4),
+            text_primary: hex(0x111B2B),
+            text_secondary: hex(0x3B4D66),
+            text_muted: hex(0x62748E),
+            accent: hex(0x9A7B3E),
+            accent_soft: hexa(0x9A7B3E, 0.13),
+            accent_hover: hex(0x84672F),
             accent_fg: hex(0xFFFFFF),
+            blue: hex(0x2563EB),
+            blue_soft: hexa(0x2563EB, 0.11),
             red: hex(0xE11D48),
             red_soft: hexa(0xE11D48, 0.10),
             green: hex(0x059669),
-            green_soft: hexa(0x059669, 0.10),
-            amber: hex(0xD97706),
-            amber_soft: hexa(0xD97706, 0.10),
-            blue_team_bg: hexa(0x0284C7, 0.08),
+            green_soft: hexa(0x059669, 0.11),
+            amber: hex(0xB45309),
+            amber_soft: hexa(0xB45309, 0.11),
+            blue_team_bg: hexa(0x2563EB, 0.08),
             red_team_bg: hexa(0xE11D48, 0.08),
         }
     }
@@ -147,8 +154,8 @@ pub fn apply_theme(pref: ThemePreference, cx: &mut App) {
     let p = Palette::for_pref(pref);
     let theme = Theme::global_mut(cx);
 
-    theme.radius = px(6.0);
-    theme.radius_lg = px(8.0);
+    theme.radius = px(4.0);
+    theme.radius_lg = px(4.0);
     theme.font_size = px(13.0);
     theme.mono_font_size = px(12.0);
     theme.shadow = false;

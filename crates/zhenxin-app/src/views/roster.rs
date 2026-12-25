@@ -1,27 +1,25 @@
-//! 名单排行榜视图：展示评分榜单、多账号绑定/解绑、一键全名单同步、
-//! 管理员新增玩家（支持 LCU `name#tag` 查找）及评分参数配置/全量重算。
+//! 名单排行榜视图：拆分正式榜（满 10 场有效内战）与定级中区域，支持快捷添加抽屉、
+//! 一键同步全名单、展开绑定账号明细与联动右侧好友栏。
 
-use crate::state::{RosterState, SummonerSnapshot};
+use crate::state::{LookupState, RosterState, SummonerSnapshot};
 use crate::theme::Palette;
 use crate::ui::{badge_pill, confidence_badge};
-use crate::views::{action_btn, card, section_title, ActionCb, StrBoolCb, StrCb, StrPairCb};
+use crate::views::{action_btn, card, section_title, ActionCb, StrCb};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Div, Entity, FontWeight, InteractiveElement as _, ParentElement as _, Styled as _,
+    div, px, Div, Entity, FontWeight, InteractiveElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _,
 };
-use zhenxin_core::PlayerProfile;
+use std::collections::HashSet;
+use zhenxin_core::{PlayerProfile, MIN_RANKED_GAMES};
 
 /// 名单榜视图所需的输入控件实体。
 pub struct RosterInputs<'a> {
     pub add_display_name: &'a Entity<InputState>,
     pub add_note: &'a Entity<InputState>,
     pub add_riot_query: &'a Entity<InputState>,
-    pub cfg_min_matches: &'a Entity<InputState>,
-    pub cfg_min_duration: &'a Entity<InputState>,
-    pub cfg_perf_weight: &'a Entity<InputState>,
-    pub cfg_display_base: &'a Entity<InputState>,
-    pub cfg_display_scale: &'a Entity<InputState>,
 }
 
 /// 名单榜视图交互回调。
@@ -30,34 +28,43 @@ pub struct RosterCallbacks {
     pub on_toggle_expand: StrCb,
     pub on_sync_roster: ActionCb,
     pub on_refresh: ActionCb,
+    pub on_toggle_add_drawer: ActionCb,
+    pub on_open_friends_dock: ActionCb,
     pub on_lookup_riot: ActionCb,
     pub on_create_player: ActionCb,
-    pub on_bind_to_selected: StrBoolCb,
-    pub on_unbind_account: StrPairCb,
-    pub on_delete_player: StrPairCb,
-    pub on_save_config: ActionCb,
-    pub on_recompute: ActionCb,
+    pub on_add_current_lcu: ActionCb,
 }
 
-/// 渲染名单排行榜与管理面板。
+/// 渲染名单排行榜视图。
 #[allow(clippy::too_many_arguments)]
 pub fn render_roster_view(
     roster: &RosterState,
     expanded_player_id: Option<&str>,
+    selected_player_id: Option<&str>,
     search_keyword: &str,
-    lookup_result: Option<&SummonerSnapshot>,
-    lookup_error: Option<&str>,
-    is_admin: bool,
+    show_add_drawer: bool,
+    lookup: &LookupState,
+    lookup_query_matches: bool,
+    current_lcu: Option<&SummonerSnapshot>,
+    can_add_member: bool,
+    enrolling_puuids: &HashSet<String>,
     sync_running: bool,
     inputs: RosterInputs<'_>,
     palette: Palette,
     cb: RosterCallbacks,
 ) -> Div {
-    let mut sorted: Vec<&PlayerProfile> = roster
+    let kw = search_keyword.trim().to_lowercase();
+    let roster_puuids: HashSet<&str> = roster
+        .players
+        .iter()
+        .flat_map(|p| p.accounts.iter().map(|a| a.puuid.as_str()))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut filtered: Vec<&PlayerProfile> = roster
         .players
         .iter()
         .filter(|p| {
-            let kw = search_keyword.trim().to_lowercase();
             if kw.is_empty() {
                 return true;
             }
@@ -71,7 +78,7 @@ pub fn render_roster_view(
             })
         })
         .collect();
-    sorted.sort_by(|a, b| {
+    filtered.sort_by(|a, b| {
         b.rating
             .display_score
             .cmp(&a.rating.display_score)
@@ -79,10 +86,22 @@ pub fn render_roster_view(
             .then_with(|| a.display_name.cmp(&b.display_name))
     });
 
+    let formal: Vec<&PlayerProfile> = filtered
+        .iter()
+        .copied()
+        .filter(|p| p.rating.games_count >= MIN_RANKED_GAMES)
+        .collect();
+    let placing: Vec<&PlayerProfile> = filtered
+        .iter()
+        .copied()
+        .filter(|p| p.rating.games_count < MIN_RANKED_GAMES)
+        .collect();
+
     let on_sync = cb.on_sync_roster.clone();
     let on_refresh = cb.on_refresh.clone();
+    let on_toggle_add = cb.on_toggle_add_drawer.clone();
     let toolbar = card(palette)
-        .py_3()
+        .py(px(10.0))
         .flex()
         .items_center()
         .justify_between()
@@ -92,21 +111,26 @@ pub fn render_roster_view(
             div()
                 .flex()
                 .items_center()
-                .gap_3()
+                .gap(px(10.0))
                 .flex_wrap()
-                .child(section_title("名单排行榜", palette))
+                .child(section_title("内战名单排行榜", palette))
                 .child(badge_pill(
-                    format!("{} 人", roster.players.len()),
-                    palette.accent_soft,
-                    palette.accent,
+                    format!("{} 位玩家", roster.players.len()),
+                    palette.bg_elevated,
+                    palette.text_secondary,
                 ))
                 .child(badge_pill(
                     format!(
-                        "有效内战 {} / {} 场",
+                        "{} / {} 场有效内战",
                         roster.valid_matches, roster.total_matches
                     ),
                     palette.bg_elevated,
                     palette.text_secondary,
+                ))
+                .child(badge_pill(
+                    "满 10 场计入正式榜",
+                    palette.accent_soft,
+                    palette.accent,
                 ))
                 .when(roster.from_offline_cache, |el| {
                     el.child(badge_pill("离线缓存", palette.amber_soft, palette.amber))
@@ -117,6 +141,33 @@ pub fn render_roster_view(
                 .flex()
                 .items_center()
                 .gap_2()
+                .when(can_add_member, |el| {
+                    el.child(action_btn(
+                        "ros-toggle-add-btn",
+                        if show_add_drawer {
+                            "收起添加"
+                        } else {
+                            "+ 添加成员"
+                        },
+                        if show_add_drawer {
+                            palette.accent_soft
+                        } else {
+                            palette.bg_elevated
+                        },
+                        if show_add_drawer {
+                            palette.accent
+                        } else {
+                            palette.text_primary
+                        },
+                        palette.bg_hover,
+                        if show_add_drawer {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
+                        move |w, cx| on_toggle_add(w, cx),
+                    ))
+                })
                 .child(action_btn(
                     "ros-refresh-btn",
                     "刷新",
@@ -145,95 +196,153 @@ pub fn render_roster_view(
                 )),
         );
 
-    let mut root = div().w_full().flex().flex_col().gap_4().child(toolbar);
+    let mut root = div().w_full().flex().flex_col().gap_3().child(toolbar);
 
     if let Some(err) = &roster.error {
         root = root.child(
             card(palette)
                 .border_color(palette.red)
                 .bg(palette.red_soft)
-                .text_size(px(12.5))
+                .py_2()
+                .text_size(px(12.0))
                 .text_color(palette.red)
                 .child(err.clone()),
         );
     }
 
-    // 排行榜表体
-    let list_card = if sorted.is_empty() {
-        card(palette)
-            .py_8()
-            .flex()
-            .justify_center()
-            .text_size(px(12.5))
-            .text_color(palette.text_muted)
-            .child(if roster.loading {
-                "正在加载名单..."
-            } else {
-                "暂无匹配的名单玩家"
-            })
-    } else {
-        let header = div()
-            .px_3()
-            .py_2()
-            .flex()
-            .items_center()
-            .gap_3()
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.text_muted)
-            .border_b_1()
-            .border_color(palette.border)
-            .child(div().w(px(36.0)).child("#"))
-            .child(div().flex_1().child("玩家 / 绑定账号"))
-            .child(div().w(px(68.0)).child("评分"))
-            .child(div().w(px(74.0)).child("置信度"))
-            .child(div().w(px(86.0)).child("战绩"))
-            .child(div().w(px(62.0)).child("胜率"))
-            .child(div().w(px(58.0)).child("KDA"))
-            .child(div().w(px(58.0)).child("上局"))
-            .child(div().w(px(120.0)).child("操作"));
-
-        card(palette)
-            .p_0()
-            .overflow_hidden()
-            .child(header)
-            .children(sorted.iter().enumerate().map(|(idx, p)| {
-                let expanded = expanded_player_id == Some(p.id.as_str());
-                render_player_row(idx, p, expanded, is_admin, palette, &cb)
-            }))
-    };
-    root = root.child(list_card);
-
-    // 管理员区域：新增玩家 / 绑定小号 & 评分规则配置
-    if is_admin {
-        root = root.child(render_admin_add_panel(
-            lookup_result,
-            lookup_error,
+    if can_add_member && show_add_drawer {
+        root = root.child(render_add_member_drawer(
+            lookup,
+            lookup_query_matches,
+            current_lcu,
+            &roster_puuids,
+            enrolling_puuids,
             inputs.add_display_name,
             inputs.add_note,
             inputs.add_riot_query,
             palette,
             &cb,
         ));
-        root = root.child(render_admin_config_panel(
-            roster,
-            inputs.cfg_min_matches,
-            inputs.cfg_min_duration,
-            inputs.cfg_perf_weight,
-            inputs.cfg_display_base,
-            inputs.cfg_display_scale,
-            palette,
-            &cb,
-        ));
     }
-    root
+
+    if formal.is_empty() && placing.is_empty() {
+        return root.child(
+            card(palette)
+                .py_8()
+                .flex()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(palette.text_muted)
+                .child(if roster.loading {
+                    "正在加载名单..."
+                } else {
+                    "暂无匹配的名单玩家"
+                }),
+        );
+    }
+
+    let header = div()
+        .px_3()
+        .py_2()
+        .bg(palette.bg_elevated)
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.text_muted)
+        .child(div().w(px(36.0)).child("#"))
+        .child(div().flex_1().min_w(px(140.0)).child("玩家 / Riot ID"))
+        .child(div().w(px(108.0)).child("评分"))
+        .child(div().w(px(66.0)).child("置信度"))
+        .child(div().w(px(76.0)).child("战绩"))
+        .child(div().w(px(56.0)).child("胜率"))
+        .child(div().w(px(52.0)).child("KDA"))
+        .child(div().w(px(52.0)).child("上局"))
+        .child(div().w(px(108.0)).child("操作"));
+
+    let mut table_inner = div()
+        .w_full()
+        .min_w(px(760.0))
+        .flex()
+        .flex_col()
+        .child(header);
+
+    if formal.is_empty() {
+        table_inner = table_inner.child(
+            div()
+                .px_3()
+                .py_4()
+                .border_t_1()
+                .border_color(palette.border)
+                .text_size(px(12.0))
+                .text_color(palette.text_muted)
+                .child("暂无满 10 场有效内战的正式榜玩家"),
+        );
+    } else {
+        table_inner = table_inner.children(formal.iter().enumerate().map(|(idx, p)| {
+            let expanded = expanded_player_id == Some(p.id.as_str());
+            let selected = selected_player_id == Some(p.id.as_str());
+            render_player_row(idx, true, p, expanded, selected, palette, &cb)
+        }));
+    }
+
+    let placing_divider = div()
+        .px_3()
+        .py(px(6.0))
+        .bg(palette.bg_elevated)
+        .border_t_1()
+        .border_color(palette.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_size(px(11.5))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.amber)
+                .child("定级中（未满 10 场有效内战 · 正常参与内部评分更新）"),
+        )
+        .child(
+            div()
+                .text_color(palette.text_muted)
+                .child(format!("{} 人", placing.len())),
+        );
+    table_inner = table_inner.child(placing_divider);
+
+    if placing.is_empty() {
+        table_inner = table_inner.child(
+            div()
+                .px_3()
+                .py_3()
+                .border_t_1()
+                .border_color(palette.border)
+                .text_size(px(11.5))
+                .text_color(palette.text_muted)
+                .child("暂无定级中玩家"),
+        );
+    } else {
+        table_inner = table_inner.children(placing.iter().enumerate().map(|(idx, p)| {
+            let expanded = expanded_player_id == Some(p.id.as_str());
+            let selected = selected_player_id == Some(p.id.as_str());
+            render_player_row(idx, false, p, expanded, selected, palette, &cb)
+        }));
+    }
+
+    let table = card(palette)
+        .p_0()
+        .overflow_hidden()
+        .child(div().w_full().overflow_x_scrollbar().child(table_inner));
+
+    root.child(table)
 }
 
 fn render_player_row(
     idx: usize,
+    is_formal: bool,
     p: &PlayerProfile,
     expanded: bool,
-    is_admin: bool,
+    selected: bool,
     palette: Palette,
     cb: &RosterCallbacks,
 ) -> Div {
@@ -247,6 +356,64 @@ fn render_player_row(
         ("—".to_string(), palette.text_muted)
     };
 
+    let primary_acc = p
+        .accounts
+        .iter()
+        .find(|a| a.is_primary)
+        .or_else(|| p.accounts.first())
+        .map(|a| {
+            if a.tag_line.is_empty() {
+                a.game_name.clone()
+            } else {
+                format!("{}#{}", a.game_name, a.tag_line)
+            }
+        })
+        .unwrap_or_else(|| "未绑定账号".to_string());
+
+    let rank_cell = if is_formal {
+        div()
+            .w(px(24.0))
+            .h(px(24.0))
+            .rounded(px(4.0))
+            .bg(if idx == 0 {
+                palette.accent_soft
+            } else {
+                palette.bg_elevated
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(if idx == 0 {
+                palette.accent
+            } else {
+                palette.text_secondary
+            })
+            .child((idx + 1).to_string())
+    } else {
+        div()
+            .text_size(px(11.5))
+            .text_color(palette.text_muted)
+            .child("—")
+    };
+
+    let score_cell = if is_formal {
+        div()
+            .w(px(108.0))
+            .text_size(px(13.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(palette.accent)
+            .child(p.rating.display_score.to_string())
+    } else {
+        div().w(px(108.0)).child(badge_pill(
+            format!("定级中 {}/{MIN_RANKED_GAMES}", p.rating.games_count),
+            palette.amber_soft,
+            palette.amber,
+        ))
+    };
+
+    let row_key = if is_formal { "ros-f" } else { "ros-p" };
     let pid_open = p.id.clone();
     let on_open = cb.on_open_record.clone();
     let pid_exp = p.id.clone();
@@ -257,21 +424,20 @@ fn render_player_row(
         .py_2()
         .flex()
         .items_center()
-        .gap_3()
+        .gap_2()
         .border_t_1()
         .border_color(palette.border)
-        .hover(|s| s.bg(palette.bg_hover))
-        .child(
-            div()
-                .w(px(36.0))
-                .text_size(px(12.0))
-                .text_color(palette.text_muted)
-                .child((idx + 1).to_string()),
-        )
+        .bg(if selected {
+            palette.accent_soft
+        } else {
+            palette.bg_card
+        })
+        .when(!selected, |el| el.hover(|s| s.bg(palette.bg_hover)))
+        .child(div().w(px(36.0)).child(rank_cell))
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(140.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -282,9 +448,10 @@ fn render_player_row(
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
+                                .truncate()
                                 .child(p.display_name.clone()),
                         )
                         .when(!p.note.is_empty(), |el| {
@@ -293,70 +460,59 @@ fn render_player_row(
                                 palette.bg_elevated,
                                 palette.text_muted,
                             ))
-                        })
-                        .child(badge_pill(
-                            format!("{} 账号", p.accounts.len()),
-                            palette.bg_elevated,
-                            palette.text_secondary,
-                        )),
+                        }),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(10.5))
                         .text_color(palette.text_muted)
-                        .child(format!("μ {:.2} · σ {:.2}", p.rating.mu, p.rating.sigma)),
+                        .truncate()
+                        .child(format!("{primary_acc} · {} 账号", p.accounts.len())),
                 ),
         )
+        .child(score_cell)
         .child(
             div()
-                .w(px(68.0))
-                .text_size(px(14.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(palette.accent)
-                .child(p.rating.display_score.to_string()),
-        )
-        .child(
-            div()
-                .w(px(74.0))
+                .w(px(66.0))
                 .child(badge_pill(conf_label, palette.bg_elevated, conf_color)),
         )
         .child(
             div()
-                .w(px(86.0))
-                .text_size(px(12.0))
+                .w(px(76.0))
+                .text_size(px(11.5))
                 .text_color(palette.text_primary)
                 .child(format!("{}W {}L", p.rating.wins, p.rating.losses)),
         )
         .child(
             div()
-                .w(px(62.0))
-                .text_size(px(12.0))
+                .w(px(56.0))
+                .text_size(px(11.5))
                 .text_color(palette.text_secondary)
                 .child(format!("{win_rate:.1}%")),
         )
         .child(
             div()
-                .w(px(58.0))
-                .text_size(px(12.0))
+                .w(px(52.0))
+                .text_size(px(11.5))
                 .text_color(palette.text_secondary)
                 .child(format!("{:.2}", p.stats.kda)),
         )
         .child(
             div()
-                .w(px(58.0))
-                .text_size(px(12.0))
+                .w(px(52.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(delta_color)
                 .child(delta_text),
         )
         .child(
             div()
-                .w(px(120.0))
+                .w(px(108.0))
                 .flex()
                 .items_center()
                 .gap_1()
                 .child(action_btn(
-                    ("ros-rec", idx),
+                    (row_key, idx),
                     "战绩",
                     palette.accent_soft,
                     palette.accent,
@@ -365,7 +521,7 @@ fn render_player_row(
                     move |w, cx| on_open(pid_open.clone(), w, cx),
                 ))
                 .child(action_btn(
-                    ("ros-exp", idx),
+                    (if is_formal { "ros-fx" } else { "ros-px" }, idx),
                     if expanded { "收起" } else { "账号" },
                     palette.bg_elevated,
                     palette.text_secondary,
@@ -377,25 +533,16 @@ fn render_player_row(
 
     let mut container = div().flex().flex_col().child(row);
     if expanded {
-        let pid_del = p.id.clone();
-        let pname_del = p.display_name.clone();
-        let on_del = cb.on_delete_player.clone();
-        let pid_bind = p.id.clone();
-        let on_bind = cb.on_bind_to_selected.clone();
-
-        let mut detail = div()
+        let detail = div()
             .px_4()
-            .py_3()
+            .py(px(10.0))
             .bg(palette.bg_elevated)
             .border_t_1()
             .border_color(palette.border)
             .flex()
             .flex_col()
-            .gap_2()
-            .children(p.accounts.iter().enumerate().map(|(ai, acc)| {
-                let puuid_unb = acc.puuid.clone();
-                let pid_unb = p.id.clone();
-                let on_unb = cb.on_unbind_account.clone();
+            .gap(px(6.0))
+            .children(p.accounts.iter().map(|acc| {
                 let label = if acc.tag_line.is_empty() {
                     acc.game_name.clone()
                 } else {
@@ -406,6 +553,7 @@ fn render_player_row(
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .text_size(px(11.5))
                     .child(
                         div()
                             .flex()
@@ -416,79 +564,31 @@ fn render_player_row(
                                 palette.accent_soft,
                                 palette.accent,
                             ))
+                            .child(div().text_color(palette.text_primary).child(label))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(palette.text_primary)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
                                     .text_color(palette.text_muted)
                                     .child(acc.platform_id.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
                                     .text_color(palette.text_muted)
                                     .child(acc.puuid.clone()),
                             ),
                     )
-                    .when(is_admin, |el| {
-                        el.child(action_btn(
-                            ("ros-unb", idx * 100 + ai),
-                            "解绑",
-                            palette.red_soft,
-                            palette.red,
-                            palette.bg_hover,
-                            palette.red,
-                            move |w, cx| on_unb(puuid_unb.clone(), pid_unb.clone(), w, cx),
-                        ))
-                    })
             }));
-
-        if is_admin {
-            let mut ops = div().flex().items_center().gap_2().pt_1();
-            ops = ops.child(action_btn(
-                ("ros-bind-main", idx),
-                "绑定当前查找到的账号（设主号）",
-                palette.accent_soft,
-                palette.accent,
-                palette.bg_hover,
-                palette.accent,
-                move |w, cx| on_bind(pid_bind.clone(), true, w, cx),
-            ));
-            let pid_bind_sub = p.id.clone();
-            let on_bind_sub = cb.on_bind_to_selected.clone();
-            ops = ops.child(action_btn(
-                ("ros-bind-sub", idx),
-                "绑定当前查找到的账号（小号）",
-                palette.bg_elevated,
-                palette.text_secondary,
-                palette.bg_hover,
-                palette.border,
-                move |w, cx| on_bind_sub(pid_bind_sub.clone(), false, w, cx),
-            ));
-            ops = ops.child(action_btn(
-                ("ros-del", idx),
-                "删除玩家",
-                palette.red_soft,
-                palette.red,
-                palette.bg_hover,
-                palette.red,
-                move |w, cx| on_del(pid_del.clone(), pname_del.clone(), w, cx),
-            ));
-            detail = detail.child(ops);
-        }
         container = container.child(detail);
     }
     container
 }
 
-fn render_admin_add_panel(
-    lookup_result: Option<&SummonerSnapshot>,
-    lookup_error: Option<&str>,
+#[allow(clippy::too_many_arguments)]
+fn render_add_member_drawer(
+    lookup: &LookupState,
+    lookup_query_matches: bool,
+    current_lcu: Option<&SummonerSnapshot>,
+    roster_puuids: &HashSet<&str>,
+    enrolling_puuids: &HashSet<String>,
     display_name: &Entity<InputState>,
     note: &Entity<InputState>,
     riot_query: &Entity<InputState>,
@@ -497,49 +597,172 @@ fn render_admin_add_panel(
 ) -> Div {
     let on_lookup = cb.on_lookup_riot.clone();
     let on_create = cb.on_create_player.clone();
-    let mut box_div = card(palette)
+    let on_add_self = cb.on_add_current_lcu.clone();
+    let on_open_friends = cb.on_open_friends_dock.clone();
+    let on_close = cb.on_toggle_add_drawer.clone();
+    let can_add_self = current_lcu
+        .is_some_and(|s| !s.puuid.is_empty() && !roster_puuids.contains(s.puuid.as_str()));
+    let self_enrolling = current_lcu.is_some_and(|s| enrolling_puuids.contains(s.puuid.as_str()));
+    let lookup_enrolling = lookup
+        .result
+        .as_ref()
+        .is_some_and(|s| enrolling_puuids.contains(s.puuid.as_str()));
+    let can_commit_lookup =
+        !lookup.loading && !lookup_enrolling && lookup.result.is_some() && lookup_query_matches;
+
+    let header = div()
         .flex()
-        .flex_col()
-        .gap_3()
-        .child(section_title("管理员 · 新增玩家 / 查找账号", palette))
+        .items_center()
+        .justify_between()
+        .gap_2()
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .w(px(160.0))
-                        .child(Input::new(display_name).h(px(28.0))),
-                )
-                .child(div().w(px(160.0)).child(Input::new(note).h(px(28.0))))
-                .child(div().w(px(220.0)).child(Input::new(riot_query).h(px(28.0))))
-                .child(action_btn(
-                    "ros-lookup-btn",
-                    "LCU 查找",
-                    palette.bg_elevated,
-                    palette.text_secondary,
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.accent)
+                .child("快捷添加成员（普通成员与管理员均可用）"),
+        )
+        .child(
+            div()
+                .id("ros-add-close")
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .cursor_pointer()
+                .hover(|s| s.text_color(palette.text_primary))
+                .on_click(move |_, w, cx| on_close(w, cx))
+                .child("收起"),
+        );
+
+    let inputs_row = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .flex_wrap()
+        .child(
+            div()
+                .w(px(136.0))
+                .child(Input::new(display_name).h(px(28.0))),
+        )
+        .child(div().w(px(136.0)).child(Input::new(note).h(px(28.0))))
+        .child(div().w(px(208.0)).child(Input::new(riot_query).h(px(28.0))))
+        .child({
+            let lookup_loading = lookup.loading;
+            action_btn(
+                "ros-lookup-btn",
+                if lookup_loading {
+                    "查找中..."
+                } else {
+                    "LCU 查找"
+                },
+                palette.bg_elevated,
+                palette.text_secondary,
+                palette.bg_hover,
+                palette.border,
+                move |w, cx| {
+                    if !lookup_loading {
+                        on_lookup(w, cx);
+                    }
+                },
+            )
+        })
+        .child(action_btn(
+            "ros-create-btn",
+            if lookup_enrolling {
+                "加入中..."
+            } else {
+                "新增并绑定"
+            },
+            if can_commit_lookup {
+                palette.accent
+            } else {
+                palette.bg_elevated
+            },
+            if can_commit_lookup {
+                palette.accent_fg
+            } else {
+                palette.text_muted
+            },
+            if can_commit_lookup {
+                palette.accent_hover
+            } else {
+                palette.bg_elevated
+            },
+            if can_commit_lookup {
+                palette.accent
+            } else {
+                palette.border
+            },
+            move |w, cx| {
+                if !lookup_enrolling {
+                    on_create(w, cx);
+                }
+            },
+        ))
+        .when(can_add_self, |el| {
+            if self_enrolling {
+                el.child(badge_pill("加入中...", palette.accent_soft, palette.accent))
+            } else {
+                let label = current_lcu
+                    .map(|s| format!("加入当前账号 ({})", s.full_name()))
+                    .unwrap_or_else(|| "加入当前账号".to_string());
+                el.child(action_btn(
+                    "ros-add-self-btn",
+                    label,
+                    palette.green_soft,
+                    palette.green,
                     palette.bg_hover,
-                    palette.border,
-                    move |w, cx| on_lookup(w, cx),
+                    palette.green,
+                    move |w, cx| on_add_self(w, cx),
                 ))
-                .child(action_btn(
-                    "ros-create-btn",
-                    "新增并绑定",
-                    palette.accent,
-                    palette.accent_fg,
-                    palette.accent_hover,
-                    palette.accent,
-                    move |w, cx| on_create(w, cx),
+            }
+        })
+        .when(current_lcu.is_some() && !can_add_self, |el| {
+            el.child(badge_pill(
+                "当前账号已在名单",
+                palette.bg_elevated,
+                palette.text_muted,
+            ))
+        })
+        .child(action_btn(
+            "ros-open-friends-dock",
+            "从右侧好友添加",
+            palette.accent_soft,
+            palette.accent,
+            palette.bg_hover,
+            palette.accent,
+            move |w, cx| on_open_friends(w, cx),
+        ));
+
+    let mut box_div = card(palette)
+        .border_color(palette.accent)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(header)
+        .child(inputs_row);
+
+    if let Some(snap) = &lookup.result {
+        let status_prefix = if lookup_query_matches {
+            "已定位待新增账号"
+        } else {
+            "上次定位账号（输入已变更，请重新点击 LCU 查找）"
+        };
+        box_div = box_div.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(if lookup_query_matches {
+                    palette.green
+                } else {
+                    palette.amber
+                })
+                .child(format!(
+                    "{status_prefix}: {} · PUUID {}",
+                    snap.full_name(),
+                    snap.puuid
                 )),
         );
-    if let Some(snap) = lookup_result {
-        box_div = box_div.child(div().text_size(px(11.5)).text_color(palette.green).child(
-            format!("已定位账号: {} · PUUID {}", snap.full_name(), snap.puuid),
-        ));
     }
-    if let Some(err) = lookup_error {
+    if let Some(err) = &lookup.error {
         box_div = box_div.child(
             div()
                 .text_size(px(11.5))
@@ -548,87 +771,4 @@ fn render_admin_add_panel(
         );
     }
     box_div
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_admin_config_panel(
-    roster: &RosterState,
-    min_matches: &Entity<InputState>,
-    min_duration: &Entity<InputState>,
-    perf_weight: &Entity<InputState>,
-    display_base: &Entity<InputState>,
-    display_scale: &Entity<InputState>,
-    palette: Palette,
-    cb: &RosterCallbacks,
-) -> Div {
-    let on_save = cb.on_save_config.clone();
-    let on_recompute = cb.on_recompute.clone();
-    card(palette)
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(section_title("管理员 · 评分规则与重算", palette))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(cfg_field("最少名单人数", min_matches, 90.0, palette))
-                .child(cfg_field("最短时长(秒)", min_duration, 100.0, palette))
-                .child(cfg_field("表现权重(0~0.3)", perf_weight, 105.0, palette))
-                .child(cfg_field("展示基准分", display_base, 95.0, palette))
-                .child(cfg_field("展示比例", display_scale, 90.0, palette))
-                .child(action_btn(
-                    "ros-save-cfg-btn",
-                    "保存并重算",
-                    palette.accent,
-                    palette.accent_fg,
-                    palette.accent_hover,
-                    palette.accent,
-                    move |w, cx| on_save(w, cx),
-                ))
-                .child(action_btn(
-                    "ros-recompute-btn",
-                    "手动全量重算",
-                    palette.bg_elevated,
-                    palette.text_secondary,
-                    palette.bg_hover,
-                    palette.border,
-                    move |w, cx| on_recompute(w, cx),
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(palette.text_muted)
-                .child(format!(
-                    "当前生效: minRosterMatches={} · minDurationSecs={} · perfWeight={} · displayBase={} · displayScale={} · tau={}",
-                    roster.config.min_roster_matches,
-                    roster.config.min_duration_secs,
-                    roster.config.perf_weight,
-                    roster.config.display_base,
-                    roster.config.display_scale,
-                    roster.config.tau
-                )),
-        )
-}
-
-fn cfg_field(
-    label: &'static str,
-    input: &Entity<InputState>,
-    width_px: f32,
-    palette: Palette,
-) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(palette.text_muted)
-                .child(label),
-        )
-        .child(div().w(px(width_px)).child(Input::new(input).h(px(28.0))))
 }

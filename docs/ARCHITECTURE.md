@@ -2,12 +2,12 @@
 
 ## 1. 整体架构
 
-ZhenxinHex 采用前后端分离、核心逻辑共享的 4-crate Rust Workspace 结构。桌面客户端不再依赖 WebView2、Node.js 或 Vue，直接通过 GPUI 渲染原生窗口并与本机 LOL 客户端（LCU HTTP API）及自建服务端（Axum REST API）交互。
+ZhenxinHex 采用前后端分离、核心逻辑共享的 4-crate Rust Workspace 结构。桌面客户端通过 GPUI 原生渲染窗口，并与本机 LOL 客户端（LCU HTTP API）及同步服务端（Axum REST API）交互。
 
 ```mermaid
 flowchart LR
     LOL["LOL 客户端 (LCU HTTPS)"] -->|"5s 轮询 / 对局详情 / 房间成员 / 图标"| LCU["zhenxin-lcu"]
-    CDN["Riot Data Dragon CDN"] -.->|"图标兜底"| LCU
+    CDN["Data Dragon / Community Dragon"] -.->|"zh_CN 目录与图标兜底"| LCU
     LCU --> RT["zhenxin-app 后台 Tokio 线程"]
     RT <-->|"mpsc 通道 (120ms 泵取)"| UI["zhenxin-app GPUI 主线程"]
     RT -->|"HTTPS / Bearer Token"| SRV["zhenxin-server (Axum 0.8)"]
@@ -22,9 +22,9 @@ flowchart LR
 | Crate | 职责 | 关键依赖 |
 | --- | --- | --- |
 | `zhenxin-core` | 前后端共享 DTO 契约、有效自定义对局判定、OpenSkill（Plackett-Luce）评分引擎、均衡分队求解器 | `serde`, `serde_json`, `thiserror`, `chrono`, `uuid` |
-| `zhenxin-lcu` | 读取 Windows `LeagueClientUx.exe` 命令行/lockfile 凭据（非 Windows 为 stub）、纯 HTTP LCU 封装、LCU + Data Dragon 混合图标缓存 | `reqwest` (rustls), `moka`, `regex`, `ntapi`/`winapi` (Windows) |
+| `zhenxin-lcu` | 读取 Windows `LeagueClientUx.exe` 命令行/lockfile 凭据（非 Windows 为 stub）、纯 HTTP LCU 封装（含 Riot ID 控制字符清洗与 `alias/lookup` 查询、好友列表、`playerAugment1..6` 海克斯采集）、LCU + Data Dragon / Community Dragon 混合资源目录（`GameAssetCatalog`）与图标缓存 | `reqwest` (rustls), `moka`, `regex`, `ntapi`/`winapi` (Windows) |
 | `zhenxin-server` | REST API 路由、双 Token 鉴权中间件、SQLite WAL 事务与全量重算、容器化部署 | `axum 0.8`, `rusqlite` (bundled), `subtle`, `tower-http` |
-| `zhenxin-app` | GPUI 原生桌面壳层、4 个主视图、明暗双主题、Windows 系统托盘、本地配置与离线名单缓存 | `gpui-kit 1.1.0`, `tray-icon 0.29`, `image`, `winresource` |
+| `zhenxin-app` | GPUI 原生桌面壳层（44px 融合顶栏、左置侧栏开关、可拖拽调宽/可折叠左花名册速切栏与右联动抽屉、26px 底栏）、4 个常规主视图 + 独立管理模块 + 主舞台详尽对局详情、海克斯鎏金深/浅双外观、Windows 系统托盘（隐藏移除任务栏图标）、本地配置与离线名单缓存 | `gpui-kit 1.1.0`, `tray-icon 0.29`, `image`, `raw-window-handle`, `winapi` (Windows), `winresource` |
 
 ## 2. 数据库设计（SQLite WAL）
 
@@ -63,7 +63,7 @@ flowchart LR
 
 - 初始均值 `DEFAULT_MU = 25.0`，初始标准差 `DEFAULT_SIGMA = 25.0 / 3.0`，比赛方差参数 `BETA = DEFAULT_SIGMA / 2.0`，默认漂移参数 `tau = 0.083`。
 - 展示分公式：`display_score = round(display_base + (mu - 25.0) * display_scale)`（默认 `display_base = 1500`，`display_scale = 40.0`）。
-- 置信度分级：`0–4` 场为 `Provisional`（暂定），`5–14` 场为 `Settling`（定级中），`15` 场及以上为 `Established`（已定级）。
+- 置信度与定级门槛（`MIN_RANKED_GAMES = 10`）：`0–4` 场为 `Provisional`（暂定），`5–9` 场为 `Settling`（定级中），`10` 场及以上为 `Established`（已定级 / 计入正式排行榜）。OpenSkill 内部评分（`mu` / `sigma`）仍从第 1 场有效内战起正常更新，未满 10 场仅在排行榜中显示为 `定级中 (x/10)` 并排在已定级玩家之后，不影响内部收敛与分队预测。
 
 ### 全量重放与 Plackett-Luce 更新
 
@@ -93,18 +93,24 @@ flowchart LR
 - 方案排序键按量化整数顺序比较：`prob_gap`（胜率偏离 50% 程度） → `score_gap`（均分差） → `|blue.spread - red.spread|`（队内分数波动差）。
 - 客户端手改临时分数时，按 `mu = DEFAULT_MU + (eff_score - display_base) / display_scale` 反算临时 `mu` 后调用求解器，不影响服务端真实评分。
 
-## 6. 混合图标加载管线
+## 6. 混合资源目录与图标加载管线
 
-实现位于 `crates/zhenxin-lcu/src/assets.rs`（`AssetManager`）：
+实现位于 `crates/zhenxin-lcu/src/assets.rs`（`AssetManager` 与 `GameAssetCatalog`）：
 
-1. **内存缓存**：`moka::future::Cache`（最大 `1024` 条）。
-2. **本地磁盘缓存**：读取 `%LOCALAPPDATA%\ZhenxinHex\cache\assets\{champions,items,spells}\{id}.png`（验证 PNG 文件头）。
-3. **LCU 优先加载**：通过本地 `lol-game-data/assets/v1/...` 拉取英雄、装备与召唤师技能 PNG。
-4. **Data Dragon 兜底**：当客户端未运行或本地缺失时，从 `https://ddragon.leagueoflegends.com` 拉取最新版本索引与图片，校验 PNG 文件头后原子写入磁盘缓存。
+1. **内存缓存**：`moka::future::Cache`（最大 `1024` 条）缓存 PNG 图标字节，`RwLock<GameAssetCatalog>` 缓存英雄/装备/召唤师技能/海克斯中文名与图标路径映射。
+2. **本地磁盘缓存**：图标位于 `%LOCALAPPDATA%\ZhenxinHex\cache\assets\{champions,items,spells,augments}\{id}.png`（验证 PNG 文件头）；目录缓存位于 `%LOCALAPPDATA%\ZhenxinHex\cache\assets\catalog-zh_CN.json`。
+3. **LCU 优先加载**：通过本地 `lol-game-data/assets/v1/` 读取 `champion-summary.json`、`items.json`、`summoner-spells.json`、`cherry-augments.json`、`kiwi-augments.json` 与对应 PNG。
+4. **CDN 兜底**：未连接客户端或本地缺失分类时，回退拉取 Data Dragon `zh_CN`（英雄/装备/召唤师技能）与 Community Dragon `zh_cn`（海克斯目录及图标），校验 PNG 文件头后原子写入磁盘缓存。
 5. **GPU 纹理转换**：`zhenxin-app` 收到字节后在 `decode_png_render_image` 中交换 R/B 通道以匹配 GPUI 的 BGRA 纹理顺序。
 
 ## 7. GPUI 桌面壳层与并发模型
 
-- **窗口布局**：38px 自定义无边框标题栏（`TitleBar` + 全局搜索 + 主题切换） + 68px 左侧紧凑导航栏（战绩 / 名单榜 / 分组 / 设置） + 可滚动主内容区 + 28px 自定义底部状态栏（LCU 阶段 / 同步进度 / 服务端状态与角色徽章）。
-- **系统托盘**：基于 `tray-icon 0.29`，内嵌 `assets/tray-icon.png` 并提供「显示主窗口」「立即同步本人战绩」「退出 ZhenxinHex」菜单；关闭行为由 `minimize_to_tray` 配置控制。
-- **单向通道模型**：UI 主线程通过 `tokio::sync::mpsc::unbounded_channel` 向后台线程 `zhenxinhex-runtime` 发送 `AppCommand`；后台线程以 `5s` 周期轮询 LCU、执行异步 HTTP 与图标任务，通过 `std::sync::mpsc::channel` 推送 `AppEvent`；UI 主线程每 `120ms` 经 `cx.spawn_in` 泵取通道与托盘事件并按需触发 `cx.notify()`。
+- **窗口布局**：44px 融合无边框标题导航栏（`TitleBar` + 左置左侧栏折叠开关 + 离线快照徽章 [仅离线时展示] + 内联导航 [战绩 / 名单榜 / 均衡分组 / 管理 (仅管理员密钥校验通过后显示) / 设置] + 全局搜索 + 右侧抽屉折叠开关 + 主题切换） + 可拖拽调宽/可折叠左侧花名册速切栏（默认 `184px`，范围 `148–360px`，顶部置顶本机账号并以分割线隔开花名册主体） + 中央可滚动主舞台（海克斯鎏金深/浅双主题、4px 圆角、1px 分割线，战绩页默认锁定本机账号并在主舞台展开宽屏详尽对局详情） + 可拖拽调宽/可折叠右侧多态联动抽屉（默认 `282px`，范围 `220–480px`，专注实时房间 / LOL 好友一键添加） + 26px 自定义底部状态栏（LCU 阶段 / 同步进度 / 服务端状态与角色徽章）。
+- **系统托盘**：基于 `tray-icon 0.29`，内嵌 `assets/tray-icon.png` 并提供「显示主窗口」「立即同步本人战绩」「退出 ZhenxinHex」菜单；开启 `minimizeToTray`（Rust 字段 `minimize_to_tray`）后关闭窗口会调用 Win32 `ShowWindow(SW_HIDE)` 隐藏窗口并从任务栏移除图标，点击托盘左键或菜单「显示主窗口」时通过 `ShowWindow(SW_SHOW)` / `SW_RESTORE` 与 `SetForegroundWindow` 恢复。
+- **单向通道模型**：UI 主线程通过 `tokio::sync::mpsc::unbounded_channel` 向后台线程 `zhenxinhex-runtime` 发送 `AppCommand`；后台线程以 `5s` 周期轮询 LCU、拉取好友列表、按配置自动录入当前账号、执行异步 HTTP 与图标任务，通过 `std::sync::mpsc::channel` 推送 `AppEvent`；UI 主线程每 `120ms` 经 `cx.spawn_in` 泵取通道与托盘事件、清理到期瞬态提示并按需触发 `cx.notify()`。
+
+## 8. 成员添加与双令牌权限边界
+
+- **普通成员（`MEMBER_TOKEN`）**：除查询、上传对局与解析房间外，可执行 `POST /api/roster/players` 新增名单成员（覆盖 LCU 查找新增、好友一键添加、自定义房间新面孔录入以及客户端连接时自动加入名单）。
+- **管理员（`ADMIN_TOKEN`）**：拥有成员全部权限，另独占玩家编辑/删除、绑定/解绑小号、评分规则修改、手动全量重算以及单场有效内战手工覆写权限。客户端将普通访问令牌（`apiToken`）与管理员服务器密钥（`adminToken`）分离存储：仅当 `adminToken` 非空且通过 `GET /api/auth/whoami` 校验返回 `AuthRole::Admin` 后，才展示顶栏 **管理** 模块（`views/admin.rs`）及对局详情中的覆写操作；所有管理接口请求严格使用独立的 `admin_client` 发送。
+- **Riot ID 查找清洗**：`zhenxin-lcu` 与客户端在查询前会剔除从游戏客户端复制时常见的不可见 Unicode 格式/双向隔离控制字符（如 `U+2066` / `U+2069`、`U+200B..=U+200F`、`U+FEFF`），将全角 `＃` 归一化为 `#`，优先调用 `lol-summoner/v1/alias/lookup` 再经 `puuid` 拉取完整召唤师信息，未命中或无 `#` 时回退至 `lol-summoner/v1/summoners?name=...`。

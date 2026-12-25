@@ -2,7 +2,7 @@
 
 //! ZhenxinHex 桌面客户端主入口与 GPUI 根视图壳层。
 //!
-//! 布局结构：38px 自定义无边框标题栏 + 68px 左侧导航栏 + 可滚动主内容区 + 28px 底部状态栏。
+//! 布局结构：44px 融合标题导航栏 + 可折叠 184px 左侧花名册速切栏 + 可滚动主舞台 + 可折叠 282px 右侧多态联动抽屉 + 26px 底部状态栏。
 //! 同时集成 Windows 系统托盘（`tray-icon`）、本地配置与离线名单缓存持久化、
 //! 后台 Tokio 通道事件轮询以及 `zhenxin-core` 均衡分组引擎。
 
@@ -16,55 +16,105 @@ mod ui;
 mod views;
 
 use config::{
-    asset_cache_stats, clear_asset_cache, load_config, save_config, save_roster_cache, AppConfig,
+    asset_cache_stats, clear_asset_cache, load_config, load_roster_cache, save_config, AppConfig,
+    DEFAULT_DOCK_WIDTH, DEFAULT_RAIL_WIDTH, MAX_DOCK_WIDTH, MAX_RAIL_WIDTH, MIN_DOCK_WIDTH,
+    MIN_MAIN_STAGE_WIDTH, MIN_RAIL_WIDTH,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::TitleBar;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, size, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, IntoElement,
-    ParentElement as _, Render, RenderImage, Styled as _, Subscription, TaskExt as _, Window,
-    WindowBounds, WindowOptions,
+    canvas, div, px, size, App, AppContext as _, Bounds, ClipboardItem, Context, DispatchPhase,
+    Entity, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Render, RenderImage, Styled as _, Subscription, TaskExt as _,
+    Window, WindowBounds, WindowOptions,
 };
 use runtime::RuntimeHandle;
 use state::{
-    AppCommand, AppEvent, LcuStatus, NavTab, RecordViewState, RoomMode, RoomViewState, RosterState,
-    ServerStatus, SummonerSnapshot, SyncStatus,
+    sanitize_riot_query, AdminAuthStatus, AppCommand, AppEvent, DockTab, FeedbackScope,
+    FriendSnapshot, LcuStatus, LookupState, LookupTarget, NavTab, ParticipantAddTarget,
+    RecordQueryKey, RecordViewState, RoomMode, RoomViewState, RosterState, ServerStatus,
+    SyncStatus,
 };
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray::{AppTray, TrayAction};
-use ui::{sidebar, statusbar, titlebar};
-use views::{decode_png_render_image, record, room, roster, settings};
-use zhenxin_core::{balance_teams, BalanceMember, ScoringConfig, DEFAULT_MU};
+use ui::{dock, sidebar, statusbar, titlebar};
+use views::{admin, decode_png_render_image, record, room, roster, settings};
+use zhenxin_core::{balance_teams, BalanceMember, MatchDetailResponse, ScoringConfig, DEFAULT_MU};
+use zhenxin_lcu::{normalize_augment_mode, GameAssetCatalog};
 
 const DEFAULT_WIDTH: f32 = 1280.0;
 const DEFAULT_HEIGHT: f32 = 800.0;
 const MIN_WIDTH: f32 = 980.0;
 const MIN_HEIGHT: f32 = 640.0;
 const POLL_INTERVAL_MS: u64 = 120;
+const TRANSIENT_ERROR_SECS: u64 = 6;
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon-512.png");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResizeDrag {
+    side: ResizeSide,
+    start_x: f32,
+    start_width: f32,
+    other_actual_width: f32,
+    preview_width: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SidebarLayout {
+    show_rail: bool,
+    show_dock: bool,
+    rail_width: f32,
+    dock_width: f32,
+}
 
 struct ZhenxinApp {
     cfg: AppConfig,
     active_tab: NavTab,
+    rail_open: bool,
+    dock_open: bool,
+    dock_tab: DockTab,
+    show_add_member_drawer: bool,
+    user_picked_player: bool,
+    active_drag: Option<ResizeDrag>,
+    config_gen: u64,
+    icon_gen: u64,
+    enrolling_puuids: HashSet<String>,
     runtime: RuntimeHandle,
     tray: Option<AppTray>,
+    app_icon: Option<Arc<RenderImage>>,
     allow_close: Rc<Cell<bool>>,
     min_to_tray_flag: Rc<Cell<bool>>,
     lcu: LcuStatus,
     server: ServerStatus,
+    admin_auth: AdminAuthStatus,
     sync: SyncStatus,
     roster: RosterState,
     record: RecordViewState,
     room: RoomViewState,
     icon_cache: HashMap<String, Arc<RenderImage>>,
+    asset_catalog: GameAssetCatalog,
     expanded_player_id: Option<String>,
+    admin_selected_player_id: Option<String>,
+    admin_feedback: Option<(bool, String)>,
     search_keyword: String,
-    lookup_result: Option<SummonerSnapshot>,
-    lookup_error: Option<String>,
+    roster_lookup: LookupState,
+    admin_lookup: LookupState,
+    friends: Vec<FriendSnapshot>,
+    friends_loading: bool,
+    friends_error: Option<String>,
+    friends_show_all: bool,
     settings_notice: Option<String>,
     cache_bytes: u64,
     cache_files: usize,
@@ -72,6 +122,11 @@ struct ZhenxinApp {
     add_display_name: Entity<InputState>,
     add_note: Entity<InputState>,
     add_riot_query: Entity<InputState>,
+    admin_riot_query: Entity<InputState>,
+    admin_edit_name: Entity<InputState>,
+    admin_edit_note: Entity<InputState>,
+    admin_override_platform: Entity<InputState>,
+    admin_override_game_id: Entity<InputState>,
     cfg_min_matches: Entity<InputState>,
     cfg_min_duration: Entity<InputState>,
     cfg_perf_weight: Entity<InputState>,
@@ -79,6 +134,7 @@ struct ZhenxinApp {
     cfg_display_scale: Entity<InputState>,
     cfg_server_url: Entity<InputState>,
     cfg_api_token: Entity<InputState>,
+    cfg_admin_token: Entity<InputState>,
     cfg_uploader_name: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -86,25 +142,12 @@ struct ZhenxinApp {
 impl ZhenxinApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = load_config();
-        let cached_roster = config::load_roster_cache();
+        let cached_roster = load_roster_cache(&cfg.server_url);
         let mut roster_state = RosterState::default();
         if let Some(resp) = cached_roster {
             roster_state.apply_response(resp, true);
         }
         let (cache_bytes, cache_files) = asset_cache_stats();
-
-        let allow_close = Rc::new(Cell::new(false));
-        let min_to_tray_flag = Rc::new(Cell::new(cfg.minimize_to_tray));
-        let allow_close_cb = allow_close.clone();
-        let min_to_tray_cb = min_to_tray_flag.clone();
-        window.on_window_should_close(cx, move |window, _| {
-            if allow_close_cb.get() || !min_to_tray_cb.get() {
-                true
-            } else {
-                window.minimize_window();
-                false
-            }
-        });
 
         let tray = match AppTray::create("ZhenxinHex") {
             Ok(t) => Some(t),
@@ -114,6 +157,19 @@ impl ZhenxinApp {
             }
         };
 
+        let allow_close = Rc::new(Cell::new(false));
+        let min_to_tray_flag = Rc::new(Cell::new(cfg.minimize_to_tray && tray.is_some()));
+        let allow_close_cb = allow_close.clone();
+        let min_to_tray_cb = min_to_tray_flag.clone();
+        window.on_window_should_close(cx, move |window, _| {
+            if allow_close_cb.get() || !min_to_tray_cb.get() {
+                true
+            } else {
+                tray::hide_window_to_tray(window);
+                false
+            }
+        });
+
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索玩家昵称 / Riot ID..."));
         let add_display_name =
@@ -121,6 +177,14 @@ impl ZhenxinApp {
         let add_note = cx.new(|cx| InputState::new(window, cx).placeholder("备注（可选）"));
         let add_riot_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("name#tag（LCU 查找）"));
+        let admin_riot_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("name#tag（LCU 查找）"));
+        let admin_edit_name = cx.new(|cx| InputState::new(window, cx).placeholder("显示名"));
+        let admin_edit_note = cx.new(|cx| InputState::new(window, cx).placeholder("备注（可选）"));
+        let admin_override_platform =
+            cx.new(|cx| InputState::new(window, cx).placeholder("如 HN1 / CN"));
+        let admin_override_game_id =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入数字对局 ID"));
         let cfg_min_matches = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("6")
@@ -153,8 +217,13 @@ impl ZhenxinApp {
         });
         let cfg_api_token = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("MEMBER_TOKEN 或 ADMIN_TOKEN")
+                .placeholder("MEMBER_TOKEN 或通用访问令牌")
                 .default_value(cfg.api_token.clone())
+        });
+        let cfg_admin_token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ADMIN_TOKEN（校验通过后显示管理模块）")
+                .default_value(cfg.admin_token.clone())
         });
         let cfg_uploader_name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -162,6 +231,7 @@ impl ZhenxinApp {
                 .default_value(cfg.uploader_name.clone())
         });
         cfg_api_token.update(cx, |s, cx| s.set_masked(true, window, cx));
+        cfg_admin_token.update(cx, |s, cx| s.set_masked(true, window, cx));
 
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -173,26 +243,75 @@ impl ZhenxinApp {
                 }
             },
         );
+        let roster_query_sub = cx.subscribe_in(
+            &add_riot_query,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if sanitize_riot_query(&state.read(cx).value()).is_empty() {
+                        this.roster_lookup.invalidate();
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let admin_query_sub = cx.subscribe_in(
+            &admin_riot_query,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if sanitize_riot_query(&state.read(cx).value()).is_empty() {
+                        this.admin_lookup.invalidate();
+                    }
+                    cx.notify();
+                }
+            },
+        );
 
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.active_drag.take().is_some() {
+                cx.notify();
+            }
+        });
+
+        let app_icon = decode_png_render_image(APP_ICON_PNG);
         let runtime = RuntimeHandle::start(cfg.clone());
         let app = Self {
             cfg,
             active_tab: NavTab::Record,
+            rail_open: true,
+            dock_open: true,
+            dock_tab: DockTab::Room,
+            show_add_member_drawer: false,
+            user_picked_player: false,
+            active_drag: None,
+            config_gen: 0,
+            icon_gen: 0,
+            enrolling_puuids: HashSet::new(),
             runtime,
             tray,
+            app_icon,
             allow_close,
             min_to_tray_flag,
             lcu: LcuStatus::default(),
             server: ServerStatus::default(),
+            admin_auth: AdminAuthStatus::default(),
             sync: SyncStatus::default(),
             roster: roster_state,
             record: RecordViewState::default(),
             room: RoomViewState::default(),
             icon_cache: HashMap::new(),
+            asset_catalog: GameAssetCatalog::default(),
             expanded_player_id: None,
+            admin_selected_player_id: None,
+            admin_feedback: None,
             search_keyword: String::new(),
-            lookup_result: None,
-            lookup_error: None,
+            roster_lookup: LookupState::default(),
+            admin_lookup: LookupState::default(),
+            friends: Vec::new(),
+            friends_loading: false,
+            friends_error: None,
+            friends_show_all: false,
             settings_notice: None,
             cache_bytes,
             cache_files,
@@ -200,6 +319,11 @@ impl ZhenxinApp {
             add_display_name,
             add_note,
             add_riot_query,
+            admin_riot_query,
+            admin_edit_name,
+            admin_edit_note,
+            admin_override_platform,
+            admin_override_game_id,
             cfg_min_matches,
             cfg_min_duration,
             cfg_perf_weight,
@@ -207,8 +331,14 @@ impl ZhenxinApp {
             cfg_display_scale,
             cfg_server_url,
             cfg_api_token,
+            cfg_admin_token,
             cfg_uploader_name,
-            _subscriptions: vec![search_sub],
+            _subscriptions: vec![
+                search_sub,
+                roster_query_sub,
+                admin_query_sub,
+                activation_sub,
+            ],
         };
         app.start_event_pump(window, cx);
         app
@@ -234,6 +364,13 @@ impl ZhenxinApp {
                     app.handle_tray_action(action, window, cx);
                     changed = true;
                 }
+                if let Some(expires_at) = app.record.error_expires_at {
+                    if Instant::now() >= expires_at {
+                        app.record.error = None;
+                        app.record.error_expires_at = None;
+                        changed = true;
+                    }
+                }
                 if changed {
                     cx.notify();
                 }
@@ -248,54 +385,162 @@ impl ZhenxinApp {
     fn handle_event(&mut self, ev: AppEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             AppEvent::LcuUpdated(status) => {
+                let prev_puuid = self.lcu.summoner.as_ref().map(|s| s.puuid.clone());
+                let next_puuid = status.summoner.as_ref().map(|s| s.puuid.clone());
+                let account_or_conn_changed = self.lcu.connected != status.connected
+                    || prev_puuid != next_puuid
+                    || self.lcu.platform_id != status.platform_id;
+                if account_or_conn_changed {
+                    self.friends.clear();
+                    self.friends_loading = false;
+                    self.friends_error = None;
+                    self.friends_show_all = false;
+                    self.roster_lookup.invalidate();
+                    self.admin_lookup.invalidate();
+                    if !status.connected && self.room.mode == RoomMode::Live {
+                        self.room.in_custom_lobby = false;
+                        if !self.room.live_members.is_empty() {
+                            self.room.live_members.clear();
+                            self.invalidate_room_plans();
+                        }
+                    }
+                }
+                if status.connected {
+                    let should_clear = self.record.error_expires_at.is_some()
+                        || self
+                            .record
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("LOL") || e.contains("客户端"));
+                    if should_clear {
+                        self.record.error = None;
+                        self.record.error_expires_at = None;
+                    }
+                }
                 self.lcu = status;
+                if account_or_conn_changed {
+                    self.reconcile_default_record_player(false);
+                }
                 self.update_tray_tooltip();
             }
-            AppEvent::ServerStatusUpdated(status) => {
+            AppEvent::ServerStatusUpdated { config_gen, status } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                let became_online = !self.server.connected && status.connected;
                 self.server = status;
+                if became_online {
+                    self.reconcile_default_record_player(false);
+                }
             }
-            AppEvent::SyncUpdated(status) => {
+            AppEvent::AdminStatusUpdated { config_gen, status } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                self.admin_auth = status;
+                if !self.admin_auth.verified && self.active_tab == NavTab::Admin {
+                    self.active_tab = NavTab::Record;
+                }
+            }
+            AppEvent::SyncUpdated {
+                config_gen,
+                status,
+                inserted_matches,
+            } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                let finished_with_new = !status.running && inserted_matches > 0;
                 self.sync = status;
+                if finished_with_new {
+                    self.reconcile_default_record_player(true);
+                }
                 self.update_tray_tooltip();
             }
             AppEvent::RosterUpdated {
+                config_gen,
                 roster,
                 from_offline_cache,
             } => {
-                if !from_offline_cache {
-                    if let Err(err) = save_roster_cache(&roster) {
-                        tracing::warn!("写入离线名单快照失败: {err}");
-                    }
+                if config_gen != self.config_gen {
+                    return;
                 }
                 self.roster.apply_response(roster, from_offline_cache);
                 self.sync_scoring_inputs(window, cx);
-                if self.record.selected_player_id.is_none() {
-                    if let Some(first) = self.roster.players.first() {
-                        let id = first.id.clone();
-                        self.record.selected_player_id = Some(id.clone());
-                        if !from_offline_cache && self.server.connected {
-                            self.request_player_record(id, None, 1);
+                let allow_fetch = !from_offline_cache && self.server.connected;
+                if allow_fetch {
+                    self.reconcile_default_record_player(false);
+                    if let Some((plat, gid)) = self.record.detail_target.clone() {
+                        if self.record.loading_detail {
+                            self.record.detail_dirty = true;
+                        } else if let Some(detail) = self.record.selected_match.as_ref() {
+                            let roster_puuids: HashSet<&str> = self
+                                .roster
+                                .players
+                                .iter()
+                                .flat_map(|p| p.accounts.iter().map(|a| a.puuid.as_str()))
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            let delta_changed = detail.deltas.iter().any(|d| {
+                                !d.puuid.is_empty()
+                                    && d.is_roster_member
+                                        != roster_puuids.contains(d.puuid.as_str())
+                            });
+                            let participant_changed =
+                                detail.match_data.participants.iter().any(|p| {
+                                    if p.puuid.is_empty() {
+                                        return false;
+                                    }
+                                    let was_member = detail
+                                        .deltas
+                                        .iter()
+                                        .find(|d| d.puuid == p.puuid)
+                                        .is_some_and(|d| d.is_roster_member);
+                                    was_member != roster_puuids.contains(p.puuid.as_str())
+                                });
+                            if delta_changed || participant_changed {
+                                self.trigger_match_detail_reload(plat, gid);
+                            }
                         }
                     }
                 }
                 self.update_tray_tooltip();
             }
-            AppEvent::RosterError(err) => {
+            AppEvent::RosterError { config_gen, error } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
                 self.roster.loading = false;
-                self.roster.error = Some(err);
+                self.roster.error = Some(error);
             }
-            AppEvent::RecordLoaded(res) => {
+            AppEvent::RecordLoaded {
+                config_gen,
+                req_id,
+                query,
+                result,
+            } => {
+                if config_gen != self.config_gen || req_id != self.record.record_req_id {
+                    return;
+                }
                 self.record.loading_record = false;
-                match *res {
+                self.record.pending_record_query = None;
+                match *result {
                     Ok(resp) => {
-                        let keys: Vec<String> = resp
+                        let mut keys: Vec<String> = resp
                             .matches
                             .iter()
                             .map(|m| format!("champ:{}", m.my_participant.champion_id))
                             .collect();
+                        for e in &resp.entries {
+                            if e.champion_id > 0 {
+                                keys.push(format!("champ:{}", e.champion_id));
+                            }
+                        }
                         self.record.selected_player_id = Some(resp.player.id.clone());
                         self.record.page = resp.page.max(1);
+                        self.record.loaded_record_query = Some(query);
                         self.record.error = None;
+                        self.record.error_expires_at = None;
                         self.record.record = Some(resp);
                         for key in keys {
                             self.request_missing_icon(key);
@@ -303,53 +548,119 @@ impl ZhenxinApp {
                     }
                     Err(err) => {
                         self.record.error = Some(err);
+                        self.record.error_expires_at = None;
                     }
                 }
             }
-            AppEvent::MatchDetailLoaded(res) => {
+            AppEvent::MatchDetailLoaded {
+                config_gen,
+                req_id,
+                platform_id,
+                game_id,
+                result,
+            } => {
+                if config_gen != self.config_gen || req_id != self.record.detail_req_id {
+                    return;
+                }
                 self.record.loading_detail = false;
-                match res {
+                match *result {
                     Ok(detail) => {
-                        let mut keys = Vec::new();
-                        for p in &detail.match_data.participants {
-                            if p.champion_id > 0 {
-                                keys.push(format!("champ:{}", p.champion_id));
-                            }
-                            if p.spell1_id > 0 {
-                                keys.push(format!("spell:{}", p.spell1_id));
-                            }
-                            if p.spell2_id > 0 {
-                                keys.push(format!("spell:{}", p.spell2_id));
-                            }
-                            for item in p.items {
-                                if item > 0 {
-                                    keys.push(format!("item:{item}"));
-                                }
-                            }
-                        }
+                        let keys = collect_match_icon_keys(&detail);
+                        self.record.detail_target = Some((platform_id, game_id));
+                        self.record.detail_error = None;
                         self.record.error = None;
+                        self.record.error_expires_at = None;
                         self.record.selected_match = Some(detail);
                         for key in keys {
                             self.request_missing_icon(key);
                         }
                     }
                     Err(err) => {
-                        self.record.error = Some(err);
+                        self.record.detail_error = Some(err);
+                    }
+                }
+                if self.record.detail_dirty {
+                    self.record.detail_dirty = false;
+                    if self.server.connected {
+                        if let Some((plat, gid)) = self.record.detail_target.clone() {
+                            self.trigger_match_detail_reload(plat, gid);
+                        }
+                    }
+                }
+            }
+            AppEvent::MatchOverridden {
+                config_gen,
+                req_id,
+                platform_id,
+                game_id,
+                result,
+            } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                let matches_req = req_id != 0 && req_id == self.record.detail_req_id;
+                let matches_target = matches_req
+                    || self.record.detail_target.as_ref() == Some(&(platform_id, game_id));
+                if matches_req {
+                    self.record.loading_detail = false;
+                }
+                match *result {
+                    Ok(_) => {
+                        if matches_target {
+                            if let Some((plat, gid)) = self.record.detail_target.clone() {
+                                self.trigger_match_detail_reload(plat, gid);
+                            }
+                        }
+                        if let Some(pid) = self.record.selected_player_id.clone() {
+                            self.request_player_record(
+                                pid,
+                                self.record.champion_filter,
+                                self.record.page,
+                                true,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if matches_req {
+                            self.record.detail_error = Some(err);
+                        }
                     }
                 }
             }
             AppEvent::LobbyResolved {
+                config_gen,
+                req_id,
                 in_custom_lobby,
                 members,
                 display_base,
                 error,
             } => {
+                if config_gen != self.config_gen || req_id < self.room.resolve_req_id {
+                    return;
+                }
+                self.room.resolve_req_id = req_id;
                 self.room.resolving = false;
+                let lobby_changed = self.room.in_custom_lobby != in_custom_lobby
+                    || self.room.live_members.len() != members.len()
+                    || self
+                        .room
+                        .live_members
+                        .iter()
+                        .zip(members.iter())
+                        .any(|(a, b)| {
+                            a.puuid != b.puuid
+                                || a.player_id != b.player_id
+                                || a.is_roster_member != b.is_roster_member
+                                || a.score != b.score
+                        });
                 self.room.in_custom_lobby = in_custom_lobby;
                 if display_base > 0 {
                     self.roster.config.display_base = display_base;
                 }
                 self.room.live_members = members;
+                if lobby_changed {
+                    self.invalidate_room_plans();
+                }
                 if let Some(err) = error {
                     if self.room.mode == RoomMode::Live {
                         self.room.error = Some(err);
@@ -360,35 +671,94 @@ impl ZhenxinApp {
                 self.prune_room_constraints();
                 self.update_tray_tooltip();
             }
-            AppEvent::ActionFeedback { ok, message } => {
-                self.settings_notice = Some(message.clone());
-                if self.active_tab == NavTab::Room {
-                    if ok {
-                        self.room.notice = Some(message);
-                        self.room.error = None;
-                    } else {
-                        self.room.error = Some(message);
+            AppEvent::ActionFeedback {
+                config_gen,
+                scope,
+                ok,
+                message,
+            } => {
+                if config_gen != 0 && config_gen != self.config_gen {
+                    return;
+                }
+                self.apply_feedback(scope, ok, message);
+            }
+            AppEvent::EnrollFinished {
+                config_gen,
+                puuid,
+                scope,
+                ok,
+                message,
+            } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                self.enrolling_puuids.remove(&puuid);
+                self.apply_feedback(scope, ok, message);
+            }
+            AppEvent::SummonerLookedUp {
+                target,
+                seq,
+                query,
+                result,
+            } => {
+                let state = match target {
+                    LookupTarget::RosterAdd => &mut self.roster_lookup,
+                    LookupTarget::AdminBind => &mut self.admin_lookup,
+                };
+                if seq != state.seq {
+                    return;
+                }
+                state.loading = false;
+                state.query = query;
+                match result {
+                    Ok(snap) => {
+                        state.error = None;
+                        state.result = Some(snap);
                     }
-                } else if !ok && self.active_tab == NavTab::Record {
-                    self.record.error = Some(message);
-                } else if !ok && self.active_tab == NavTab::Roster {
-                    self.roster.error = Some(message);
+                    Err(err) => {
+                        state.result = None;
+                        state.error = Some(err);
+                    }
                 }
             }
-            AppEvent::SummonerLookedUp(res) => match res {
-                Ok(snap) => {
-                    self.lookup_error = None;
-                    self.lookup_result = Some(snap);
+            AppEvent::FriendsLoaded {
+                puuid,
+                platform_id,
+                result,
+            } => {
+                let matches_current = self.lcu.connected
+                    && self.lcu.summoner.as_ref().is_some_and(|s| s.puuid == puuid)
+                    && self.lcu.platform_id == platform_id;
+                if !matches_current {
+                    return;
                 }
-                Err(err) => {
-                    self.lookup_result = None;
-                    self.lookup_error = Some(err);
+                self.friends_loading = false;
+                match result {
+                    Ok(list) => {
+                        self.friends_error = None;
+                        self.friends = list;
+                    }
+                    Err(err) => {
+                        self.friends.clear();
+                        self.friends_error = Some(err);
+                    }
                 }
-            },
-            AppEvent::IconLoaded { key, bytes } => {
+            }
+            AppEvent::IconLoaded {
+                icon_gen,
+                key,
+                bytes,
+            } => {
+                if icon_gen != self.icon_gen {
+                    return;
+                }
                 if let Some(rendered) = decode_png_render_image(&bytes) {
                     self.icon_cache.insert(key, rendered);
                 }
+            }
+            AppEvent::AssetCatalogLoaded(catalog) => {
+                self.asset_catalog = catalog;
+                self.retry_missing_visible_icons();
             }
         }
     }
@@ -401,7 +771,7 @@ impl ZhenxinApp {
     ) {
         match action {
             TrayAction::ShowWindow => {
-                window.activate_window();
+                tray::restore_window_from_tray(window);
             }
             TrayAction::SyncNow => {
                 self.runtime.send(AppCommand::SyncSelfMatches);
@@ -458,22 +828,380 @@ impl ZhenxinApp {
         });
     }
 
-    fn request_missing_icon(&self, key: String) {
-        if !self.icon_cache.contains_key(&key) {
-            self.runtime.send(AppCommand::RequestIcon { key });
+    fn find_self_player_id(&self) -> Option<String> {
+        let my_puuid = self.lcu.summoner.as_ref()?.puuid.as_str();
+        if my_puuid.is_empty() {
+            return None;
+        }
+        self.roster
+            .players
+            .iter()
+            .find(|p| p.accounts.iter().any(|a| a.puuid == my_puuid))
+            .map(|p| p.id.clone())
+    }
+
+    fn apply_feedback(&mut self, scope: FeedbackScope, ok: bool, message: String) {
+        match scope {
+            FeedbackScope::RecordDetail => {
+                self.record.detail_feedback = Some((ok, message));
+            }
+            FeedbackScope::Admin => {
+                self.admin_feedback = Some((ok, message));
+            }
+            FeedbackScope::Room => {
+                if ok {
+                    self.room.notice = Some(message);
+                    self.room.error = None;
+                } else {
+                    self.room.error = Some(message);
+                }
+            }
+            FeedbackScope::Roster => {
+                if ok {
+                    self.roster.error = None;
+                    self.settings_notice = Some(message);
+                } else {
+                    self.roster.error = Some(message);
+                }
+            }
+            FeedbackScope::Friends => {
+                if ok {
+                    self.friends_error = None;
+                    self.settings_notice = Some(message);
+                } else {
+                    self.friends_error = Some(message);
+                }
+            }
+            FeedbackScope::Global => {
+                self.settings_notice = Some(message.clone());
+                if !ok {
+                    match self.active_tab {
+                        NavTab::Admin => self.admin_feedback = Some((false, message)),
+                        NavTab::Room => self.room.error = Some(message),
+                        NavTab::Record => {
+                            self.record.error = Some(message);
+                            self.record.error_expires_at =
+                                Some(Instant::now() + Duration::from_secs(TRANSIENT_ERROR_SECS));
+                        }
+                        NavTab::Roster => self.roster.error = Some(message),
+                        NavTab::Settings => {}
+                    }
+                }
+            }
         }
     }
 
-    fn request_player_record(&mut self, id: String, champion_id: Option<i32>, page: usize) {
+    fn clear_record_selection(&mut self) {
+        self.record.record_req_id = self.record.record_req_id.wrapping_add(1).max(1);
+        self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
+        self.record.selected_player_id = None;
+        self.record.record = None;
+        self.record.pending_record_query = None;
+        self.record.loaded_record_query = None;
+        self.record.champion_filter = None;
+        self.record.page = 1;
+        self.record.selected_match = None;
+        self.record.detail_target = None;
+        self.record.detail_dirty = false;
+        self.record.detail_feedback = None;
+        self.record.detail_error = None;
+        self.record.loading_record = false;
+        self.record.loading_detail = false;
+        self.record.error = None;
+        self.record.error_expires_at = None;
+    }
+
+    fn trigger_match_detail_reload(&mut self, platform_id: String, game_id: i64) {
+        self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
+        let req_id = self.record.detail_req_id;
+        self.record.detail_dirty = false;
+        self.record.detail_target = Some((platform_id.clone(), game_id));
+        self.record.loading_detail = true;
+        self.runtime.send(AppCommand::LoadMatchDetail {
+            config_gen: self.config_gen,
+            req_id,
+            platform_id,
+            game_id,
+        });
+    }
+
+    fn reconcile_default_record_player(&mut self, force_refresh: bool) {
+        let allow_fetch = self.server.connected && !self.roster.from_offline_cache;
+        if self.user_picked_player {
+            if let Some(selected) = self.record.selected_player_id.clone() {
+                let still_exists = self.roster.from_offline_cache
+                    || self.roster.players.is_empty()
+                    || self.roster.players.iter().any(|p| p.id == selected);
+                if still_exists {
+                    if allow_fetch {
+                        let not_loaded = self
+                            .record
+                            .record
+                            .as_ref()
+                            .is_none_or(|r| r.player.id != selected);
+                        if force_refresh || not_loaded {
+                            self.request_player_record(
+                                selected,
+                                self.record.champion_filter,
+                                self.record.page,
+                                force_refresh,
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+            self.user_picked_player = false;
+        }
+
+        if let Some(self_id) = self.find_self_player_id() {
+            let id_changed = self.record.selected_player_id.as_deref() != Some(self_id.as_str());
+            let champ = if id_changed {
+                None
+            } else {
+                self.record.champion_filter
+            };
+            let page = if id_changed { 1 } else { self.record.page };
+            if id_changed {
+                self.record.record = None;
+                self.record.loaded_record_query = None;
+                self.record.pending_record_query = None;
+                self.record.selected_player_id = Some(self_id.clone());
+                self.record.champion_filter = None;
+                self.record.page = 1;
+                self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
+                self.record.selected_match = None;
+                self.record.detail_target = None;
+                self.record.detail_dirty = false;
+                self.record.detail_feedback = None;
+                self.record.detail_error = None;
+                self.record.loading_detail = false;
+            }
+            if allow_fetch {
+                let not_loaded = self
+                    .record
+                    .record
+                    .as_ref()
+                    .is_none_or(|r| r.player.id != self_id);
+                if force_refresh || id_changed || not_loaded {
+                    self.request_player_record(self_id, champ, page, force_refresh);
+                }
+            }
+            return;
+        }
+
+        if self.lcu.connected
+            && self
+                .lcu
+                .summoner
+                .as_ref()
+                .is_some_and(|s| !s.puuid.is_empty())
+        {
+            self.clear_record_selection();
+            return;
+        }
+
+        let current_valid = self
+            .record
+            .selected_player_id
+            .as_deref()
+            .is_some_and(|sid| {
+                self.roster.from_offline_cache || self.roster.players.iter().any(|p| p.id == sid)
+            });
+        let fallback_id = if current_valid {
+            self.record.selected_player_id.clone()
+        } else {
+            self.roster.players.first().map(|p| p.id.clone())
+        };
+        let Some(id) = fallback_id else {
+            self.clear_record_selection();
+            return;
+        };
+        let id_changed = self.record.selected_player_id.as_deref() != Some(id.as_str());
+        let champ = if id_changed {
+            None
+        } else {
+            self.record.champion_filter
+        };
+        let page = if id_changed { 1 } else { self.record.page };
+        if id_changed {
+            self.record.record = None;
+            self.record.loaded_record_query = None;
+            self.record.pending_record_query = None;
+            self.record.selected_player_id = Some(id.clone());
+            self.record.champion_filter = None;
+            self.record.page = 1;
+        }
+        if allow_fetch {
+            let not_loaded = self
+                .record
+                .record
+                .as_ref()
+                .is_none_or(|r| r.player.id != id);
+            if force_refresh || id_changed || not_loaded {
+                self.request_player_record(id, champ, page, force_refresh);
+            }
+        }
+    }
+
+    fn current_sidebar_layout(&self, viewport_width: f32) -> SidebarLayout {
+        let (pref_rail, pref_dock) = if let Some(drag) = self.active_drag {
+            match drag.side {
+                ResizeSide::Left => (drag.preview_width, drag.other_actual_width),
+                ResizeSide::Right => (drag.other_actual_width, drag.preview_width),
+            }
+        } else {
+            (self.cfg.rail_width, self.cfg.dock_width)
+        };
+        solve_sidebar_layout(
+            viewport_width,
+            self.rail_open,
+            self.dock_open,
+            pref_rail,
+            pref_dock,
+        )
+    }
+
+    fn apply_resize_drag(&mut self, mouse_x: f32, viewport_width: f32) {
+        let Some(mut drag) = self.active_drag else {
+            return;
+        };
+        let layout = solve_sidebar_layout(
+            viewport_width,
+            self.rail_open,
+            self.dock_open,
+            self.cfg.rail_width,
+            self.cfg.dock_width,
+        );
+        let side_still_open = match drag.side {
+            ResizeSide::Left => layout.show_rail,
+            ResizeSide::Right => layout.show_dock,
+        };
+        if !side_still_open {
+            self.active_drag = None;
+            return;
+        }
+        let both_open = layout.show_rail && layout.show_dock;
+        drag.preview_width = compute_drag_width(drag, mouse_x, viewport_width, both_open);
+        self.active_drag = Some(drag);
+    }
+
+    fn finish_resize_drag(&mut self, final_mouse_x: Option<f32>, viewport_width: f32) {
+        let Some(mut drag) = self.active_drag.take() else {
+            return;
+        };
+        let layout = solve_sidebar_layout(
+            viewport_width,
+            self.rail_open,
+            self.dock_open,
+            self.cfg.rail_width,
+            self.cfg.dock_width,
+        );
+        let both_open = layout.show_rail && layout.show_dock;
+        if let Some(mx) = final_mouse_x {
+            drag.preview_width = compute_drag_width(drag, mx, viewport_width, both_open);
+        }
+        match drag.side {
+            ResizeSide::Left => self.cfg.rail_width = drag.preview_width,
+            ResizeSide::Right => self.cfg.dock_width = drag.preview_width,
+        }
+        self.cfg.sanitize_layout();
+        if let Err(err) = save_config(&self.cfg) {
+            tracing::warn!("保存侧栏宽度失败: {err}");
+        }
+    }
+
+    fn request_missing_icon(&self, key: String) {
+        if !self.icon_cache.contains_key(&key) {
+            self.runtime.send(AppCommand::RequestIcon {
+                icon_gen: self.icon_gen,
+                key,
+            });
+        }
+    }
+
+    fn retry_missing_visible_icons(&self) {
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_if_resolvable = |key: String| {
+            if self.icon_cache.contains_key(&key) || !seen.insert(key.clone()) {
+                return;
+            }
+            if is_icon_resolvable(&self.asset_catalog, &key) {
+                keys.push(key);
+            }
+        };
+        if let Some(rec) = &self.record.record {
+            for m in &rec.matches {
+                if m.my_participant.champion_id > 0 {
+                    push_if_resolvable(format!("champ:{}", m.my_participant.champion_id));
+                }
+            }
+            for e in &rec.entries {
+                if e.champion_id > 0 {
+                    push_if_resolvable(format!("champ:{}", e.champion_id));
+                }
+            }
+        }
+        if let Some(detail) = &self.record.selected_match {
+            for key in collect_match_icon_keys(detail) {
+                push_if_resolvable(key);
+            }
+        }
+        if !keys.is_empty() {
+            self.runtime.send(AppCommand::RetryIcons {
+                icon_gen: self.icon_gen,
+                keys,
+            });
+        }
+    }
+
+    fn request_player_record(
+        &mut self,
+        id: String,
+        champion_id: Option<i32>,
+        page: usize,
+        force: bool,
+    ) {
+        let page = page.max(1);
+        let query = RecordQueryKey {
+            player_id: id.clone(),
+            champion_id,
+            page,
+            page_size: self.record.page_size,
+        };
+        if !force
+            && (self.record.pending_record_query.as_ref() == Some(&query)
+                || self.record.loaded_record_query.as_ref() == Some(&query))
+        {
+            return;
+        }
+        if self.record.selected_player_id.as_deref() != Some(id.as_str()) {
+            self.record.record = None;
+            self.record.loaded_record_query = None;
+            self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
+            self.record.selected_match = None;
+            self.record.detail_target = None;
+            self.record.detail_error = None;
+            self.record.detail_dirty = false;
+            self.record.detail_feedback = None;
+            self.record.loading_detail = false;
+        }
         self.record.selected_player_id = Some(id.clone());
         self.record.champion_filter = champion_id;
-        self.record.page = page.max(1);
+        self.record.page = page;
+        self.record.record_req_id = self.record.record_req_id.wrapping_add(1).max(1);
+        let req_id = self.record.record_req_id;
+        self.record.pending_record_query = Some(query);
         self.record.loading_record = true;
         self.record.error = None;
+        self.record.error_expires_at = None;
         self.runtime.send(AppCommand::LoadPlayerRecord {
+            config_gen: self.config_gen,
+            req_id,
             id,
             champion_id,
-            page: page.max(1),
+            page,
             page_size: self.record.page_size,
         });
     }
@@ -572,6 +1300,32 @@ impl ZhenxinApp {
         }
     }
 
+    fn invalidate_room_plans(&mut self) {
+        self.room.plans.clear();
+        self.room.current_plan_idx = 0;
+        self.room.notice = None;
+    }
+
+    fn request_resolve_live_lobby(&mut self) {
+        self.room.resolving = true;
+        self.runtime.send(AppCommand::ResolveLiveLobby);
+    }
+
+    fn next_config_gen(&mut self) -> u64 {
+        self.config_gen = self.config_gen.wrapping_add(1);
+        let has_admin = !self.cfg.admin_token.is_empty();
+        self.admin_auth = AdminAuthStatus {
+            configured: has_admin,
+            verified: false,
+            checking: has_admin && !self.cfg.server_url.is_empty(),
+            error: None,
+        };
+        if self.active_tab == NavTab::Admin {
+            self.active_tab = NavTab::Record;
+        }
+        self.config_gen
+    }
+
     fn pick_pair_member(&mut self, key: String, is_same: bool) {
         match self.room.pending_pair_member.take() {
             None => {
@@ -586,6 +1340,7 @@ impl ZhenxinApp {
                 self.room.notice = Some("已取消配对选择。".to_string());
             }
             Some(first) => {
+                self.invalidate_room_plans();
                 let pair = (first, key);
                 if is_same {
                     self.room.constraints.same_team.push(pair);
@@ -607,22 +1362,47 @@ impl ZhenxinApp {
             -1 => self.room.constraints.locked_red.push(key),
             _ => {}
         }
+        self.invalidate_room_plans();
     }
 
     fn save_and_test_settings(&mut self, cx: &mut Context<Self>) {
         let url = self.cfg_server_url.read(cx).value().to_string();
         let token = self.cfg_api_token.read(cx).value().to_string();
+        let admin_token = self.cfg_admin_token.read(cx).value().to_string();
         let uploader = self.cfg_uploader_name.read(cx).value().to_string();
-        self.cfg.server_url = url.trim().trim_end_matches('/').to_string();
-        self.cfg.api_token = token.trim().to_string();
+        let next_url = url.trim().trim_end_matches('/').to_string();
+        let next_token = token.trim().to_string();
+        let next_admin = admin_token.trim().to_string();
+        let endpoint_changed = self.cfg.server_url != next_url
+            || self.cfg.api_token != next_token
+            || (next_token.is_empty() && self.cfg.admin_token != next_admin);
+        self.cfg.server_url = next_url;
+        self.cfg.api_token = next_token;
+        self.cfg.admin_token = next_admin;
         self.cfg.uploader_name = uploader.trim().to_string();
         match save_config(&self.cfg) {
             Ok(()) => {
-                self.settings_notice = Some("配置已保存，正在测试连接...".to_string());
+                if endpoint_changed {
+                    self.server = ServerStatus::default();
+                    self.roster = RosterState::default();
+                    if let Some(resp) = load_roster_cache(&self.cfg.server_url) {
+                        self.roster.apply_response(resp, true);
+                    }
+                    self.clear_record_selection();
+                    self.enrolling_puuids.clear();
+                    self.room.in_custom_lobby = false;
+                    self.room.live_members.clear();
+                    self.invalidate_room_plans();
+                }
+                let config_gen = self.next_config_gen();
+                self.settings_notice = Some("配置已保存，正在校验连接与密钥...".to_string());
                 self.runtime.send(AppCommand::ReloadConfig {
+                    config_gen,
                     server_url: self.cfg.server_url.clone(),
                     token: self.cfg.api_token.clone(),
+                    admin_token: self.cfg.admin_token.clone(),
                     auto_sync: self.cfg.auto_sync,
+                    auto_enroll_self: self.cfg.auto_enroll_self,
                     uploader_name: self.cfg.uploader_name.clone(),
                 });
             }
@@ -646,28 +1426,56 @@ impl ZhenxinApp {
             self.settings_notice = Some(format!("保存自动同步偏好失败: {err}"));
             return;
         }
+        let config_gen = self.next_config_gen();
         self.runtime.send(AppCommand::ReloadConfig {
+            config_gen,
             server_url: self.cfg.server_url.clone(),
             token: self.cfg.api_token.clone(),
+            admin_token: self.cfg.admin_token.clone(),
             auto_sync: enabled,
+            auto_enroll_self: self.cfg.auto_enroll_self,
+            uploader_name: self.cfg.uploader_name.clone(),
+        });
+    }
+
+    fn toggle_auto_enroll(&mut self, enabled: bool) {
+        self.cfg.auto_enroll_self = enabled;
+        if let Err(err) = save_config(&self.cfg) {
+            self.settings_notice = Some(format!("保存自动加入名单偏好失败: {err}"));
+            return;
+        }
+        let config_gen = self.next_config_gen();
+        self.runtime.send(AppCommand::ReloadConfig {
+            config_gen,
+            server_url: self.cfg.server_url.clone(),
+            token: self.cfg.api_token.clone(),
+            admin_token: self.cfg.admin_token.clone(),
+            auto_sync: self.cfg.auto_sync,
+            auto_enroll_self: enabled,
             uploader_name: self.cfg.uploader_name.clone(),
         });
     }
 
     fn toggle_min_to_tray(&mut self, enabled: bool) {
         self.cfg.minimize_to_tray = enabled;
-        self.min_to_tray_flag.set(enabled);
+        self.min_to_tray_flag.set(enabled && self.tray.is_some());
         if let Err(err) = save_config(&self.cfg) {
             self.settings_notice = Some(format!("保存托盘偏好失败: {err}"));
+        } else if enabled && self.tray.is_none() {
+            self.settings_notice = Some("系统托盘初始化失败，已降级为正常关闭窗口。".to_string());
         }
     }
 
     fn clear_cache(&mut self) {
         match clear_asset_cache() {
             Ok((bytes, count)) => {
+                self.icon_gen = self.icon_gen.wrapping_add(1).max(1);
                 self.icon_cache.clear();
                 self.cache_bytes = 0;
                 self.cache_files = 0;
+                self.runtime.send(AppCommand::ClearIconCache {
+                    icon_gen: self.icon_gen,
+                });
                 self.settings_notice = Some(format!(
                     "已清理 {count} 个缓存文件（{:.2} MB）。",
                     bytes as f64 / (1024.0 * 1024.0)
@@ -690,28 +1498,28 @@ impl ZhenxinApp {
         {
             Ok(v) => v,
             Err(_) => {
-                self.roster.error = Some(parse_err("最少名单人数"));
+                self.admin_feedback = Some((false, parse_err("最少名单人数")));
                 return;
             }
         };
         let min_duration_secs = match self.cfg_min_duration.read(cx).value().trim().parse::<i32>() {
             Ok(v) => v,
             Err(_) => {
-                self.roster.error = Some(parse_err("最短时长(秒)"));
+                self.admin_feedback = Some((false, parse_err("最短时长(秒)")));
                 return;
             }
         };
         let perf_weight = match self.cfg_perf_weight.read(cx).value().trim().parse::<f64>() {
             Ok(v) => v,
             Err(_) => {
-                self.roster.error = Some(parse_err("表现权重"));
+                self.admin_feedback = Some((false, parse_err("表现权重")));
                 return;
             }
         };
         let display_base = match self.cfg_display_base.read(cx).value().trim().parse::<i32>() {
             Ok(v) => v,
             Err(_) => {
-                self.roster.error = Some(parse_err("展示基准分"));
+                self.admin_feedback = Some((false, parse_err("展示基准分")));
                 return;
             }
         };
@@ -724,7 +1532,7 @@ impl ZhenxinApp {
         {
             Ok(v) => v,
             Err(_) => {
-                self.roster.error = Some(parse_err("展示比例"));
+                self.admin_feedback = Some((false, parse_err("展示比例")));
                 return;
             }
         };
@@ -737,30 +1545,126 @@ impl ZhenxinApp {
             tau: self.roster.config.tau,
         };
         if let Err(err) = config.validate() {
-            self.roster.error = Some(err);
+            self.admin_feedback = Some((false, err));
             return;
         }
-        self.roster.error = None;
+        self.admin_feedback = None;
         self.runtime
             .send(AppCommand::UpdateScoringConfig { config });
     }
 
-    fn lookup_summoner(&mut self, cx: &mut Context<Self>) {
-        let query = self.add_riot_query.read(cx).value().trim().to_string();
+    fn lookup_summoner_for(&mut self, target: LookupTarget, raw: String) {
+        let query = sanitize_riot_query(&raw);
+        let state = match target {
+            LookupTarget::RosterAdd => &mut self.roster_lookup,
+            LookupTarget::AdminBind => &mut self.admin_lookup,
+        };
+        state.invalidate();
         if query.is_empty() {
-            self.lookup_error = Some("请输入 name#tag 后再查找。".to_string());
+            state.error = Some("请输入 name#tag 后再查找。".to_string());
             return;
         }
-        self.lookup_error = None;
+        state.query = query.clone();
+        state.loading = true;
+        let seq = state.seq;
         self.runtime
-            .send(AppCommand::LookupSummonerByName { query });
+            .send(AppCommand::LookupSummonerByName { target, seq, query });
+    }
+
+    fn lookup_summoner(&mut self, cx: &mut Context<Self>) {
+        let raw = self.add_riot_query.read(cx).value().to_string();
+        self.lookup_summoner_for(LookupTarget::RosterAdd, raw);
+    }
+
+    fn select_admin_player(
+        &mut self,
+        player_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.admin_selected_player_id.as_deref() == Some(player_id.as_str()) {
+            self.admin_selected_player_id = None;
+            return;
+        }
+        if let Some(player) = self.roster.players.iter().find(|p| p.id == player_id) {
+            let name = player.display_name.clone();
+            let note = player.note.clone();
+            self.admin_edit_name
+                .update(cx, |s, cx| s.set_value(name, window, cx));
+            self.admin_edit_note
+                .update(cx, |s, cx| s.set_value(note, window, cx));
+        }
+        self.admin_selected_player_id = Some(player_id);
+    }
+
+    fn save_admin_player(&mut self, player_id: String, cx: &mut Context<Self>) {
+        let name = self.admin_edit_name.read(cx).value().trim().to_string();
+        let note = self.admin_edit_note.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.admin_feedback = Some((false, "玩家显示名不能为空".to_string()));
+            return;
+        }
+        self.admin_feedback = None;
+        self.runtime.send(AppCommand::UpdatePlayer {
+            player_id,
+            display_name: Some(name),
+            note: Some(note),
+        });
+    }
+
+    fn override_admin_match(&mut self, manual_override: Option<bool>, cx: &mut Context<Self>) {
+        let mut platform = self
+            .admin_override_platform
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if platform.is_empty() {
+            if !self.lcu.platform_id.is_empty() {
+                platform = self.lcu.platform_id.clone();
+            } else {
+                self.admin_feedback = Some((false, "请输入大区代码（如 HN1 / CN）".to_string()));
+                return;
+            }
+        }
+        let game_id = match self
+            .admin_override_game_id
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<i64>()
+        {
+            Ok(id) if id > 0 => id,
+            _ => {
+                self.admin_feedback = Some((false, "对局 ID 须为正整数".to_string()));
+                return;
+            }
+        };
+        self.admin_feedback = None;
+        self.runtime.send(AppCommand::OverrideMatch {
+            config_gen: self.config_gen,
+            req_id: 0,
+            platform_id: platform,
+            game_id,
+            manual_override,
+        });
     }
 
     fn create_player_from_lookup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(snap) = self.lookup_result.clone() else {
-            self.lookup_error = Some("请先点击「LCU 查找」定位账号。".to_string());
+        let current_q = sanitize_riot_query(&self.add_riot_query.read(cx).value());
+        if self.roster_lookup.loading {
+            self.roster_lookup.error = Some("正在查找账号，请稍候...".to_string());
+            return;
+        }
+        let Some(snap) = self.roster_lookup.result.clone() else {
+            self.roster_lookup.error = Some("请先点击「LCU 查找」定位账号。".to_string());
             return;
         };
+        if current_q.is_empty() || self.roster_lookup.query != current_q {
+            self.roster_lookup.error =
+                Some("输入框已变更，请重新点击「LCU 查找」后再新增。".to_string());
+            return;
+        }
         let display_name = self.add_display_name.read(cx).value().trim().to_string();
         let final_name = if display_name.is_empty() {
             snap.full_name()
@@ -773,12 +1677,17 @@ impl ZhenxinApp {
         } else {
             Some(note_raw)
         };
-        let platform_id = if self.lcu.platform_id.is_empty() {
-            "CN".to_string()
-        } else {
-            self.lcu.platform_id.clone()
-        };
+        let platform_id = self.lcu.platform_id.trim().to_string();
+        if platform_id.is_empty() {
+            self.roster_lookup.error = Some("尚未探测到所属大区，请稍后重试。".to_string());
+            return;
+        }
+        if !self.enrolling_puuids.insert(snap.puuid.clone()) {
+            self.roster_lookup.error = Some("该账号正在加入名单，请勿重复提交。".to_string());
+            return;
+        }
         self.runtime.send(AppCommand::CreatePlayer {
+            scope: FeedbackScope::Roster,
             display_name: final_name,
             note,
             puuid: snap.puuid,
@@ -786,9 +1695,12 @@ impl ZhenxinApp {
             game_name: snap.game_name,
             tag_line: snap.tag_line,
         });
+        self.roster_lookup.invalidate();
         self.add_display_name
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.add_note
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.add_riot_query
             .update(cx, |s, cx| s.set_value("", window, cx));
     }
 
@@ -796,17 +1708,27 @@ impl ZhenxinApp {
         &mut self,
         player_id: String,
         is_primary: bool,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        let Some(snap) = self.lookup_result.clone() else {
-            self.lookup_error = Some("请先点击「LCU 查找」定位账号。".to_string());
+        let current_q = sanitize_riot_query(&self.admin_riot_query.read(cx).value());
+        if self.admin_lookup.loading {
+            self.admin_lookup.error = Some("正在查找账号，请稍候...".to_string());
+            return;
+        }
+        let Some(snap) = self.admin_lookup.result.clone() else {
+            self.admin_lookup.error = Some("请先点击「LCU 查找」定位账号。".to_string());
             return;
         };
-        let platform_id = if self.lcu.platform_id.is_empty() {
-            "CN".to_string()
-        } else {
-            self.lcu.platform_id.clone()
-        };
+        if current_q.is_empty() || self.admin_lookup.query != current_q {
+            self.admin_lookup.error =
+                Some("输入框已变更，请重新点击「LCU 查找」后再绑定。".to_string());
+            return;
+        }
+        let platform_id = self.lcu.platform_id.trim().to_string();
+        if platform_id.is_empty() {
+            self.admin_lookup.error = Some("尚未探测到所属大区，请稍后重试。".to_string());
+            return;
+        }
         self.runtime.send(AppCommand::BindAccount {
             player_id,
             puuid: snap.puuid,
@@ -815,20 +1737,29 @@ impl ZhenxinApp {
             tag_line: snap.tag_line,
             is_primary,
         });
+        self.admin_lookup.invalidate();
     }
 
     fn quick_add_lobby_member(&mut self, member: zhenxin_core::ResolvedLobbyMember) {
+        if member.puuid.is_empty() {
+            self.room.error = Some("该成员缺少有效 PUUID，无法加入名单。".to_string());
+            return;
+        }
+        let platform_id = self.lcu.platform_id.trim().to_string();
+        if platform_id.is_empty() {
+            self.room.error = Some("尚未探测到所属大区，请稍后重试。".to_string());
+            return;
+        }
+        if !self.enrolling_puuids.insert(member.puuid.clone()) {
+            return;
+        }
         let (game_name, tag_line) = member
             .account_label
             .rsplit_once('#')
             .map(|(n, t)| (n.to_string(), t.to_string()))
             .unwrap_or_else(|| (member.account_label.clone(), String::new()));
-        let platform_id = if self.lcu.platform_id.is_empty() {
-            "CN".to_string()
-        } else {
-            self.lcu.platform_id.clone()
-        };
         self.runtime.send(AppCommand::CreatePlayer {
+            scope: FeedbackScope::Room,
             display_name: member.display_name,
             note: None,
             puuid: member.puuid,
@@ -837,21 +1768,190 @@ impl ZhenxinApp {
             tag_line,
         });
     }
+
+    fn add_current_lcu_to_roster(&mut self, scope: FeedbackScope) {
+        let Some(me) = self.lcu.summoner.clone() else {
+            self.apply_feedback(scope, false, "未检测到正在运行的 LOL 客户端。".to_string());
+            return;
+        };
+        if me.puuid.is_empty() {
+            self.apply_feedback(
+                scope,
+                false,
+                "当前召唤师缺少有效 PUUID，请稍后重试。".to_string(),
+            );
+            return;
+        }
+        let platform_id = self.lcu.platform_id.trim().to_string();
+        if platform_id.is_empty() {
+            self.apply_feedback(scope, false, "尚未探测到所属大区，请稍后重试。".to_string());
+            return;
+        }
+        if !self.enrolling_puuids.insert(me.puuid.clone()) {
+            return;
+        }
+        let display_name = me.full_name();
+        self.runtime.send(AppCommand::AutoEnrollSelf {
+            scope,
+            display_name,
+            puuid: me.puuid,
+            platform_id,
+            game_name: me.game_name,
+            tag_line: me.tag_line,
+        });
+    }
+
+    fn add_participant_to_roster(&mut self, target: ParticipantAddTarget) {
+        if target.puuid.is_empty() {
+            self.record.detail_feedback =
+                Some((false, "该玩家缺少有效 PUUID，无法加入名单。".to_string()));
+            return;
+        }
+        let platform_id = if !target.platform_id.trim().is_empty() {
+            target.platform_id.trim().to_string()
+        } else if !self.lcu.platform_id.trim().is_empty() {
+            self.lcu.platform_id.trim().to_string()
+        } else {
+            self.record.detail_feedback =
+                Some((false, "尚未探测到该玩家所属大区，请稍后重试。".to_string()));
+            return;
+        };
+        if !self.enrolling_puuids.insert(target.puuid.clone()) {
+            return;
+        }
+        let display_name = if !target.display_name.trim().is_empty() {
+            target.display_name.trim().to_string()
+        } else if !target.game_name.is_empty() && !target.tag_line.is_empty() {
+            format!("{}#{}", target.game_name, target.tag_line)
+        } else if !target.game_name.is_empty() {
+            target.game_name.clone()
+        } else {
+            target.puuid.clone()
+        };
+        let game_name = if !target.game_name.is_empty() {
+            target.game_name
+        } else {
+            display_name.clone()
+        };
+        self.record.detail_feedback = None;
+        self.runtime.send(AppCommand::CreatePlayer {
+            scope: FeedbackScope::RecordDetail,
+            display_name,
+            note: None,
+            puuid: target.puuid,
+            platform_id,
+            game_name,
+            tag_line: target.tag_line,
+        });
+    }
+
+    fn add_friend_to_roster(&mut self, friend: FriendSnapshot) {
+        if !self.lcu.connected {
+            self.friends_error = Some("LOL 客户端已断开，请重新连接并刷新好友列表。".to_string());
+            return;
+        }
+        if friend.puuid.is_empty() {
+            self.friends_error = Some("该好友缺少有效 PUUID，无法添加。".to_string());
+            return;
+        }
+        let platform_id = if !friend.platform_id.trim().is_empty() {
+            friend.platform_id.trim().to_string()
+        } else if !self.lcu.platform_id.trim().is_empty() {
+            self.lcu.platform_id.trim().to_string()
+        } else {
+            self.friends_error = Some("尚未探测到所属大区，请稍后重试。".to_string());
+            return;
+        };
+        if !self.enrolling_puuids.insert(friend.puuid.clone()) {
+            return;
+        }
+        let display_name = friend.full_name();
+        let game_name = if !friend.game_name.is_empty() {
+            friend.game_name
+        } else {
+            friend.display_name
+        };
+        self.runtime.send(AppCommand::CreatePlayer {
+            scope: FeedbackScope::Friends,
+            display_name,
+            note: None,
+            puuid: friend.puuid,
+            platform_id,
+            game_name,
+            tag_line: friend.tag_line,
+        });
+    }
 }
 
 impl Render for ZhenxinApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = theme::Palette::for_pref(self.cfg.theme);
         let is_dark = self.cfg.theme.is_dark();
-        let is_admin = self.server.is_admin();
+        let admin_verified = self.admin_auth.verified;
+        if !admin_verified && self.active_tab == NavTab::Admin {
+            self.active_tab = NavTab::Record;
+        }
+        let is_admin = admin_verified;
+        let can_add_member = self.server.connected && self.server.role.is_some();
+        let viewport_w = f32::from(window.viewport_size().width);
+        let layout = self.current_sidebar_layout(viewport_w);
+        let (rail_width, dock_width) = (layout.rail_width, layout.dock_width);
         let entity = cx.entity();
 
+        let e_nav = entity.clone();
+        let e_rail_t = entity.clone();
+        let e_dock_t = entity.clone();
         let e_theme = entity.clone();
         let tb = titlebar::render_titlebar(
+            self.app_icon.as_ref(),
+            self.active_tab,
+            self.room.in_custom_lobby,
+            admin_verified,
             &self.search_input,
+            self.rail_open,
+            self.dock_open,
             palette,
             is_dark,
             self.roster.from_offline_cache,
+            move |tab, _w, cx| {
+                e_nav.update(cx, |this, cx| {
+                    this.active_tab = tab;
+                    if tab == NavTab::Room && this.room.mode == RoomMode::Live {
+                        this.request_resolve_live_lobby();
+                    } else if tab == NavTab::Roster
+                        && this.lcu.connected
+                        && this.friends.is_empty()
+                        && !this.friends_loading
+                    {
+                        this.friends_loading = true;
+                        this.friends_error = None;
+                        this.runtime.send(AppCommand::LoadFriends);
+                    }
+                    cx.notify();
+                });
+            },
+            move |_w, cx| {
+                e_rail_t.update(cx, |this, cx| {
+                    this.rail_open = !this.rail_open;
+                    cx.notify();
+                });
+            },
+            move |_w, cx| {
+                e_dock_t.update(cx, |this, cx| {
+                    this.dock_open = !this.dock_open;
+                    if this.dock_open
+                        && this.dock_tab == DockTab::Friends
+                        && this.lcu.connected
+                        && this.friends.is_empty()
+                        && !this.friends_loading
+                    {
+                        this.friends_loading = true;
+                        this.friends_error = None;
+                        this.runtime.send(AppCommand::LoadFriends);
+                    }
+                    cx.notify();
+                });
+            },
             move |_w, cx| {
                 e_theme.update(cx, |this, cx| {
                     this.toggle_theme(cx);
@@ -860,20 +1960,124 @@ impl Render for ZhenxinApp {
             },
         );
 
-        let e_nav = entity.clone();
-        let sb = sidebar::render_sidebar(
-            self.active_tab,
+        let e_rail_sel = entity.clone();
+        let e_rail_self = entity.clone();
+        let e_rail_add_self = entity.clone();
+        let e_rail_add = entity.clone();
+        let rail = sidebar::render_roster_rail(
+            rail_width,
+            &self.roster.players,
+            self.lcu.summoner.as_ref(),
+            self.record.selected_player_id.as_deref(),
+            matches!(self.active_tab, NavTab::Record | NavTab::Roster),
+            &self.search_keyword,
+            can_add_member,
+            &self.enrolling_puuids,
             palette,
-            self.room.in_custom_lobby,
-            move |tab, _w, cx| {
-                e_nav.update(cx, |this, cx| {
-                    this.active_tab = tab;
-                    if tab == NavTab::Room && this.room.mode == RoomMode::Live {
-                        this.room.resolving = true;
-                        this.runtime.send(AppCommand::ResolveLiveLobby);
-                    }
+            move |pid, _w, cx| {
+                e_rail_sel.update(cx, |this, cx| {
+                    this.user_picked_player = true;
+                    this.active_tab = NavTab::Record;
+                    this.request_player_record(pid, None, 1, false);
                     cx.notify();
                 });
+            },
+            move |pid, _w, cx| {
+                e_rail_self.update(cx, |this, cx| {
+                    this.user_picked_player = false;
+                    this.active_tab = NavTab::Record;
+                    this.request_player_record(pid, None, 1, false);
+                    cx.notify();
+                });
+            },
+            move |_w, cx| {
+                e_rail_add_self.update(cx, |this, cx| {
+                    this.add_current_lcu_to_roster(FeedbackScope::Global);
+                    cx.notify();
+                });
+            },
+            move |_w, cx| {
+                e_rail_add.update(cx, |this, cx| {
+                    this.active_tab = NavTab::Roster;
+                    this.show_add_member_drawer = true;
+                    cx.notify();
+                });
+            },
+        );
+
+        let e_d_tab = entity.clone();
+        let e_d_rr = entity.clone();
+        let e_d_go = entity.clone();
+        let e_d_rf = entity.clone();
+        let e_d_fall = entity.clone();
+        let e_d_af = entity.clone();
+        let dock_panel = dock::render_dock(
+            dock_width,
+            self.dock_tab,
+            &self.room,
+            &self.roster.players,
+            &self.friends,
+            self.friends_loading,
+            self.friends_error.as_deref(),
+            self.friends_show_all,
+            self.lcu.connected,
+            can_add_member,
+            &self.enrolling_puuids,
+            &self.search_keyword,
+            palette,
+            dock::DockCallbacks {
+                on_select_tab: Rc::new(move |tab, _w, cx| {
+                    e_d_tab.update(cx, |this, cx| {
+                        this.dock_tab = tab;
+                        if tab == DockTab::Friends
+                            && this.lcu.connected
+                            && this.friends.is_empty()
+                            && !this.friends_loading
+                        {
+                            this.friends_loading = true;
+                            this.friends_error = None;
+                            this.runtime.send(AppCommand::LoadFriends);
+                        } else if tab == DockTab::Room && this.lcu.connected {
+                            this.request_resolve_live_lobby();
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_refresh_room: Rc::new(move |_w, cx| {
+                    e_d_rr.update(cx, |this, cx| {
+                        this.request_resolve_live_lobby();
+                        cx.notify();
+                    });
+                }),
+                on_go_room: Rc::new(move |_w, cx| {
+                    e_d_go.update(cx, |this, cx| {
+                        this.active_tab = NavTab::Room;
+                        if this.room.mode == RoomMode::Live {
+                            this.request_resolve_live_lobby();
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_refresh_friends: Rc::new(move |_w, cx| {
+                    e_d_rf.update(cx, |this, cx| {
+                        this.friends_loading = true;
+                        this.friends_error = None;
+                        this.runtime.send(AppCommand::LoadFriends);
+                        cx.notify();
+                    });
+                }),
+                on_toggle_friends_all: Rc::new(move |_w, cx| {
+                    e_d_fall.update(cx, |this, cx| {
+                        this.friends_show_all = !this.friends_show_all;
+                        cx.notify();
+                    });
+                }),
+                on_add_friend: Rc::new(move |friend, _w, cx| {
+                    e_d_af.update(cx, |this, cx| {
+                        this.add_friend_to_roster(friend);
+                        cx.notify();
+                    });
+                }),
             },
         );
 
@@ -882,6 +2086,7 @@ impl Render for ZhenxinApp {
         let status_bar = statusbar::render_statusbar(
             &self.lcu,
             &self.server,
+            admin_verified,
             &self.sync,
             palette,
             move |_w, cx| {
@@ -910,11 +2115,16 @@ impl Render for ZhenxinApp {
                 let e7 = entity.clone();
                 let e8 = entity.clone();
                 let e9 = entity.clone();
+                let e10 = entity.clone();
                 record::render_record_view(
                     &self.record,
-                    &self.roster.players,
                     &self.icon_cache,
+                    &self.asset_catalog,
+                    &self.roster.players,
+                    self.lcu.summoner.as_ref(),
                     is_admin,
+                    can_add_member,
+                    &self.enrolling_puuids,
                     palette,
                     record::RecordCallbacks {
                         on_select_sample: Rc::new(move |limit, _w, cx| {
@@ -926,7 +2136,7 @@ impl Render for ZhenxinApp {
                         on_filter_champion: Rc::new(move |champ, _w, cx| {
                             e2.update(cx, |this, cx| {
                                 if let Some(id) = this.record.selected_player_id.clone() {
-                                    this.request_player_record(id, champ, 1);
+                                    this.request_player_record(id, champ, 1, false);
                                     cx.notify();
                                 }
                             });
@@ -935,52 +2145,90 @@ impl Render for ZhenxinApp {
                             e3.update(cx, |this, cx| {
                                 if let Some(id) = this.record.selected_player_id.clone() {
                                     let champ = this.record.champion_filter;
-                                    this.request_player_record(id, champ, page);
+                                    this.request_player_record(id, champ, page, false);
                                     cx.notify();
                                 }
                             });
                         }),
                         on_select_match: Rc::new(move |plat, gid, _w, cx| {
                             e4.update(cx, |this, cx| {
-                                this.record.loading_detail = true;
-                                this.runtime.send(AppCommand::LoadMatchDetail {
-                                    platform_id: plat,
-                                    game_id: gid,
-                                });
-                                cx.notify();
-                            });
-                        }),
-                        on_close_match: Rc::new(move |_w, cx| {
-                            e5.update(cx, |this, cx| {
-                                this.record.selected_match = None;
-                                cx.notify();
-                            });
-                        }),
-                        on_open_player: Rc::new(move |pid, _w, cx| {
-                            e6.update(cx, |this, cx| {
-                                this.request_player_record(pid, None, 1);
-                                cx.notify();
-                            });
-                        }),
-                        on_override_match: Rc::new(move |plat, gid, ov, _w, cx| {
-                            e7.update(cx, |this, cx| {
-                                this.runtime.send(AppCommand::OverrideMatch {
-                                    platform_id: plat,
-                                    game_id: gid,
-                                    manual_override: ov,
-                                });
+                                let same_target = this.record.detail_target.as_ref()
+                                    == Some(&(plat.clone(), gid));
+                                if same_target && !this.record.loading_detail {
+                                    this.record.detail_req_id =
+                                        this.record.detail_req_id.wrapping_add(1).max(1);
+                                    this.record.detail_target = None;
+                                    this.record.selected_match = None;
+                                    this.record.detail_dirty = false;
+                                    this.record.detail_feedback = None;
+                                    this.record.detail_error = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                if !same_target {
+                                    this.record.selected_match = None;
+                                    this.record.detail_feedback = None;
+                                }
+                                this.record.detail_error = None;
+                                this.trigger_match_detail_reload(plat, gid);
                                 cx.notify();
                             });
                         }),
                         on_sync_self: Rc::new(move |_w, cx| {
-                            e8.update(cx, |this, cx| {
+                            e5.update(cx, |this, cx| {
                                 this.runtime.send(AppCommand::SyncSelfMatches);
                                 cx.notify();
                             });
                         }),
-                        on_select_roster_player: Rc::new(move |pid, _w, cx| {
+                        on_add_self: Rc::new(move |_w, cx| {
+                            e10.update(cx, |this, cx| {
+                                this.add_current_lcu_to_roster(FeedbackScope::Global);
+                                cx.notify();
+                            });
+                        }),
+                        on_close_detail: Rc::new(move |_w, cx| {
+                            e6.update(cx, |this, cx| {
+                                this.record.detail_req_id =
+                                    this.record.detail_req_id.wrapping_add(1).max(1);
+                                this.record.detail_target = None;
+                                this.record.selected_match = None;
+                                this.record.detail_dirty = false;
+                                this.record.detail_feedback = None;
+                                this.record.detail_error = None;
+                                this.record.loading_detail = false;
+                                cx.notify();
+                            });
+                        }),
+                        on_open_player: Rc::new(move |pid, _w, cx| {
+                            e7.update(cx, |this, cx| {
+                                this.user_picked_player = true;
+                                this.active_tab = NavTab::Record;
+                                this.request_player_record(pid, None, 1, false);
+                                cx.notify();
+                            });
+                        }),
+                        on_add_participant: Rc::new(move |target, _w, cx| {
+                            e8.update(cx, |this, cx| {
+                                this.add_participant_to_roster(target);
+                                cx.notify();
+                            });
+                        }),
+                        on_override_match: Rc::new(move |plat, gid, ov, _w, cx| {
                             e9.update(cx, |this, cx| {
-                                this.request_player_record(pid, None, 1);
+                                if this.record.loading_detail {
+                                    return;
+                                }
+                                this.record.loading_detail = true;
+                                this.record.detail_error = None;
+                                this.record.detail_feedback = None;
+                                let req_id = this.record.detail_req_id;
+                                this.runtime.send(AppCommand::OverrideMatch {
+                                    config_gen: this.config_gen,
+                                    req_id,
+                                    platform_id: plat,
+                                    game_id: gid,
+                                    manual_override: ov,
+                                });
                                 cx.notify();
                             });
                         }),
@@ -997,32 +2245,33 @@ impl Render for ZhenxinApp {
                 let e7 = entity.clone();
                 let e8 = entity.clone();
                 let e9 = entity.clone();
-                let e10 = entity.clone();
-                let e11 = entity.clone();
+                let roster_query_matches = !self.roster_lookup.query.is_empty()
+                    && sanitize_riot_query(&self.add_riot_query.read(cx).value())
+                        == self.roster_lookup.query;
                 roster::render_roster_view(
                     &self.roster,
                     self.expanded_player_id.as_deref(),
+                    self.record.selected_player_id.as_deref(),
                     &self.search_keyword,
-                    self.lookup_result.as_ref(),
-                    self.lookup_error.as_deref(),
-                    is_admin,
+                    self.show_add_member_drawer,
+                    &self.roster_lookup,
+                    roster_query_matches,
+                    self.lcu.summoner.as_ref(),
+                    can_add_member,
+                    &self.enrolling_puuids,
                     self.sync.running,
                     roster::RosterInputs {
                         add_display_name: &self.add_display_name,
                         add_note: &self.add_note,
                         add_riot_query: &self.add_riot_query,
-                        cfg_min_matches: &self.cfg_min_matches,
-                        cfg_min_duration: &self.cfg_min_duration,
-                        cfg_perf_weight: &self.cfg_perf_weight,
-                        cfg_display_base: &self.cfg_display_base,
-                        cfg_display_scale: &self.cfg_display_scale,
                     },
                     palette,
                     roster::RosterCallbacks {
                         on_open_record: Rc::new(move |pid, _w, cx| {
                             e1.update(cx, |this, cx| {
+                                this.user_picked_player = true;
                                 this.active_tab = NavTab::Record;
-                                this.request_player_record(pid, None, 1);
+                                this.request_player_record(pid, None, 1, false);
                                 cx.notify();
                             });
                         }),
@@ -1049,26 +2298,140 @@ impl Render for ZhenxinApp {
                                 cx.notify();
                             });
                         }),
-                        on_lookup_riot: Rc::new(move |_w, cx| {
+                        on_toggle_add_drawer: Rc::new(move |_w, cx| {
                             e5.update(cx, |this, cx| {
+                                this.show_add_member_drawer = !this.show_add_member_drawer;
+                                cx.notify();
+                            });
+                        }),
+                        on_open_friends_dock: Rc::new(move |_w, cx| {
+                            e6.update(cx, |this, cx| {
+                                this.dock_open = true;
+                                this.dock_tab = DockTab::Friends;
+                                if this.lcu.connected
+                                    && this.friends.is_empty()
+                                    && !this.friends_loading
+                                {
+                                    this.friends_loading = true;
+                                    this.friends_error = None;
+                                    this.runtime.send(AppCommand::LoadFriends);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_lookup_riot: Rc::new(move |_w, cx| {
+                            e7.update(cx, |this, cx| {
                                 this.lookup_summoner(cx);
                                 cx.notify();
                             });
                         }),
                         on_create_player: Rc::new(move |w, cx| {
-                            e6.update(cx, |this, cx| {
+                            e8.update(cx, |this, cx| {
                                 this.create_player_from_lookup(w, cx);
                                 cx.notify();
                             });
                         }),
-                        on_bind_to_selected: Rc::new(move |pid, is_primary, _w, cx| {
+                        on_add_current_lcu: Rc::new(move |_w, cx| {
+                            e9.update(cx, |this, cx| {
+                                this.add_current_lcu_to_roster(FeedbackScope::Roster);
+                                cx.notify();
+                            });
+                        }),
+                    },
+                )
+            }
+            NavTab::Admin => {
+                let e1 = entity.clone();
+                let e2 = entity.clone();
+                let e3 = entity.clone();
+                let e4 = entity.clone();
+                let e5 = entity.clone();
+                let e6 = entity.clone();
+                let e7 = entity.clone();
+                let e8 = entity.clone();
+                let e9 = entity.clone();
+                let e10 = entity.clone();
+                let e11 = entity.clone();
+                let admin_query_matches = !self.admin_lookup.query.is_empty()
+                    && sanitize_riot_query(&self.admin_riot_query.read(cx).value())
+                        == self.admin_lookup.query;
+                admin::render_admin_view(
+                    &self.admin_auth,
+                    &self.roster,
+                    self.admin_selected_player_id.as_deref(),
+                    &self.search_keyword,
+                    &self.admin_lookup,
+                    admin_query_matches,
+                    self.admin_feedback
+                        .as_ref()
+                        .map(|(ok, msg)| (*ok, msg.as_str())),
+                    admin::AdminInputs {
+                        cfg_min_matches: &self.cfg_min_matches,
+                        cfg_min_duration: &self.cfg_min_duration,
+                        cfg_perf_weight: &self.cfg_perf_weight,
+                        cfg_display_base: &self.cfg_display_base,
+                        cfg_display_scale: &self.cfg_display_scale,
+                        riot_query: &self.admin_riot_query,
+                        edit_name: &self.admin_edit_name,
+                        edit_note: &self.admin_edit_note,
+                        override_platform: &self.admin_override_platform,
+                        override_game_id: &self.admin_override_game_id,
+                    },
+                    palette,
+                    admin::AdminCallbacks {
+                        on_reverify_admin: Rc::new(move |_w, cx| {
+                            e1.update(cx, |this, cx| {
+                                this.runtime.send(AppCommand::VerifyAdminKey);
+                                cx.notify();
+                            });
+                        }),
+                        on_refresh_roster: Rc::new(move |_w, cx| {
+                            e2.update(cx, |this, cx| {
+                                this.roster.loading = true;
+                                this.runtime.send(AppCommand::RefreshRoster);
+                                cx.notify();
+                            });
+                        }),
+                        on_recompute: Rc::new(move |_w, cx| {
+                            e3.update(cx, |this, cx| {
+                                this.admin_feedback = None;
+                                this.runtime.send(AppCommand::RecomputeRatings);
+                                cx.notify();
+                            });
+                        }),
+                        on_save_config: Rc::new(move |_w, cx| {
+                            e4.update(cx, |this, cx| {
+                                this.save_scoring_config(cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_lookup_riot: Rc::new(move |_w, cx| {
+                            e5.update(cx, |this, cx| {
+                                let raw = this.admin_riot_query.read(cx).value().to_string();
+                                this.lookup_summoner_for(LookupTarget::AdminBind, raw);
+                                cx.notify();
+                            });
+                        }),
+                        on_select_player: Rc::new(move |pid, w, cx| {
+                            e6.update(cx, |this, cx| {
+                                this.select_admin_player(pid, w, cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_update_player: Rc::new(move |pid, _w, cx| {
                             e7.update(cx, |this, cx| {
+                                this.save_admin_player(pid, cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_bind_account: Rc::new(move |pid, is_primary, _w, cx| {
+                            e8.update(cx, |this, cx| {
                                 this.bind_lookup_to_player(pid, is_primary, cx);
                                 cx.notify();
                             });
                         }),
                         on_unbind_account: Rc::new(move |puuid, pid, _w, cx| {
-                            e8.update(cx, |this, cx| {
+                            e9.update(cx, |this, cx| {
                                 this.runtime.send(AppCommand::UnbindAccount {
                                     puuid,
                                     player_id: pid,
@@ -1077,7 +2440,7 @@ impl Render for ZhenxinApp {
                             });
                         }),
                         on_delete_player: Rc::new(move |pid, name, _w, cx| {
-                            e9.update(cx, |this, cx| {
+                            e10.update(cx, |this, cx| {
                                 this.runtime.send(AppCommand::DeletePlayer {
                                     player_id: pid,
                                     display_name: name,
@@ -1085,15 +2448,9 @@ impl Render for ZhenxinApp {
                                 cx.notify();
                             });
                         }),
-                        on_save_config: Rc::new(move |_w, cx| {
-                            e10.update(cx, |this, cx| {
-                                this.save_scoring_config(cx);
-                                cx.notify();
-                            });
-                        }),
-                        on_recompute: Rc::new(move |_w, cx| {
+                        on_override_match: Rc::new(move |ov, _w, cx| {
                             e11.update(cx, |this, cx| {
-                                this.runtime.send(AppCommand::RecomputeRatings);
+                                this.override_admin_match(ov, cx);
                                 cx.notify();
                             });
                         }),
@@ -1115,33 +2472,31 @@ impl Render for ZhenxinApp {
                 let e12 = entity.clone();
                 let e13 = entity.clone();
                 let e14 = entity.clone();
+                let e15 = entity.clone();
                 room::render_room_view(
                     &self.room,
                     &self.roster.players,
                     self.roster.config.display_base,
-                    is_admin,
+                    can_add_member,
+                    &self.enrolling_puuids,
                     palette,
                     room::RoomCallbacks {
                         on_switch_mode: Rc::new(move |mode, _w, cx| {
                             e1.update(cx, |this, cx| {
                                 this.room.mode = mode;
-                                this.room.plans.clear();
-                                this.room.current_plan_idx = 0;
+                                this.invalidate_room_plans();
                                 this.room.error = None;
-                                this.room.notice = None;
                                 this.room.pending_pair_member = None;
                                 this.prune_room_constraints();
                                 if mode == RoomMode::Live {
-                                    this.room.resolving = true;
-                                    this.runtime.send(AppCommand::ResolveLiveLobby);
+                                    this.request_resolve_live_lobby();
                                 }
                                 cx.notify();
                             });
                         }),
                         on_refresh_live: Rc::new(move |_w, cx| {
                             e2.update(cx, |this, cx| {
-                                this.room.resolving = true;
-                                this.runtime.send(AppCommand::ResolveLiveLobby);
+                                this.request_resolve_live_lobby();
                                 cx.notify();
                             });
                         }),
@@ -1157,6 +2512,7 @@ impl Render for ZhenxinApp {
                                 } else if this.room.selected_offline_ids.len() < 10 {
                                     this.room.selected_offline_ids.push(pid);
                                 }
+                                this.invalidate_room_plans();
                                 this.prune_room_constraints();
                                 cx.notify();
                             });
@@ -1164,8 +2520,7 @@ impl Render for ZhenxinApp {
                         on_clear_offline: Rc::new(move |_w, cx| {
                             e4.update(cx, |this, cx| {
                                 this.room.selected_offline_ids.clear();
-                                this.room.plans.clear();
-                                this.room.current_plan_idx = 0;
+                                this.invalidate_room_plans();
                                 this.prune_room_constraints();
                                 cx.notify();
                             });
@@ -1187,9 +2542,11 @@ impl Render for ZhenxinApp {
                                 if is_same {
                                     if idx < this.room.constraints.same_team.len() {
                                         this.room.constraints.same_team.remove(idx);
+                                        this.invalidate_room_plans();
                                     }
                                 } else if idx < this.room.constraints.split_pairs.len() {
                                     this.room.constraints.split_pairs.remove(idx);
+                                    this.invalidate_room_plans();
                                 }
                                 cx.notify();
                             });
@@ -1198,6 +2555,7 @@ impl Render for ZhenxinApp {
                             e8.update(cx, |this, cx| {
                                 this.room.constraints = Default::default();
                                 this.room.pending_pair_member = None;
+                                this.invalidate_room_plans();
                                 this.room.notice = Some("已清空所有分组约束。".to_string());
                                 cx.notify();
                             });
@@ -1215,12 +2573,14 @@ impl Render for ZhenxinApp {
                                     .unwrap_or(this.roster.config.display_base);
                                 let next = (current + delta).clamp(100, 4000);
                                 this.room.score_overrides.insert(key, next);
+                                this.invalidate_room_plans();
                                 cx.notify();
                             });
                         }),
                         on_reset_score: Rc::new(move |key, _w, cx| {
                             e10.update(cx, |this, cx| {
                                 this.room.score_overrides.remove(&key);
+                                this.invalidate_room_plans();
                                 cx.notify();
                             });
                         }),
@@ -1254,6 +2614,14 @@ impl Render for ZhenxinApp {
                                 cx.notify();
                             });
                         }),
+                        on_select_plan: Rc::new(move |idx, _w, cx| {
+                            e15.update(cx, |this, cx| {
+                                if idx < this.room.plans.len() {
+                                    this.room.current_plan_idx = idx;
+                                    cx.notify();
+                                }
+                            });
+                        }),
                     },
                 )
             }
@@ -1265,15 +2633,19 @@ impl Render for ZhenxinApp {
                 let e5 = entity.clone();
                 let e6 = entity.clone();
                 let e7 = entity.clone();
+                let e8 = entity.clone();
+                let e9 = entity.clone();
                 settings::render_settings_view(
                     &self.cfg,
                     &self.server,
+                    &self.admin_auth,
                     self.cache_bytes,
                     self.cache_files,
                     self.settings_notice.as_deref(),
                     settings::SettingsInputs {
                         server_url: &self.cfg_server_url,
                         api_token: &self.cfg_api_token,
+                        admin_token: &self.cfg_admin_token,
                         uploader_name: &self.cfg_uploader_name,
                     },
                     palette,
@@ -1290,6 +2662,26 @@ impl Render for ZhenxinApp {
                                 cx.notify();
                             });
                         }),
+                        on_verify_admin: Rc::new(move |_w, cx| {
+                            e9.update(cx, |this, cx| {
+                                let url = this
+                                    .cfg_server_url
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .trim_end_matches('/')
+                                    .to_string();
+                                let admin_token =
+                                    this.cfg_admin_token.read(cx).value().trim().to_string();
+                                if url != this.cfg.server_url || admin_token != this.cfg.admin_token
+                                {
+                                    this.save_and_test_settings(cx);
+                                } else {
+                                    this.runtime.send(AppCommand::VerifyAdminKey);
+                                }
+                                cx.notify();
+                            });
+                        }),
                         on_toggle_theme: Rc::new(move |_w, cx| {
                             e3.update(cx, |this, cx| {
                                 this.toggle_theme(cx);
@@ -1299,6 +2691,12 @@ impl Render for ZhenxinApp {
                         on_toggle_auto_sync: Rc::new(move |enabled, _w, cx| {
                             e4.update(cx, |this, cx| {
                                 this.toggle_auto_sync(enabled);
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_auto_enroll: Rc::new(move |enabled, _w, cx| {
+                            e8.update(cx, |this, cx| {
+                                this.toggle_auto_enroll(enabled);
                                 cx.notify();
                             });
                         }),
@@ -1328,23 +2726,121 @@ impl Render for ZhenxinApp {
             }
         };
 
+        let e_drag_l = entity.clone();
+        let e_drag_r = entity.clone();
+        let left_resizer = resize_handle(
+            "rail-resize-handle",
+            self.active_drag.is_some_and(|d| d.side == ResizeSide::Left),
+            palette,
+            move |ev: &MouseDownEvent, _w, cx| {
+                e_drag_l.update(cx, |this, cx| {
+                    this.active_drag = Some(ResizeDrag {
+                        side: ResizeSide::Left,
+                        start_x: f32::from(ev.position.x),
+                        start_width: rail_width,
+                        other_actual_width: dock_width,
+                        preview_width: rail_width,
+                    });
+                    cx.notify();
+                });
+            },
+        );
+        let right_resizer = resize_handle(
+            "dock-resize-handle",
+            self.active_drag
+                .is_some_and(|d| d.side == ResizeSide::Right),
+            palette,
+            move |ev: &MouseDownEvent, _w, cx| {
+                e_drag_r.update(cx, |this, cx| {
+                    this.active_drag = Some(ResizeDrag {
+                        side: ResizeSide::Right,
+                        start_x: f32::from(ev.position.x),
+                        start_width: dock_width,
+                        other_actual_width: rail_width,
+                        preview_width: dock_width,
+                    });
+                    cx.notify();
+                });
+            },
+        );
+        let is_dragging = self.active_drag.is_some();
+        let drag_capture_layer = is_dragging.then(|| {
+            let e_mm = entity.clone();
+            let e_mu = entity.clone();
+            canvas(
+                |_bounds, _window, _cx| (),
+                move |_bounds, (), window, _cx| {
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, w, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let mx = f32::from(ev.position.x);
+                        let vw = f32::from(w.viewport_size().width);
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            e_mm.update(cx, |this, cx| {
+                                if this.active_drag.is_some() {
+                                    this.apply_resize_drag(mx, vw);
+                                    cx.notify();
+                                }
+                            });
+                        } else {
+                            e_mm.update(cx, |this, cx| {
+                                if this.active_drag.is_some() {
+                                    this.finish_resize_drag(Some(mx), vw);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, w, cx| {
+                        if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        let mx = f32::from(ev.position.x);
+                        let vw = f32::from(w.viewport_size().width);
+                        e_mu.update(cx, |this, cx| {
+                            if this.active_drag.is_some() {
+                                this.finish_resize_drag(Some(mx), vw);
+                                cx.notify();
+                            }
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
+
         div()
+            .id("app-root-shell")
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(palette.bg_canvas)
             .text_color(palette.text_primary)
+            .when(is_dragging, |el| el.cursor_col_resize())
+            .when_some(drag_capture_layer, |el, layer| el.child(layer))
             .child(tb)
             .child(
-                div().flex_1().min_h_0().flex().flex_row().child(sb).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .p_4()
-                        .child(content),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .when(layout.show_rail, |el| el.child(rail).child(left_resizer))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .p(px(14.0))
+                            .child(content),
+                    )
+                    .when(layout.show_dock, |el| {
+                        el.child(right_resizer).child(dock_panel)
+                    }),
             )
             .child(status_bar)
     }
@@ -1366,14 +2862,268 @@ fn main() {
             theme::apply_theme(cfg.theme, cx);
 
             let bounds = Bounds::centered(None, size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx);
+            let mut base_options = TitleBar::window_options();
+            base_options
+                .titlebar
+                .get_or_insert_with(TitleBar::title_bar_options)
+                .title = Some("ZhenxinHex".into());
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
-                ..TitleBar::window_options()
+                ..base_options
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| ZhenxinApp::new(window, cx))
             })
             .detach_and_log_err(cx);
         });
+}
+
+fn resize_handle(
+    id: &'static str,
+    active: bool,
+    palette: theme::Palette,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(5.0))
+        .h_full()
+        .flex_shrink_0()
+        .cursor_col_resize()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if active {
+            palette.accent_soft
+        } else {
+            palette.bg_canvas
+        })
+        .hover(|s| s.bg(palette.accent_soft))
+        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+            cx.stop_propagation();
+            on_down(ev, w, cx);
+        })
+        .child(
+            div()
+                .w(px(if active { 2.0 } else { 1.0 }))
+                .h_full()
+                .bg(if active {
+                    palette.accent
+                } else {
+                    palette.border
+                }),
+        )
+}
+
+const RESIZE_HANDLE_WIDTH: f32 = 5.0;
+
+fn sanitize_pref_width(val: f32, default: f32, min: f32, max: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn solve_sidebar_layout(
+    viewport_width: f32,
+    rail_open: bool,
+    dock_open: bool,
+    pref_rail: f32,
+    pref_dock: f32,
+) -> SidebarLayout {
+    let vw = if viewport_width.is_finite() && viewport_width > 0.0 {
+        viewport_width
+    } else {
+        DEFAULT_WIDTH
+    };
+    let mut show_rail = rail_open;
+    let mut show_dock = dock_open;
+    if show_rail
+        && show_dock
+        && vw < MIN_MAIN_STAGE_WIDTH + MIN_RAIL_WIDTH + MIN_DOCK_WIDTH + RESIZE_HANDLE_WIDTH * 2.0
+    {
+        show_dock = false;
+    }
+    if show_rail && !show_dock && vw < MIN_MAIN_STAGE_WIDTH + MIN_RAIL_WIDTH + RESIZE_HANDLE_WIDTH {
+        show_rail = false;
+    }
+    if !show_rail && show_dock && vw < MIN_MAIN_STAGE_WIDTH + MIN_DOCK_WIDTH + RESIZE_HANDLE_WIDTH {
+        show_dock = false;
+    }
+
+    let handle_space = (if show_rail { RESIZE_HANDLE_WIDTH } else { 0.0 })
+        + (if show_dock { RESIZE_HANDLE_WIDTH } else { 0.0 });
+    let mut rail_width = if show_rail {
+        sanitize_pref_width(
+            pref_rail,
+            DEFAULT_RAIL_WIDTH,
+            MIN_RAIL_WIDTH,
+            MAX_RAIL_WIDTH,
+        )
+    } else {
+        0.0
+    };
+    let mut dock_width = if show_dock {
+        sanitize_pref_width(
+            pref_dock,
+            DEFAULT_DOCK_WIDTH,
+            MIN_DOCK_WIDTH,
+            MAX_DOCK_WIDTH,
+        )
+    } else {
+        0.0
+    };
+    let budget = (vw - MIN_MAIN_STAGE_WIDTH - handle_space).max(0.0);
+    if rail_width + dock_width > budget {
+        let overflow = rail_width + dock_width - budget;
+        if show_dock {
+            let reduce_dock = overflow.min((dock_width - MIN_DOCK_WIDTH).max(0.0));
+            dock_width -= reduce_dock;
+            let rem = overflow - reduce_dock;
+            if rem > 0.0 && show_rail {
+                rail_width = (rail_width - rem).max(MIN_RAIL_WIDTH);
+            }
+        } else if show_rail {
+            rail_width = (rail_width - overflow).max(MIN_RAIL_WIDTH);
+        }
+    }
+    SidebarLayout {
+        show_rail,
+        show_dock,
+        rail_width,
+        dock_width,
+    }
+}
+
+fn compute_drag_width(drag: ResizeDrag, mouse_x: f32, viewport_width: f32, both_open: bool) -> f32 {
+    let vw = if viewport_width.is_finite() && viewport_width > 0.0 {
+        viewport_width
+    } else {
+        DEFAULT_WIDTH
+    };
+    let handle_space = if both_open {
+        RESIZE_HANDLE_WIDTH * 2.0
+    } else {
+        RESIZE_HANDLE_WIDTH
+    };
+    let other = if both_open {
+        drag.other_actual_width
+    } else {
+        0.0
+    };
+    match drag.side {
+        ResizeSide::Left => {
+            let max_allowed = (vw - MIN_MAIN_STAGE_WIDTH - handle_space - other)
+                .clamp(MIN_RAIL_WIDTH, MAX_RAIL_WIDTH);
+            (drag.start_width + (mouse_x - drag.start_x))
+                .clamp(MIN_RAIL_WIDTH, max_allowed)
+                .round()
+        }
+        ResizeSide::Right => {
+            let max_allowed = (vw - MIN_MAIN_STAGE_WIDTH - handle_space - other)
+                .clamp(MIN_DOCK_WIDTH, MAX_DOCK_WIDTH);
+            (drag.start_width + (drag.start_x - mouse_x))
+                .clamp(MIN_DOCK_WIDTH, max_allowed)
+                .round()
+        }
+    }
+}
+
+fn is_icon_resolvable(catalog: &GameAssetCatalog, key: &str) -> bool {
+    let Some((kind, rest)) = key.split_once(':') else {
+        return false;
+    };
+    match kind {
+        "champ" => rest
+            .parse::<i32>()
+            .is_ok_and(|id| catalog.champions.contains_key(&id)),
+        "item" => rest
+            .parse::<i32>()
+            .is_ok_and(|id| catalog.items.contains_key(&id)),
+        "spell" => rest
+            .parse::<i32>()
+            .is_ok_and(|id| catalog.spells.contains_key(&id)),
+        "aug" => {
+            if let Some((mode, raw_id)) = rest.split_once(':') {
+                raw_id
+                    .parse::<i32>()
+                    .is_ok_and(|id| catalog.has_augment_for_mode(mode, id))
+            } else {
+                rest.parse::<i32>()
+                    .is_ok_and(|id| catalog.has_augment_for_mode("", id))
+            }
+        }
+        _ => false,
+    }
+}
+
+fn collect_match_icon_keys(detail: &MatchDetailResponse) -> Vec<String> {
+    let mut keys = Vec::new();
+    let aug_mode = normalize_augment_mode(&detail.match_data.game_mode);
+    for p in &detail.match_data.participants {
+        if p.champion_id > 0 {
+            keys.push(format!("champ:{}", p.champion_id));
+        }
+        if p.spell1_id > 0 {
+            keys.push(format!("spell:{}", p.spell1_id));
+        }
+        if p.spell2_id > 0 {
+            keys.push(format!("spell:{}", p.spell2_id));
+        }
+        for item in p.items {
+            if item > 0 {
+                keys.push(format!("item:{item}"));
+            }
+        }
+        for aug in p.augments {
+            if aug > 0 {
+                if aug_mode.is_empty() {
+                    keys.push(format!("aug:{aug}"));
+                } else {
+                    keys.push(format!("aug:{aug_mode}:{aug}"));
+                }
+            }
+        }
+    }
+    keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_layout_at_min_window_avoids_reverse_jump_on_drag() {
+        let layout = solve_sidebar_layout(980.0, true, true, 360.0, 480.0);
+        assert!(layout.show_rail && layout.show_dock);
+        assert_eq!(layout.rail_width, 330.0);
+        assert_eq!(layout.dock_width, 220.0);
+        assert!(980.0 - layout.rail_width - layout.dock_width - RESIZE_HANDLE_WIDTH * 2.0 >= 420.0);
+
+        let drag = ResizeDrag {
+            side: ResizeSide::Left,
+            start_x: 330.0,
+            start_width: layout.rail_width,
+            other_actual_width: layout.dock_width,
+            preview_width: layout.rail_width,
+        };
+        assert_eq!(compute_drag_width(drag, 331.0, 980.0, true), 330.0);
+        assert_eq!(compute_drag_width(drag, 310.0, 980.0, true), 310.0);
+    }
+
+    #[test]
+    fn sidebar_layout_folds_sides_on_narrow_viewports() {
+        let l750 = solve_sidebar_layout(750.0, true, true, 240.0, 300.0);
+        assert!(l750.show_rail);
+        assert!(!l750.show_dock);
+        assert!(750.0 - l750.rail_width - RESIZE_HANDLE_WIDTH >= 420.0);
+
+        let l560 = solve_sidebar_layout(560.0, true, true, 240.0, 300.0);
+        assert!(!l560.show_rail);
+        assert!(!l560.show_dock);
+        assert_eq!(l560.rail_width, 0.0);
+        assert_eq!(l560.dock_width, 0.0);
+    }
 }

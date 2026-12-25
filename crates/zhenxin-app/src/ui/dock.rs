@@ -1,0 +1,476 @@
+//! 可拖拽调宽、可折叠右侧「多态联动抽屉」组件。
+//!
+//! 提供实时自定义房间识别与 LOL 好友一键添加两个页签。
+
+use crate::state::{DockTab, FriendSnapshot, RoomViewState};
+use crate::theme::Palette;
+use crate::ui::badge_pill;
+use crate::views::{action_btn, ActionCb};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, px, App, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window,
+};
+use std::collections::HashSet;
+use std::rc::Rc;
+use zhenxin_core::PlayerProfile;
+
+pub type DockTabCb = Rc<dyn Fn(DockTab, &mut Window, &mut App)>;
+pub type DockFriendCb = Rc<dyn Fn(FriendSnapshot, &mut Window, &mut App)>;
+
+/// 右侧抽屉交互回调集合。
+pub struct DockCallbacks {
+    pub on_select_tab: DockTabCb,
+    pub on_refresh_room: ActionCb,
+    pub on_go_room: ActionCb,
+    pub on_refresh_friends: ActionCb,
+    pub on_toggle_friends_all: ActionCb,
+    pub on_add_friend: DockFriendCb,
+}
+
+/// 渲染可调宽右侧多态联动抽屉。
+#[allow(clippy::too_many_arguments)]
+pub fn render_dock(
+    width: f32,
+    active_tab: DockTab,
+    room: &RoomViewState,
+    roster_players: &[PlayerProfile],
+    friends: &[FriendSnapshot],
+    friends_loading: bool,
+    friends_error: Option<&str>,
+    friends_show_all: bool,
+    lcu_connected: bool,
+    can_add_member: bool,
+    enrolling_puuids: &HashSet<String>,
+    search_keyword: &str,
+    palette: Palette,
+    cb: DockCallbacks,
+) -> Div {
+    let tabs = [DockTab::Room, DockTab::Friends];
+    let header = div()
+        .px_2()
+        .pt(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .border_b_1()
+        .border_color(palette.border)
+        .children(tabs.into_iter().map(|tab| {
+            let is_active = tab == active_tab;
+            let show_dot = tab == DockTab::Room && room.in_custom_lobby;
+            let on_tab = cb.on_select_tab.clone();
+            div()
+                .id(("dock-tab", tab as usize))
+                .px(px(9.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .border_b_2()
+                .border_color(if is_active {
+                    palette.accent
+                } else {
+                    palette.bg_chrome
+                })
+                .text_size(px(11.5))
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_active {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                })
+                .when(!is_active, |el| {
+                    el.hover(|s| s.bg(palette.bg_hover).text_color(palette.text_primary))
+                })
+                .on_click(move |_, w, cx| on_tab(tab, w, cx))
+                .child(tab.label())
+                .when(show_dot, |el| {
+                    el.child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(palette.green),
+                    )
+                })
+        }));
+
+    let body: Div = match active_tab {
+        DockTab::Room => render_room_pane(room, palette, cb.on_refresh_room, cb.on_go_room),
+        DockTab::Friends => render_friends_pane(
+            roster_players,
+            friends,
+            friends_loading,
+            friends_error,
+            friends_show_all,
+            lcu_connected,
+            can_add_member,
+            enrolling_puuids,
+            search_keyword,
+            palette,
+            cb.on_refresh_friends,
+            cb.on_toggle_friends_all,
+            cb.on_add_friend,
+        ),
+    };
+
+    div()
+        .w(px(width))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .bg(palette.bg_chrome)
+        .border_l_1()
+        .border_color(palette.border)
+        .child(header)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p_3()
+                .child(body),
+        )
+}
+
+fn render_room_pane(
+    room: &RoomViewState,
+    palette: Palette,
+    on_refresh: ActionCb,
+    on_go_room: ActionCb,
+) -> Div {
+    let status_text = if room.in_custom_lobby {
+        "自定义房间已连接"
+    } else if room.resolving {
+        "正在检测房间..."
+    } else {
+        "未检测到自定义房间"
+    };
+    let status_color = if room.in_custom_lobby {
+        palette.green
+    } else {
+        palette.text_muted
+    };
+
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_size(px(11.5))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(status_color)
+                        .child(status_text),
+                )
+                .when(room.in_custom_lobby, |el| {
+                    el.child(
+                        div()
+                            .text_color(palette.text_secondary)
+                            .child(format!("{}/10", room.live_members.len())),
+                    )
+                }),
+        )
+        .child(action_btn(
+            "dock-room-refresh",
+            if room.resolving {
+                "检测中"
+            } else {
+                "刷新"
+            },
+            palette.bg_elevated,
+            palette.text_secondary,
+            palette.bg_hover,
+            palette.border,
+            move |w, cx| on_refresh(w, cx),
+        ));
+
+    let list = if room.live_members.is_empty() {
+        div()
+            .p_3()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.bg_card)
+            .text_size(px(11.5))
+            .text_color(palette.text_muted)
+            .child("进入 LOL 自定义房间后会自动识别成员，也可前往均衡分组使用离线选人。")
+    } else {
+        div()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.bg_card)
+            .overflow_hidden()
+            .children(room.live_members.iter().enumerate().map(|(i, m)| {
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .when(i > 0, |el| el.border_t_1().border_color(palette.border))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(m.display_name.clone()),
+                            )
+                            .when(!m.is_roster_member, |el| {
+                                el.child(badge_pill("新", palette.amber_soft, palette.amber))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .child(m.score.to_string()),
+                    )
+            }))
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(header)
+        .child(list)
+        .child(action_btn(
+            "dock-go-room",
+            "前往 5v5 均衡分组",
+            palette.accent,
+            palette.accent_fg,
+            palette.accent_hover,
+            palette.accent,
+            move |w, cx| on_go_room(w, cx),
+        ))
+}
+
+const FRIENDS_INITIAL_LIMIT: usize = 60;
+
+#[allow(clippy::too_many_arguments)]
+fn render_friends_pane(
+    roster_players: &[PlayerProfile],
+    friends: &[FriendSnapshot],
+    friends_loading: bool,
+    friends_error: Option<&str>,
+    friends_show_all: bool,
+    lcu_connected: bool,
+    can_add_member: bool,
+    enrolling_puuids: &HashSet<String>,
+    search_keyword: &str,
+    palette: Palette,
+    on_refresh: ActionCb,
+    on_toggle_show_all: ActionCb,
+    on_add_friend: DockFriendCb,
+) -> Div {
+    let kw = search_keyword.trim().to_lowercase();
+    let roster_puuids: HashSet<&str> = roster_players
+        .iter()
+        .flat_map(|p| p.accounts.iter().map(|a| a.puuid.as_str()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let filtered: Vec<&FriendSnapshot> = friends
+        .iter()
+        .filter(|f| {
+            if kw.is_empty() {
+                return true;
+            }
+            f.full_name().to_lowercase().contains(&kw)
+                || f.display_name.to_lowercase().contains(&kw)
+                || f.group_name.to_lowercase().contains(&kw)
+        })
+        .collect();
+
+    let total_filtered = filtered.len();
+    let limit = if friends_show_all {
+        total_filtered
+    } else {
+        FRIENDS_INITIAL_LIMIT
+    };
+    let shown_count = total_filtered.min(limit);
+    let count_label = if shown_count < total_filtered {
+        format!("显示 {shown_count} / {total_filtered} 人")
+    } else {
+        format!("{total_filtered} 人")
+    };
+
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_size(px(11.5))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child("LOL 好友"),
+                )
+                .child(div().text_color(palette.text_muted).child(count_label)),
+        )
+        .child(action_btn(
+            "dock-friends-refresh",
+            if friends_loading {
+                "读取中"
+            } else {
+                "刷新"
+            },
+            palette.bg_elevated,
+            palette.text_secondary,
+            palette.bg_hover,
+            palette.border,
+            move |w, cx| {
+                if !friends_loading {
+                    on_refresh(w, cx);
+                }
+            },
+        ));
+
+    let mut container = div().flex().flex_col().gap(px(8.0)).child(header);
+    if let Some(err) = friends_error {
+        container = container.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.red)
+                .child(err.to_string()),
+        );
+    }
+    if filtered.is_empty() {
+        let tip = if friends_loading {
+            "正在读取 LOL 好友列表..."
+        } else if !lcu_connected {
+            "连接 LOL 客户端后可读取好友列表并一键添加。"
+        } else if friends.is_empty() {
+            "未读取到好友，点击「刷新」重试。"
+        } else {
+            "无匹配的好友。"
+        };
+        return container.child(
+            div()
+                .p_3()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.bg_card)
+                .text_size(px(11.5))
+                .text_color(palette.text_muted)
+                .child(tip),
+        );
+    }
+
+    let list = div().flex().flex_col().gap(px(6.0)).children(
+        filtered.into_iter().take(limit).enumerate().map(|(fi, f)| {
+            let in_roster = roster_puuids.contains(f.puuid.as_str());
+            let is_enrolling = enrolling_puuids.contains(f.puuid.as_str());
+            let status_color = match f.availability.as_str() {
+                "chat" => palette.green,
+                "dnd" => palette.amber,
+                "away" | "mobile" => palette.text_secondary,
+                _ => palette.text_muted,
+            };
+            let friend_clone = f.clone();
+            let on_add = on_add_friend.clone();
+            div()
+                .id(("dock-friend-item", fi))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.bg_card)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .truncate()
+                                .child(f.full_name()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(status_color)
+                                .child(f.availability_label()),
+                        ),
+                )
+                .child(if in_roster {
+                    badge_pill("已在名单", palette.bg_elevated, palette.text_muted)
+                        .into_any_element()
+                } else if is_enrolling {
+                    badge_pill("加入中...", palette.accent_soft, palette.accent).into_any_element()
+                } else if can_add_member {
+                    action_btn(
+                        ("dock-friend-add", fi),
+                        "+ 添加",
+                        palette.accent_soft,
+                        palette.accent,
+                        palette.bg_hover,
+                        palette.accent,
+                        move |w, cx| on_add(friend_clone.clone(), w, cx),
+                    )
+                    .into_any_element()
+                } else {
+                    badge_pill("只读", palette.bg_elevated, palette.text_muted).into_any_element()
+                })
+        }),
+    );
+
+    container = container.child(list);
+    if total_filtered > FRIENDS_INITIAL_LIMIT {
+        let btn_label = if friends_show_all {
+            format!("收起至前 {FRIENDS_INITIAL_LIMIT} 人")
+        } else {
+            format!("展开全部（共 {total_filtered} 人）")
+        };
+        container = container.child(action_btn(
+            "dock-friends-toggle-all",
+            btn_label,
+            palette.bg_elevated,
+            palette.text_secondary,
+            palette.bg_hover,
+            palette.border,
+            move |w, cx| on_toggle_show_all(w, cx),
+        ));
+    }
+    container
+}

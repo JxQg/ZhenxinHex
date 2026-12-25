@@ -96,11 +96,25 @@ fn game(id: i64, count: i32) -> MatchIngestPayload {
 async fn role_boundaries() {
     let (_tmp, app) = setup();
     call(&app, "GET", "/api/health", "", Value::Null, 200).await;
+    let mut req = account(1);
+    req["displayName"] = json!("New player");
     for token in ["", "wrong"] {
         call(&app, "GET", "/api/roster", token, Value::Null, 401).await;
+        call(&app, "POST", "/api/roster/players", token, req.clone(), 401).await;
     }
+    let player: PlayerProfile =
+        serde_json::from_value(call(&app, "POST", "/api/roster/players", "member", req, 200).await)
+            .unwrap();
+    assert!(uuid::Uuid::parse_str(&player.id).is_ok());
+    assert_eq!(player.display_name, "New player");
+    assert_eq!(player.accounts[0].puuid, "p1");
+
+    let player_path = format!("/api/roster/players/{}", player.id);
+    let accounts_path = format!("{player_path}/accounts");
     for (method, path) in [
-        ("POST", "/api/roster/players"),
+        ("PATCH", player_path.as_str()),
+        ("DELETE", player_path.as_str()),
+        ("POST", accounts_path.as_str()),
         ("DELETE", "/api/roster/accounts/abc"),
         ("PUT", "/api/admin/config"),
         ("POST", "/api/admin/recompute"),

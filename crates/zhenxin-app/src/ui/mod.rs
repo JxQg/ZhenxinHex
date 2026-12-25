@@ -1,5 +1,6 @@
-//! 桌面壳层组件模块（标题栏、左侧导航栏、底部状态栏及公共渲染辅助）。
+//! 桌面壳层组件模块（融合标题导航栏、左侧花名册速切栏、右侧联动抽屉、底部状态栏及公共辅助）。
 
+pub mod dock;
 pub mod sidebar;
 pub mod statusbar;
 pub mod titlebar;

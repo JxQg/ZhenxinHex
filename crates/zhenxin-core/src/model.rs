@@ -133,6 +133,8 @@ pub struct IngestParticipant {
     pub participant_id: i32,
     pub team_id: i32,
     pub puuid: String,
+    #[serde(default)]
+    pub platform_id: String,
     pub game_name: String,
     pub tag_line: String,
     pub champion_id: i32,
@@ -152,6 +154,8 @@ pub struct IngestParticipant {
     pub total_minions_killed: i32,
     pub neutral_minions_killed: i32,
     pub items: [i32; 7],
+    #[serde(default)]
+    pub augments: [i32; 6],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]

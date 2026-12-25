@@ -22,7 +22,6 @@ pub fn router(config: Config) -> Result<Router> {
     let db = Database::open(&config.database_path)?;
     let config = Arc::new(config);
     let admin = Router::new()
-        .route("/api/roster/players", post(create))
         .route("/api/roster/players/{id}", patch(update).delete(remove))
         .route("/api/roster/players/{id}/accounts", post(bind))
         .route("/api/roster/accounts/{puuid}", delete(unbind))
@@ -39,6 +38,7 @@ pub fn router(config: Config) -> Result<Router> {
     let member = Router::new()
         .route("/api/auth/whoami", get(whoami))
         .route("/api/roster", get(roster))
+        .route("/api/roster/players", post(create))
         .route("/api/matches/known-ids", post(known))
         .route("/api/matches/ingest", post(ingest))
         .route("/api/players/{id}/record", get(record))

@@ -28,8 +28,8 @@ openssl rand -base64 32 | tr -d '=+/' | cut -c1-32
 编辑 `.env`：
 
 ```dotenv
-MEMBER_TOKEN=<成员只读与上传口令>
-ADMIN_TOKEN=<管理员读写口令>
+MEMBER_TOKEN=<成员只读、上传与录入口令>
+ADMIN_TOKEN=<管理员完整权限口令>
 DATABASE_PATH=/data/zhenxinhex.sqlite3
 BIND_ADDR=0.0.0.0:8787
 ```
@@ -142,8 +142,8 @@ docker compose start server
 
 1. 打开 ZhenxinHex 客户端进入 **设置** 页面。
 2. 填写 **服务端地址**（`http://127.0.0.1:8787` 或 `https://hex.example.com`）。
-3. 填写对应口令：普通成员填 `MEMBER_TOKEN`（或管理员填 `ADMIN_TOKEN`）。
-4. 点击 **保存并测试连接**，确认底部状态栏显示 `服务端在线` 和正确的角色徽章。
+3. 填写对应口令：普通成员填 **成员访问令牌**（`MEMBER_TOKEN` 或通用访问令牌）；管理员如需解锁管理模块，请在 **管理员服务器密钥（可选）** 中额外填写 `ADMIN_TOKEN`。
+4. 点击 **保存并校验**，确认底部状态栏显示 `服务端在线` 和正确的角色徽章；管理员密钥校验通过后顶栏导航会显示独立的 **管理** 模块。
 
 ## 6. 常见问题排查
 
@@ -152,7 +152,7 @@ docker compose start server
 | 启动失败：`口令须为非空且不含空格的可见 ASCII 字符串` 或 `两种口令不能相同` | 检查 `.env` 中 `MEMBER_TOKEN` 与 `ADMIN_TOKEN` 是否已填写、彼此不同且无多余空白字符 |
 | 容器启动报错 / SQLite 无法写入 `/data` | Linux 宿主机执行 `sudo chown -R 10001:10001 ./data`，确认非 root 用户 `zhenxin`（UID `10001`）拥有读写权限 |
 | `401`（`口令无效或缺失`） | 客户端未填 Token 或与服务端 `.env` 不一致；确认请求头为 `Authorization: Bearer <token>` |
-| `403`（`需要管理员权限`） | 正在调用增删玩家、绑/解绑小号、改配置、手动重算或覆写对局等接口，请切换为 `ADMIN_TOKEN` |
+| `403`（`需要管理员权限`） | 正在调用修改/删除玩家、绑/解绑小号、改配置、手动重算或覆写对局等接口，请确认已在 **设置 → 管理员服务器密钥** 中填写有效 `ADMIN_TOKEN` 并通过校验 |
 | `404`（`未找到记录`） | 目标玩家 ID、PUUID 或对局不存在，请刷新名单后再试 |
 | `409`（`名称或账号已存在，或数据约束冲突`） | 新增玩家时 `displayName` 或 `puuid` 重复，或同一对局中 `participantId` 冲突导致事务回滚 |
 | 上传大批量对局报 `413` 或超时 | 确认反向代理 `client_max_body_size` 不小于 `16m`，并适当调高 `proxy_read_timeout`（如 `60s`） |

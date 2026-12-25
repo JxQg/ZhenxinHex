@@ -1,4 +1,4 @@
-//! 28px Windows 自定义底部状态栏组件。
+//! 26px Windows 自定义底部状态栏组件。
 //!
 //! 复用 `gpui_kit::component::status_bar::StatusBar`，分三区展示：
 //! 左侧 LCU 连接状态与游戏阶段；中间同步进度或最近同步时间；
@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 /// 底部状态栏高度（px）。
-pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+pub const STATUS_BAR_HEIGHT: f32 = 26.0;
 
 /// 格式化 Unix 秒时间戳为 `HH:mm:ss` 本地时间。
 pub fn format_clock(ts: i64) -> String {
@@ -25,11 +25,12 @@ pub fn format_clock(ts: i64) -> String {
         .unwrap_or_else(|| "--:--:--".to_string())
 }
 
-/// 渲染 28px 自定义底部状态栏。
+/// 渲染 26px 自定义底部状态栏。
 #[allow(clippy::too_many_arguments)]
 pub fn render_statusbar(
     lcu: &LcuStatus,
     server: &ServerStatus,
+    admin_verified: bool,
     sync: &SyncStatus,
     palette: Palette,
     on_sync_self: impl Fn(&mut Window, &mut App) + 'static,
@@ -81,15 +82,12 @@ pub fn render_statusbar(
         palette.text_secondary
     };
 
-    let role_bg = if server.is_admin() {
-        palette.amber_soft
+    let role_badge = if admin_verified {
+        Some(("Admin", palette.amber_soft, palette.amber))
+    } else if server.connected && server.role.is_some() {
+        Some(("Member", palette.accent_soft, palette.accent))
     } else {
-        palette.accent_soft
-    };
-    let role_fg = if server.is_admin() {
-        palette.amber
-    } else {
-        palette.accent
+        None
     };
 
     StatusBar::new()
@@ -98,13 +96,13 @@ pub fn render_statusbar(
         .bg(palette.bg_chrome)
         .border_t_1()
         .border_color(palette.border)
-        .text_size(px(11.5))
+        .text_size(px(11.0))
         .left(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(lcu_dot))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(lcu_dot))
                 .child(div().text_color(palette.text_secondary).child(lcu_text)),
         )
         .child(
@@ -123,9 +121,9 @@ pub fn render_statusbar(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(server_dot))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(server_dot))
                 .child(div().text_color(palette.text_secondary).child(server_text))
-                .when(server.role.is_some(), |el| {
+                .when_some(role_badge, |el, (label, role_bg, role_fg)| {
                     el.child(
                         div()
                             .px(px(6.0))
@@ -135,7 +133,7 @@ pub fn render_statusbar(
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(role_fg)
-                            .child(server.role_label()),
+                            .child(label),
                     )
                 })
                 .child(div().w(px(1.0)).h(px(12.0)).bg(palette.border))

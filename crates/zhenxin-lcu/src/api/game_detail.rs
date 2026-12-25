@@ -80,6 +80,12 @@ struct Stats {
     item4: i32,
     item5: i32,
     item6: i32,
+    player_augment1: i32,
+    player_augment2: i32,
+    player_augment3: i32,
+    player_augment4: i32,
+    player_augment5: i32,
+    player_augment6: i32,
 }
 
 impl GameDetail {
@@ -138,6 +144,7 @@ impl GameDetail {
                 participant_id: p.participant_id,
                 team_id: p.team_id,
                 puuid: who.puuid,
+                platform_id: who.platform_id,
                 game_name: who.game_name,
                 tag_line: who.tag_line,
                 champion_id: p.champion_id,
@@ -157,6 +164,14 @@ impl GameDetail {
                 neutral_minions_killed: s.neutral_minions_killed,
                 items: [
                     s.item0, s.item1, s.item2, s.item3, s.item4, s.item5, s.item6,
+                ],
+                augments: [
+                    s.player_augment1,
+                    s.player_augment2,
+                    s.player_augment3,
+                    s.player_augment4,
+                    s.player_augment5,
+                    s.player_augment6,
                 ],
             });
         }
@@ -218,5 +233,65 @@ mod tests {
         assert_eq!(p.total_heal, 2400);
         assert_eq!(p.damage_to_turrets, 321);
         assert_eq!(p.items, [11, 0, 0, 0, 0, 0, 77]);
+        assert_eq!(p.augments, [0; 6]);
+    }
+
+    #[test]
+    fn parses_player_augments_when_present() {
+        let detail: GameDetail = serde_json::from_value(json!({
+            "gameId": 456,
+            "gameCreation": 1_700_000_000_000_i64,
+            "gameDuration": 900,
+            "gameMode": "CHERRY",
+            "participants": [{
+                "participantId": 1,
+                "teamId": 100,
+                "championId": 103,
+                "stats": {
+                    "win": true,
+                    "playerAugment1": 101,
+                    "playerAugment2": 202,
+                    "playerAugment3": 303,
+                    "playerAugment4": 404,
+                    "playerAugment5": 505,
+                    "playerAugment6": 606
+                }
+            }],
+            "participantIdentities": [{
+                "participantId": 1,
+                "player": {
+                    "puuid": "p-1",
+                    "gameName": "Alice",
+                    "tagLine": "CN"
+                }
+            }]
+        }))
+        .unwrap();
+        let g = detail.into_payload(456, "HN1").unwrap();
+        assert_eq!(g.participants[0].augments, [101, 202, 303, 404, 505, 606]);
+    }
+
+    #[test]
+    fn preserves_participant_platform_id() {
+        let detail: GameDetail = serde_json::from_value(json!({
+            "platformId": "HN1",
+            "gameId": 789,
+            "gameCreation": 1_700_000_000_000_i64,
+            "gameDuration": 900,
+            "gameMode": "CLASSIC",
+            "participants": [
+                { "participantId": 1, "teamId": 100, "championId": 103, "stats": { "win": true } },
+                { "participantId": 2, "teamId": 200, "championId": 1, "stats": { "win": false } }
+            ],
+            "participantIdentities": [
+                { "participantId": 1, "player": { "puuid": "p-1", "platformId": "TJ100", "gameName": "A", "tagLine": "1" } },
+                { "participantId": 2, "player": { "puuid": "p-2", "gameName": "B", "tagLine": "2" } }
+            ]
+        }))
+        .unwrap();
+        let g = detail.into_payload(789, "CN").unwrap();
+        assert_eq!(g.platform_id, "HN1");
+        assert_eq!(g.participants[0].platform_id, "TJ100");
+        assert_eq!(g.participants[1].platform_id, "");
     }
 }

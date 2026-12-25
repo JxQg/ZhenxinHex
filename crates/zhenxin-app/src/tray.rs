@@ -108,3 +108,49 @@ fn decode_tray_icon() -> Result<Icon, String> {
     Icon::from_rgba(img.into_raw(), width, height)
         .map_err(|e| format!("构建托盘 Icon 对象失败: {e}"))
 }
+
+/// 隐藏主窗口并从 Windows 任务栏移除图标，仅保留系统托盘。
+pub fn hide_window_to_tray(window: &gpui_kit::Window) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use winapi::shared::windef::HWND;
+        use winapi::um::winuser::{ShowWindow, SW_HIDE};
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                let hwnd = win32.hwnd.get() as HWND;
+                unsafe {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return;
+            }
+        }
+    }
+    window.minimize_window();
+}
+
+/// 从系统托盘恢复显示主窗口并置于前台。
+pub fn restore_window_from_tray(window: &mut gpui_kit::Window) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use winapi::shared::windef::HWND;
+        use winapi::um::winuser::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                let hwnd = win32.hwnd.get() as HWND;
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOW);
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    }
+    window.activate_window();
+    window.refresh();
+}
