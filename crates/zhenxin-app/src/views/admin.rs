@@ -3,12 +3,12 @@
 //! 仅在设置中配置管理员服务器密钥并通过服务端 `GET /api/auth/whoami` 校验后展示。
 
 use crate::state::{AdminAuthStatus, LookupState, RosterState};
-use crate::theme::Palette;
-use crate::ui::badge_pill;
+use crate::theme::{DensityMetrics, Palette};
+use crate::ui::badge_pill_sized;
 use crate::views::{action_btn, card, section_title, ActionCb, StrBoolCb, StrCb, StrPairCb};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
+use gpui::component::input::{Input, InputState};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
     div, px, App, Div, Entity, FontWeight, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
@@ -58,11 +58,12 @@ pub fn render_admin_view(
     feedback: Option<(bool, &str)>,
     inputs: AdminInputs<'_>,
     palette: Palette,
+    density: DensityMetrics,
     cb: AdminCallbacks,
 ) -> Div {
-    let mut root = div().w_full().flex().flex_col().gap_4();
+    let mut root = div().w_full().flex().flex_col().gap(px(density.gap));
 
-    root = root.child(render_header_bar(admin_auth, roster, palette, &cb));
+    root = root.child(render_header_bar(admin_auth, roster, palette, density, &cb));
 
     if let Some((ok, msg)) = feedback {
         let (border, bg, fg) = if ok {
@@ -71,17 +72,17 @@ pub fn render_admin_view(
             (palette.red, palette.red_soft, palette.red)
         };
         root = root.child(
-            card(palette)
+            card(palette, density)
                 .border_color(border)
                 .bg(bg)
                 .py_3()
-                .text_size(px(12.5))
+                .text_size(px(density.fs_sm))
                 .text_color(fg)
                 .child(msg.to_string()),
         );
     }
 
-    root = root.child(render_scoring_card(roster, &inputs, palette, &cb));
+    root = root.child(render_scoring_card(roster, &inputs, palette, density, &cb));
     root = root.child(render_players_card(
         roster,
         selected_player_id,
@@ -90,9 +91,10 @@ pub fn render_admin_view(
         lookup_query_matches,
         &inputs,
         palette,
+        density,
         &cb,
     ));
-    root = root.child(render_override_card(&inputs, palette, &cb));
+    root = root.child(render_override_card(&inputs, palette, density, &cb));
     root
 }
 
@@ -100,22 +102,29 @@ fn render_header_bar(
     admin_auth: &AdminAuthStatus,
     roster: &RosterState,
     palette: Palette,
+    density: DensityMetrics,
     cb: &AdminCallbacks,
 ) -> Div {
     let on_reverify = cb.on_reverify_admin.clone();
     let on_refresh = cb.on_refresh_roster.clone();
     let on_recompute = cb.on_recompute.clone();
+    let badge_fs = (density.fs_xs - 0.5).max(10.0);
 
     let status_badge = if admin_auth.checking {
-        badge_pill("校验中...", palette.amber_soft, palette.amber)
+        badge_pill_sized("校验中...", palette.amber_soft, palette.amber, badge_fs)
     } else if admin_auth.verified {
-        badge_pill("管理员密钥已校验", palette.green_soft, palette.green)
+        badge_pill_sized(
+            "管理员密钥已校验",
+            palette.green_soft,
+            palette.green,
+            badge_fs,
+        )
     } else {
-        badge_pill("未校验", palette.red_soft, palette.red)
+        badge_pill_sized("未校验", palette.red_soft, palette.red, badge_fs)
     };
 
-    card(palette)
-        .py_3()
+    card(palette, density)
+        .py(px(if density.is_compact { 8.0 } else { 12.0 }))
         .flex()
         .items_center()
         .justify_between()
@@ -127,20 +136,22 @@ fn render_header_bar(
                 .items_center()
                 .gap_3()
                 .flex_wrap()
-                .child(section_title("系统管理", palette))
+                .child(section_title("系统管理", palette, density))
                 .child(status_badge)
-                .child(badge_pill(
+                .child(badge_pill_sized(
                     format!("{} 名玩家", roster.players.len()),
                     palette.bg_elevated,
                     palette.text_secondary,
+                    badge_fs,
                 ))
-                .child(badge_pill(
+                .child(badge_pill_sized(
                     format!(
                         "有效内战 {} / {} 场",
                         roster.valid_matches, roster.total_matches
                     ),
                     palette.bg_elevated,
                     palette.text_secondary,
+                    badge_fs,
                 )),
         )
         .child(
@@ -155,6 +166,7 @@ fn render_header_bar(
                     palette.text_secondary,
                     palette.bg_hover,
                     palette.border,
+                    density,
                     move |w, cx| on_reverify(w, cx),
                 ))
                 .child(action_btn(
@@ -164,6 +176,7 @@ fn render_header_bar(
                     palette.text_secondary,
                     palette.bg_hover,
                     palette.border,
+                    density,
                     move |w, cx| on_refresh(w, cx),
                 ))
                 .child(action_btn(
@@ -173,6 +186,7 @@ fn render_header_bar(
                     palette.accent_fg,
                     palette.accent_hover,
                     palette.accent,
+                    density,
                     move |w, cx| on_recompute(w, cx),
                 )),
         )
@@ -182,26 +196,57 @@ fn render_scoring_card(
     roster: &RosterState,
     inputs: &AdminInputs<'_>,
     palette: Palette,
+    density: DensityMetrics,
     cb: &AdminCallbacks,
 ) -> Div {
     let on_save = cb.on_save_config.clone();
     let on_recompute = cb.on_recompute.clone();
-    card(palette)
+    card(palette, density)
         .flex()
         .flex_col()
-        .gap_3()
-        .child(section_title("评分规则与重算", palette))
+        .gap(px(density.gap))
+        .child(section_title("评分规则与重算", palette, density))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .flex_wrap()
-                .child(cfg_field("最少名单人数", inputs.cfg_min_matches, 88.0, palette))
-                .child(cfg_field("最短时长(秒)", inputs.cfg_min_duration, 96.0, palette))
-                .child(cfg_field("表现权重(0~0.3)", inputs.cfg_perf_weight, 96.0, palette))
-                .child(cfg_field("展示基准分", inputs.cfg_display_base, 88.0, palette))
-                .child(cfg_field("展示比例", inputs.cfg_display_scale, 84.0, palette))
+                .child(cfg_field(
+                    "最少名单人数",
+                    inputs.cfg_min_matches,
+                    88.0,
+                    palette,
+                    density,
+                ))
+                .child(cfg_field(
+                    "最短时长(秒)",
+                    inputs.cfg_min_duration,
+                    96.0,
+                    palette,
+                    density,
+                ))
+                .child(cfg_field(
+                    "表现权重(0~0.3)",
+                    inputs.cfg_perf_weight,
+                    96.0,
+                    palette,
+                    density,
+                ))
+                .child(cfg_field(
+                    "展示基准分",
+                    inputs.cfg_display_base,
+                    88.0,
+                    palette,
+                    density,
+                ))
+                .child(cfg_field(
+                    "展示比例",
+                    inputs.cfg_display_scale,
+                    84.0,
+                    palette,
+                    density,
+                ))
                 .child(action_btn(
                     "adm-save-cfg-btn",
                     "保存并重算",
@@ -209,6 +254,7 @@ fn render_scoring_card(
                     palette.accent_fg,
                     palette.accent_hover,
                     palette.accent,
+                    density,
                     move |w, cx| on_save(w, cx),
                 ))
                 .child(action_btn(
@@ -218,12 +264,13 @@ fn render_scoring_card(
                     palette.text_secondary,
                     palette.bg_hover,
                     palette.border,
+                    density,
                     move |w, cx| on_recompute(w, cx),
                 )),
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(density.fs_xs))
                 .text_color(palette.text_muted)
                 .child(format!(
                     "当前生效: minRosterMatches={} · minDurationSecs={} · perfWeight={} · displayBase={} · displayScale={} · tau={}",
@@ -246,9 +293,11 @@ fn render_players_card(
     lookup_query_matches: bool,
     inputs: &AdminInputs<'_>,
     palette: Palette,
+    density: DensityMetrics,
     cb: &AdminCallbacks,
 ) -> Div {
     let on_lookup = cb.on_lookup_riot.clone();
+    let badge_fs = (density.fs_xs - 0.5).max(10.0);
     let can_commit_lookup = !lookup.loading && lookup.result.is_some() && lookup_query_matches;
     let kw = search_keyword.trim().to_lowercase();
     let players: Vec<&PlayerProfile> = roster
@@ -269,10 +318,10 @@ fn render_players_card(
         })
         .collect();
 
-    let mut box_div = card(palette)
+    let mut box_div = card(palette, density)
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(density.gap))
         .child(
             div()
                 .flex()
@@ -280,11 +329,12 @@ fn render_players_card(
                 .justify_between()
                 .flex_wrap()
                 .gap_2()
-                .child(section_title("玩家与多账号管理", palette))
-                .child(badge_pill(
+                .child(section_title("玩家与多账号管理", palette, density))
+                .child(badge_pill_sized(
                     format!("匹配 {} 人", players.len()),
                     palette.bg_elevated,
                     palette.text_secondary,
+                    badge_fs,
                 )),
         )
         .child(
@@ -295,14 +345,14 @@ fn render_players_card(
                 .flex_wrap()
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(density.fs_xs))
                         .text_color(palette.text_muted)
                         .child("绑定新账号:"),
                 )
                 .child(
                     div()
                         .w(px(240.0))
-                        .child(Input::new(inputs.riot_query).h(px(28.0))),
+                        .child(Input::new(inputs.riot_query).h(px(density.input_h))),
                 )
                 .child({
                     let lookup_loading = lookup.loading;
@@ -317,6 +367,7 @@ fn render_players_card(
                         palette.text_secondary,
                         palette.bg_hover,
                         palette.border,
+                        density,
                         move |w, cx| {
                             if !lookup_loading {
                                 on_lookup(w, cx);
@@ -334,7 +385,7 @@ fn render_players_card(
         };
         box_div = box_div.child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(density.fs_xs))
                 .text_color(if lookup_query_matches {
                     palette.green
                 } else {
@@ -350,7 +401,7 @@ fn render_players_card(
     if let Some(err) = &lookup.error {
         box_div = box_div.child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(density.fs_xs))
                 .text_color(palette.red)
                 .child(err.to_string()),
         );
@@ -360,24 +411,34 @@ fn render_players_card(
         return box_div.child(
             div()
                 .py_4()
-                .text_size(px(12.0))
+                .text_size(px(density.fs_sm))
                 .text_color(palette.text_muted)
                 .child("暂无匹配的名单玩家"),
         );
     }
 
     let list = div()
-        .rounded(px(4.0))
+        .rounded(px(density.radius))
         .border_1()
         .border_color(palette.border)
         .overflow_hidden()
         .children(players.into_iter().enumerate().map(|(idx, p)| {
             let selected = selected_player_id == Some(p.id.as_str());
-            render_admin_player_row(idx, p, selected, can_commit_lookup, inputs, palette, cb)
+            render_admin_player_row(
+                idx,
+                p,
+                selected,
+                can_commit_lookup,
+                inputs,
+                palette,
+                density,
+                cb,
+            )
         }));
     box_div.child(list)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_admin_player_row(
     idx: usize,
     p: &PlayerProfile,
@@ -385,15 +446,17 @@ fn render_admin_player_row(
     can_commit_lookup: bool,
     inputs: &AdminInputs<'_>,
     palette: Palette,
+    density: DensityMetrics,
     cb: &AdminCallbacks,
 ) -> Div {
     let pid_sel = p.id.clone();
     let on_sel = cb.on_select_player.clone();
+    let badge_fs = (density.fs_xs - 0.5).max(10.0);
 
     let header = div()
         .id(("adm-player-row", idx))
         .px_3()
-        .py_2()
+        .py(px(density.row_py))
         .flex()
         .items_center()
         .justify_between()
@@ -414,22 +477,24 @@ fn render_admin_player_row(
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(density.fs_sm))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(p.display_name.clone()),
                 )
                 .when(!p.note.is_empty(), |el| {
-                    el.child(badge_pill(
+                    el.child(badge_pill_sized(
                         p.note.clone(),
                         palette.bg_elevated,
                         palette.text_muted,
+                        badge_fs,
                     ))
                 })
-                .child(badge_pill(
+                .child(badge_pill_sized(
                     format!("{} 账号", p.accounts.len()),
                     palette.bg_elevated,
                     palette.text_secondary,
+                    badge_fs,
                 )),
         )
         .child(
@@ -439,14 +504,14 @@ fn render_admin_player_row(
                 .gap_3()
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(density.fs_sm))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent)
                         .child(format!("{} 分", p.rating.display_score)),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(density.fs_xs))
                         .text_color(palette.text_muted)
                         .child(if selected { "收起" } else { "管理" }),
                 ),
@@ -478,15 +543,21 @@ fn render_admin_player_row(
         .border_color(palette.border)
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(density.gap))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .flex_wrap()
-                .child(cfg_field("显示名", inputs.edit_name, 160.0, palette))
-                .child(cfg_field("备注", inputs.edit_note, 180.0, palette))
+                .child(cfg_field(
+                    "显示名",
+                    inputs.edit_name,
+                    160.0,
+                    palette,
+                    density,
+                ))
+                .child(cfg_field("备注", inputs.edit_note, 180.0, palette, density))
                 .child(action_btn(
                     ("adm-save-player", idx),
                     "保存信息",
@@ -494,6 +565,7 @@ fn render_admin_player_row(
                     palette.accent_fg,
                     palette.accent_hover,
                     palette.accent,
+                    density,
                     move |w, cx| on_update(pid_update.clone(), w, cx),
                 )),
         );
@@ -509,8 +581,8 @@ fn render_admin_player_row(
                 let on_unb = cb.on_unbind_account.clone();
                 div()
                     .px_2()
-                    .py(px(4.0))
-                    .rounded(px(4.0))
+                    .py(px(if density.is_compact { 4.0 } else { 6.0 }))
+                    .rounded(px(density.radius))
                     .bg(palette.bg_card)
                     .border_1()
                     .border_color(palette.border)
@@ -525,7 +597,7 @@ fn render_admin_player_row(
                             .gap_2()
                             .flex_wrap()
                             .min_w_0()
-                            .child(badge_pill(
+                            .child(badge_pill_sized(
                                 if acc.is_primary { "主号" } else { "小号" },
                                 if acc.is_primary {
                                     palette.accent_soft
@@ -537,23 +609,24 @@ fn render_admin_player_row(
                                 } else {
                                     palette.text_secondary
                                 },
+                                badge_fs,
                             ))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(density.fs_sm))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .child(format!("{}#{}", acc.game_name, acc.tag_line)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(density.fs_xs))
                                     .text_color(palette.text_muted)
                                     .child(acc.platform_id.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(density.fs_xs))
                                     .text_color(palette.text_muted)
                                     .child(acc.puuid.clone()),
                             ),
@@ -565,6 +638,7 @@ fn render_admin_player_row(
                         palette.red,
                         palette.bg_hover,
                         palette.red,
+                        density,
                         move |w, cx| on_unb(puuid_unb.clone(), pid_unb.clone(), w, cx),
                     ))
             }));
@@ -600,6 +674,7 @@ fn render_admin_player_row(
                 } else {
                     palette.border
                 },
+                density,
                 move |w, cx| on_bind_main(pid_bind_main.clone(), true, w, cx),
             ))
             .child(action_btn(
@@ -617,6 +692,7 @@ fn render_admin_player_row(
                     palette.bg_elevated
                 },
                 palette.border,
+                density,
                 move |w, cx| on_bind_sub(pid_bind_sub.clone(), false, w, cx),
             ))
             .child(action_btn(
@@ -626,6 +702,7 @@ fn render_admin_player_row(
                 palette.red,
                 palette.bg_hover,
                 palette.red,
+                density,
                 move |w, cx| on_del(pid_del.clone(), pname_del.clone(), w, cx),
             )),
     );
@@ -634,19 +711,24 @@ fn render_admin_player_row(
     container
 }
 
-fn render_override_card(inputs: &AdminInputs<'_>, palette: Palette, cb: &AdminCallbacks) -> Div {
+fn render_override_card(
+    inputs: &AdminInputs<'_>,
+    palette: Palette,
+    density: DensityMetrics,
+    cb: &AdminCallbacks,
+) -> Div {
     let on_inc = cb.on_override_match.clone();
     let on_exc = cb.on_override_match.clone();
     let on_auto = cb.on_override_match.clone();
 
-    card(palette)
+    card(palette, density)
         .flex()
         .flex_col()
-        .gap_3()
-        .child(section_title("对局计入覆写", palette))
+        .gap(px(density.gap))
+        .child(section_title("对局计入覆写", palette, density))
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(density.fs_xs))
                 .text_color(palette.text_muted)
                 .child(
                     "可在此按大区与对局 ID 覆写计入状态，或在「战绩」页展开对局详情后直接操作。",
@@ -658,12 +740,19 @@ fn render_override_card(inputs: &AdminInputs<'_>, palette: Palette, cb: &AdminCa
                 .items_center()
                 .gap_2()
                 .flex_wrap()
-                .child(cfg_field("大区", inputs.override_platform, 110.0, palette))
+                .child(cfg_field(
+                    "大区",
+                    inputs.override_platform,
+                    110.0,
+                    palette,
+                    density,
+                ))
                 .child(cfg_field(
                     "对局 ID",
                     inputs.override_game_id,
                     180.0,
                     palette,
+                    density,
                 ))
                 .child(action_btn(
                     "adm-ov-include",
@@ -672,6 +761,7 @@ fn render_override_card(inputs: &AdminInputs<'_>, palette: Palette, cb: &AdminCa
                     palette.green,
                     palette.bg_hover,
                     palette.green,
+                    density,
                     move |w, cx| on_inc(Some(true), w, cx),
                 ))
                 .child(action_btn(
@@ -681,6 +771,7 @@ fn render_override_card(inputs: &AdminInputs<'_>, palette: Palette, cb: &AdminCa
                     palette.red,
                     palette.bg_hover,
                     palette.red,
+                    density,
                     move |w, cx| on_exc(Some(false), w, cx),
                 ))
                 .child(action_btn(
@@ -690,6 +781,7 @@ fn render_override_card(inputs: &AdminInputs<'_>, palette: Palette, cb: &AdminCa
                     palette.text_secondary,
                     palette.bg_hover,
                     palette.border,
+                    density,
                     move |w, cx| on_auto(None, w, cx),
                 )),
         )
@@ -700,6 +792,7 @@ fn cfg_field(
     input: &Entity<InputState>,
     width_px: f32,
     palette: Palette,
+    density: DensityMetrics,
 ) -> Div {
     div()
         .flex()
@@ -707,9 +800,13 @@ fn cfg_field(
         .gap_1()
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(density.fs_xs))
                 .text_color(palette.text_muted)
                 .child(label),
         )
-        .child(div().w(px(width_px)).child(Input::new(input).h(px(28.0))))
+        .child(
+            div()
+                .w(px(width_px))
+                .child(Input::new(input).h(px(density.input_h))),
+        )
 }

@@ -12,33 +12,117 @@ const APP_DIR_NAME: &str = "ZhenxinHex";
 const CONFIG_FILE_NAME: &str = "config.json";
 const ROSTER_CACHE_FILE_NAME: &str = "roster-cache.json";
 
-pub const DEFAULT_RAIL_WIDTH: f32 = 184.0;
-pub const MIN_RAIL_WIDTH: f32 = 148.0;
+pub const DEFAULT_RAIL_WIDTH: f32 = 236.0;
+pub const MIN_RAIL_WIDTH: f32 = 188.0;
 pub const MAX_RAIL_WIDTH: f32 = 360.0;
-pub const DEFAULT_DOCK_WIDTH: f32 = 282.0;
+pub const DEFAULT_DOCK_WIDTH: f32 = 268.0;
 pub const MIN_DOCK_WIDTH: f32 = 220.0;
 pub const MAX_DOCK_WIDTH: f32 = 480.0;
 pub const MIN_MAIN_STAGE_WIDTH: f32 = 420.0;
 
-/// 界面主题偏好。
+/// 界面主题偏好（支持跟随系统、深色、浅色）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
+    /// 跟随操作系统深浅模式自动切换。
+    System,
     #[default]
     Dark,
     Light,
 }
 
 impl ThemePreference {
-    pub fn is_dark(self) -> bool {
-        matches!(self, Self::Dark)
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    /// 根据当前窗口/系统外观解析实际是否为深色模式。
+    pub fn resolve_dark(self, appearance: gpui::WindowAppearance) -> bool {
+        match self {
+            Self::System => matches!(
+                appearance,
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ),
+            Self::Dark => true,
+            Self::Light => false,
+        }
     }
 
-    pub fn toggled(self) -> Self {
-        if self.is_dark() {
-            Self::Light
-        } else {
-            Self::Dark
+    /// 循环切换主题偏好：跟随系统 -> 浅色 -> 深色 -> 跟随系统。
+    pub fn cycled(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+}
+
+/// 按钮与交互强调主题色预设（深浅底色保持不变）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentPreset {
+    /// 默认：浅色模式为战斗灰，深色模式为象牙白。
+    #[default]
+    Default,
+    /// 海克斯金。
+    HextechGold,
+    /// 科技蓝。
+    TechBlue,
+    /// 翡翠绿。
+    Emerald,
+    /// 赤红。
+    Crimson,
+    /// 紫罗兰。
+    Violet,
+}
+
+impl AccentPreset {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::HextechGold,
+        Self::TechBlue,
+        Self::Emerald,
+        Self::Crimson,
+        Self::Violet,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "战斗灰 / 象牙白",
+            Self::HextechGold => "海克斯金",
+            Self::TechBlue => "科技蓝",
+            Self::Emerald => "翡翠绿",
+            Self::Crimson => "赤红",
+            Self::Violet => "紫罗兰",
+        }
+    }
+}
+
+/// 界面展示密度模式（默认舒适：字号大、间距松弛）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl UiDensity {
+    pub fn is_compact(self) -> bool {
+        matches!(self, Self::Compact)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comfortable => "舒适",
+            Self::Compact => "紧凑",
         }
     }
 }
@@ -56,6 +140,12 @@ pub struct AppConfig {
     pub admin_token: String,
     /// 界面主题（默认深色）。
     pub theme: ThemePreference,
+    /// 按钮与强调主题色预设（默认浅色战斗灰 / 深色象牙白）。
+    #[serde(default)]
+    pub accent: AccentPreset,
+    /// 界面展示密度（默认舒适）。
+    #[serde(default)]
+    pub density: UiDensity,
     /// 是否在连接客户端、切号及对局结束时自动增量上传对局。
     pub auto_sync: bool,
     /// 连接 LOL 客户端时是否自动将当前账号加入名单。
@@ -65,7 +155,7 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     /// 上传对局时携带的上传者备注名（留空则由客户端自动填入当前召唤师名）。
     pub uploader_name: String,
-    /// 左侧花名册速切栏宽度（px）。
+    /// 左侧服务器玩家列表栏宽度（px）。
     #[serde(default = "default_rail_width")]
     pub rail_width: f32,
     /// 右侧联动抽屉宽度（px）。
@@ -100,6 +190,8 @@ impl Default for AppConfig {
             api_token: String::new(),
             admin_token: String::new(),
             theme: ThemePreference::Dark,
+            accent: AccentPreset::Default,
+            density: UiDensity::Comfortable,
             auto_sync: true,
             auto_enroll_self: true,
             minimize_to_tray: true,

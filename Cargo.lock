@@ -2872,6 +2872,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-rsx"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfa80c40869ad16480691cbb6255cb7d9cff4bc232e17298d6d885a125c2ce57"
+dependencies = [
+ "gpui-rsx-core",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "gpui-rsx-core"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "330236e59fcc51077bb16bee548d7318172aa61191ed393838316dc5ab7c0466"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9421,6 +9444,7 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "gpui-kit",
+ "gpui-rsx",
  "image",
  "raw-window-handle",
  "reqwest",

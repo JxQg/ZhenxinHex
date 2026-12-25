@@ -1,18 +1,18 @@
-//! 房间识别与均衡分组视图（方案 A 左-右分屏 5v5 战术沙盘）。
+//! 房间识别与房间分队视图（左-右分屏 5v5 战术沙盘）。
 //!
 //! 左侧为模式成员池（支持锁蓝/锁红、同队/拆开约束、±25 临时改分与新面孔快捷录入），
 //! 右侧为 5v5 蓝红对称阵营沙盘、预测胜率天平条、多方案切换与约束标签区。
 
 use crate::state::{RoomMode, RoomViewState};
-use crate::theme::Palette;
-use crate::ui::{badge_pill, confidence_badge};
+use crate::theme::{DensityMetrics, Palette};
+use crate::ui::{badge_pill_sized, confidence_badge};
 use crate::views::{
     action_btn, card, section_title, ActionCb, BoolUsizeCb, I32Cb, StrBoolCb, StrCb, StrI32Cb,
     StrI8Cb, UsizeCb,
 };
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
-    div, px, relative, App, Div, FontWeight, InteractiveElement as _, IntoElement,
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, px, relative, App, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use std::collections::HashSet;
@@ -41,7 +41,8 @@ pub struct RoomCallbacks {
     pub on_copy_plan: ActionCb,
 }
 
-/// 渲染左-右分屏 5v5 均衡分组战术沙盘。
+/// 渲染左-右分屏 5v5 房间分队战术沙盘。
+#[allow(clippy::too_many_arguments)]
 pub fn render_room_view(
     state: &RoomViewState,
     roster: &[PlayerProfile],
@@ -49,10 +50,12 @@ pub fn render_room_view(
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
     palette: Palette,
+    density: DensityMetrics,
     cb: RoomCallbacks,
 ) -> Div {
     let members = state.active_members(roster, display_base);
-    let mut root = div().w_full().flex().flex_col().gap_3();
+    let mut root = div().w_full().flex().flex_col().gap(px(density.gap));
+    let badge_fs = (density.fs_xs - 0.5).max(10.0);
 
     let on_live = cb.on_switch_mode.clone();
     let on_off = cb.on_switch_mode.clone();
@@ -65,8 +68,8 @@ pub fn render_room_view(
         || !state.constraints.same_team.is_empty()
         || !state.constraints.split_pairs.is_empty();
 
-    let mode_bar = card(palette)
-        .py(px(10.0))
+    let mode_bar = card(palette, density)
+        .py(px(if density.is_compact { 8.0 } else { 12.0 }))
         .flex()
         .items_center()
         .justify_between()
@@ -78,13 +81,14 @@ pub fn render_room_view(
                 .items_center()
                 .gap_2()
                 .flex_wrap()
-                .child(section_title("房间识别与均衡分组", palette))
+                .child(section_title("房间分队", palette, density))
                 .child(mode_chip(
                     "room-mode-live",
                     "实时房间",
                     state.mode == RoomMode::Live,
                     state.in_custom_lobby,
                     palette,
+                    density,
                     move |w, cx| on_live(RoomMode::Live, w, cx),
                 ))
                 .child(mode_chip(
@@ -93,16 +97,25 @@ pub fn render_room_view(
                     state.mode == RoomMode::Offline,
                     false,
                     palette,
+                    density,
                     move |w, cx| on_off(RoomMode::Offline, w, cx),
                 ))
-                .child(badge_pill(
+                .child(badge_pill_sized(
                     format!("当前 {} 人", members.len()),
                     palette.bg_elevated,
                     palette.text_secondary,
+                    badge_fs,
                 ))
                 .when(
                     state.mode == RoomMode::Live && state.in_custom_lobby,
-                    |el| el.child(badge_pill("已连接房间", palette.green_soft, palette.green)),
+                    |el| {
+                        el.child(badge_pill_sized(
+                            "已连接房间",
+                            palette.green_soft,
+                            palette.green,
+                            badge_fs,
+                        ))
+                    },
                 ),
         )
         .child(
@@ -123,6 +136,7 @@ pub fn render_room_view(
                         palette.text_secondary,
                         palette.bg_hover,
                         palette.border,
+                        density,
                         move |w, cx| on_refresh(w, cx),
                     ))
                 })
@@ -134,16 +148,18 @@ pub fn render_room_view(
                         palette.text_secondary,
                         palette.bg_hover,
                         palette.border,
+                        density,
                         move |w, cx| on_clear_c(w, cx),
                     ))
                 })
                 .child(action_btn(
                     "room-compute-btn",
-                    "计算均衡方案",
+                    "计算分队方案",
                     palette.accent,
                     palette.accent_fg,
                     palette.accent_hover,
                     palette.accent,
+                    density,
                     move |w, cx| on_compute(w, cx),
                 ))
                 .when(!state.plans.is_empty(), |el| {
@@ -154,6 +170,7 @@ pub fn render_room_view(
                         palette.text_primary,
                         palette.bg_hover,
                         palette.border,
+                        density,
                         move |w, cx| on_copy(w, cx),
                     ))
                 }),
@@ -162,36 +179,36 @@ pub fn render_room_view(
 
     if let Some(err) = &state.error {
         root = root.child(
-            card(palette)
+            card(palette, density)
                 .border_color(palette.red)
                 .bg(palette.red_soft)
                 .py_2()
-                .text_size(px(12.0))
+                .text_size(px(density.fs_sm))
                 .text_color(palette.red)
                 .child(err.clone()),
         );
     }
     if let Some(msg) = &state.notice {
         root = root.child(
-            card(palette)
+            card(palette, density)
                 .border_color(palette.green)
                 .bg(palette.green_soft)
                 .py_2()
-                .text_size(px(12.0))
+                .text_size(px(density.fs_sm))
                 .text_color(palette.green)
                 .child(msg.clone()),
         );
     }
 
     if state.mode == RoomMode::Offline {
-        root = root.child(render_offline_picker(state, roster, palette, &cb));
+        root = root.child(render_offline_picker(state, roster, palette, density, &cb));
     }
 
     let split = div()
         .w_full()
         .flex()
         .items_start()
-        .gap_3()
+        .gap(px(density.gap))
         .flex_wrap()
         .child(render_pool_panel(
             state,
@@ -199,9 +216,10 @@ pub fn render_room_view(
             can_add_member,
             enrolling_puuids,
             palette,
+            density,
             &cb,
         ))
-        .child(render_sandbox_panel(state, &members, palette, &cb));
+        .child(render_sandbox_panel(state, &members, palette, density, &cb));
 
     root.child(split)
 }
@@ -212,14 +230,15 @@ fn mode_chip(
     active: bool,
     show_dot: bool,
     palette: Palette,
+    density: DensityMetrics,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px(px(9.0))
-        .py(px(4.0))
-        .rounded(px(4.0))
-        .text_size(px(11.5))
+        .px(px(10.0))
+        .py(px(if density.is_compact { 4.0 } else { 5.0 }))
+        .rounded(px(density.radius))
+        .text_size(px(density.fs_xs))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -257,6 +276,7 @@ fn render_offline_picker(
     state: &RoomViewState,
     roster: &[PlayerProfile],
     palette: Palette,
+    density: DensityMetrics,
     cb: &RoomCallbacks,
 ) -> Div {
     let selected: HashSet<&str> = state
@@ -265,7 +285,7 @@ fn render_offline_picker(
         .map(String::as_str)
         .collect();
     let on_clear = cb.on_clear_offline.clone();
-    card(palette)
+    card(palette, density)
         .flex()
         .flex_col()
         .gap_2()
@@ -277,6 +297,7 @@ fn render_offline_picker(
                 .child(section_title(
                     "离线名单选人（勾选 2–10 名偶数人数）",
                     palette,
+                    density,
                 ))
                 .child(action_btn(
                     "room-off-clear",
@@ -285,6 +306,7 @@ fn render_offline_picker(
                     palette.text_secondary,
                     palette.bg_hover,
                     palette.border,
+                    density,
                     move |w, cx| on_clear(w, cx),
                 )),
         )
@@ -300,9 +322,9 @@ fn render_offline_picker(
                     div()
                         .id(("room-off-p", i))
                         .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .text_size(px(11.5))
+                        .py(px(if density.is_compact { 4.0 } else { 5.0 }))
+                        .rounded(px(density.radius))
+                        .text_size(px(density.fs_xs))
                         .cursor_pointer()
                         .bg(if is_sel {
                             palette.accent_soft
@@ -333,18 +355,19 @@ fn render_pool_panel(
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
     palette: Palette,
+    density: DensityMetrics,
     cb: &RoomCallbacks,
 ) -> Div {
     let header = div()
         .px_3()
-        .py_2()
+        .py(px(if density.is_compact { 7.0 } else { 10.0 }))
         .bg(palette.bg_elevated)
         .border_b_1()
         .border_color(palette.border)
         .flex()
         .items_center()
         .justify_between()
-        .text_size(px(12.0))
+        .text_size(px(density.fs_sm))
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -353,7 +376,7 @@ fn render_pool_panel(
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(density.fs_xs))
                 .text_color(palette.text_muted)
                 .child(format!("{} 人", members.len())),
         );
@@ -362,11 +385,11 @@ fn render_pool_panel(
         let tip = if state.mode == RoomMode::Live {
             "进入 LOL 自定义房间后会自动识别成员，或切换「离线选人」。"
         } else {
-            "请在上方勾选需要参与分组的名单成员。"
+            "请在上方勾选需要参与分队的名单成员。"
         };
         div()
             .p_4()
-            .text_size(px(11.5))
+            .text_size(px(density.fs_sm))
             .text_color(palette.text_muted)
             .child(tip)
     } else {
@@ -374,19 +397,29 @@ fn render_pool_panel(
             .flex()
             .flex_col()
             .children(members.iter().enumerate().map(|(i, m)| {
-                render_pool_row(i, state, m, can_add_member, enrolling_puuids, palette, cb)
+                render_pool_row(
+                    i,
+                    state,
+                    m,
+                    can_add_member,
+                    enrolling_puuids,
+                    palette,
+                    density,
+                    cb,
+                )
             }))
     };
 
-    card(palette)
+    card(palette, density)
         .p_0()
         .overflow_hidden()
-        .w(px(320.0))
+        .w(px(if density.is_compact { 320.0 } else { 344.0 }))
         .flex_shrink_0()
         .child(header)
         .child(body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pool_row(
     idx: usize,
     state: &RoomViewState,
@@ -394,6 +427,7 @@ fn render_pool_row(
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
     palette: Palette,
+    density: DensityMetrics,
     cb: &RoomCallbacks,
 ) -> Div {
     let key = RoomViewState::member_key(m);
@@ -403,6 +437,7 @@ fn render_pool_row(
     let is_blue = state.constraints.locked_blue.contains(&key);
     let is_red = state.constraints.locked_red.contains(&key);
     let is_pending = state.pending_pair_member.as_deref() == Some(key.as_str());
+    let badge_fs = (density.fs_xs - 0.5).max(10.0);
 
     let k_b = key.clone();
     let k_r = key.clone();
@@ -448,20 +483,35 @@ fn render_pool_row(
                         .gap(px(5.0))
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(density.fs_sm))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .truncate()
                                 .child(m.display_name.clone()),
                         )
                         .when(!m.is_roster_member, |el| {
-                            el.child(badge_pill("新面孔", palette.amber_soft, palette.amber))
+                            el.child(badge_pill_sized(
+                                "新面孔",
+                                palette.amber_soft,
+                                palette.amber,
+                                badge_fs,
+                            ))
                         })
                         .when(m.is_roster_member, |el| {
-                            el.child(badge_pill(conf_label, palette.bg_elevated, conf_color))
+                            el.child(badge_pill_sized(
+                                conf_label,
+                                palette.bg_elevated,
+                                conf_color,
+                                badge_fs,
+                            ))
                         })
                         .when(overridden, |el| {
-                            el.child(badge_pill("手改", palette.accent_soft, palette.accent))
+                            el.child(badge_pill_sized(
+                                "手改",
+                                palette.accent_soft,
+                                palette.accent,
+                                badge_fs,
+                            ))
                         }),
                 )
                 .child(
@@ -477,6 +527,7 @@ fn render_pool_row(
                             palette.blue_soft,
                             palette.blue,
                             palette,
+                            density,
                             move |w, cx| on_lock_b(k_b.clone(), if is_blue { 0 } else { 1 }, w, cx),
                         ))
                         .child(mini_btn(
@@ -486,6 +537,7 @@ fn render_pool_row(
                             palette.red_soft,
                             palette.red,
                             palette,
+                            density,
                             move |w, cx| on_lock_r(k_r.clone(), if is_red { 0 } else { -1 }, w, cx),
                         )),
                 ),
@@ -508,14 +560,15 @@ fn render_pool_row(
                             palette.bg_elevated,
                             palette.text_secondary,
                             palette,
+                            density,
                             move |w, cx| on_nudge_m(k_minus.clone(), -25, w, cx),
                         ))
                         .child(
                             div()
-                                .w(px(36.0))
+                                .w(px(38.0))
                                 .flex()
                                 .justify_center()
-                                .text_size(px(11.5))
+                                .text_size(px(density.fs_xs))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(if overridden {
                                     palette.amber
@@ -531,6 +584,7 @@ fn render_pool_row(
                             palette.bg_elevated,
                             palette.text_secondary,
                             palette,
+                            density,
                             move |w, cx| on_nudge_p(k_plus.clone(), 25, w, cx),
                         ))
                         .when(overridden, |el| {
@@ -541,6 +595,7 @@ fn render_pool_row(
                                 palette.bg_elevated,
                                 palette.text_muted,
                                 palette,
+                                density,
                                 move |w, cx| on_reset(k_reset.clone(), w, cx),
                             ))
                         }),
@@ -557,6 +612,7 @@ fn render_pool_row(
                             palette.bg_elevated,
                             palette.text_secondary,
                             palette,
+                            density,
                             move |w, cx| on_pair_same(k_same.clone(), true, w, cx),
                         ))
                         .child(mini_btn(
@@ -566,14 +622,16 @@ fn render_pool_row(
                             palette.bg_elevated,
                             palette.text_secondary,
                             palette,
+                            density,
                             move |w, cx| on_pair_split(k_split.clone(), false, w, cx),
                         ))
                         .when(can_add_member && !m.is_roster_member, |el| {
                             if enrolling_puuids.contains(m.puuid.as_str()) {
-                                el.child(badge_pill(
+                                el.child(badge_pill_sized(
                                     "加入中...",
                                     palette.accent_soft,
                                     palette.accent,
+                                    badge_fs,
                                 ))
                             } else {
                                 el.child(mini_btn(
@@ -583,6 +641,7 @@ fn render_pool_row(
                                     palette.amber_soft,
                                     palette.amber,
                                     palette,
+                                    density,
                                     move |w, cx| on_add(member_clone.clone(), w, cx),
                                 ))
                             }
@@ -591,20 +650,22 @@ fn render_pool_row(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mini_btn(
-    id: impl Into<gpui_kit::ElementId>,
+    id: impl Into<ElementId>,
     label: &'static str,
     active: bool,
-    active_bg: gpui_kit::Hsla,
-    active_fg: gpui_kit::Hsla,
+    active_bg: Hsla,
+    active_fg: Hsla,
     palette: Palette,
+    density: DensityMetrics,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
         .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(4.0))
+        .py(px(if density.is_compact { 2.0 } else { 3.0 }))
+        .rounded(px(density.radius))
         .bg(if active {
             active_bg
         } else {
@@ -612,7 +673,7 @@ fn mini_btn(
         })
         .border_1()
         .border_color(if active { active_fg } else { palette.border })
-        .text_size(px(10.5))
+        .text_size(px((density.fs_xs - 0.5).max(10.0)))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -633,9 +694,15 @@ fn render_sandbox_panel(
     state: &RoomViewState,
     members: &[ResolvedLobbyMember],
     palette: Palette,
+    density: DensityMetrics,
     cb: &RoomCallbacks,
 ) -> Div {
-    let mut panel = div().flex_1().min_w(px(360.0)).flex().flex_col().gap_3();
+    let mut panel = div()
+        .flex_1()
+        .min_w(px(360.0))
+        .flex()
+        .flex_col()
+        .gap(px(density.gap));
 
     if let Some(plan) = state.plans.get(state.current_plan_idx) {
         let total = state.plans.len();
@@ -693,6 +760,7 @@ fn render_sandbox_panel(
                     palette.bg_elevated,
                     palette.text_secondary,
                     palette,
+                    density,
                     move |w, cx| on_prev(-1, w, cx),
                 ))
                 .child(mini_btn(
@@ -702,6 +770,7 @@ fn render_sandbox_panel(
                     palette.bg_elevated,
                     palette.text_secondary,
                     palette,
+                    density,
                     move |w, cx| on_next(1, w, cx),
                 ))
             });
@@ -759,7 +828,7 @@ fn render_sandbox_panel(
 
         let teams = div()
             .flex()
-            .gap_3()
+            .gap(px(density.gap))
             .flex_wrap()
             .child(render_team_card(
                 "蓝方 BLUE",
@@ -767,6 +836,7 @@ fn render_sandbox_panel(
                 true,
                 state,
                 palette,
+                density,
             ))
             .child(render_team_card(
                 "红方 RED",
@@ -774,6 +844,7 @@ fn render_sandbox_panel(
                 false,
                 state,
                 palette,
+                density,
             ));
 
         let footer = div()
@@ -785,7 +856,7 @@ fn render_sandbox_panel(
             .justify_between()
             .flex_wrap()
             .gap_2()
-            .text_size(px(11.0))
+            .text_size(px(density.fs_xs))
             .text_color(palette.text_muted)
             .child(format!(
                 "推荐方案 #{} / {} · 胜率差 {:.1}% · 蓝波动 {:.1} / 红波动 {:.1}",
@@ -803,30 +874,32 @@ fn render_sandbox_panel(
             );
 
         panel = panel.child(
-            card(palette)
+            card(palette, density)
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap(px(density.gap))
                 .child(prob_bar)
                 .child(teams)
                 .child(footer),
         );
     } else {
         panel = panel.child(
-            card(palette)
+            card(palette, density)
                 .py_10()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap_2()
-                .text_size(px(12.0))
+                .text_size(px(density.fs_sm))
                 .text_color(palette.text_muted)
-                .child("点击右上角「计算均衡方案」生成 OpenSkill 胜率预测与 5v5 蓝红分队。")
+                .child("点击右上角「计算分队方案」生成 OpenSkill 胜率预测与 5v5 蓝红分队。")
                 .child("可在左侧成员池锁蓝/锁红、临时微调 ±25 分或设定同队/拆开约束。"),
         );
     }
 
-    panel.child(render_constraints_card(state, members, palette, cb))
+    panel.child(render_constraints_card(
+        state, members, palette, density, cb,
+    ))
 }
 
 fn render_team_card(
@@ -835,6 +908,7 @@ fn render_team_card(
     is_blue: bool,
     state: &RoomViewState,
     palette: Palette,
+    density: DensityMetrics,
 ) -> Div {
     let accent = if is_blue { palette.blue } else { palette.red };
     let tint = if is_blue {
@@ -847,11 +921,12 @@ fn render_team_card(
     } else {
         &state.constraints.locked_red
     };
+    let badge_fs = (density.fs_xs - 0.5).max(10.0);
 
     div()
         .flex_1()
         .min_w(px(210.0))
-        .rounded(px(4.0))
+        .rounded(px(density.radius_lg))
         .border_1()
         .border_color(palette.border)
         .bg(palette.bg_card)
@@ -860,14 +935,14 @@ fn render_team_card(
         .child(
             div()
                 .px_3()
-                .py_2()
+                .py(px(if density.is_compact { 7.0 } else { 9.0 }))
                 .bg(tint)
                 .border_b_1()
                 .border_color(palette.border)
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(12.0))
+                .text_size(px(density.fs_sm))
                 .child(
                     div()
                         .font_weight(FontWeight::BOLD)
@@ -876,7 +951,7 @@ fn render_team_card(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(density.fs_xs))
                         .text_color(palette.text_secondary)
                         .child(format!(
                             "总 {} · 均 {:.1}",
@@ -888,7 +963,7 @@ fn render_team_card(
             let is_locked = locked_list.contains(&m.id);
             div()
                 .px_3()
-                .py_2()
+                .py(px(density.row_py))
                 .when(i > 0, |el| el.border_t_1().border_color(palette.border))
                 .flex()
                 .items_center()
@@ -902,23 +977,33 @@ fn render_team_card(
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(density.fs_sm))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .truncate()
                                 .child(m.name.clone()),
                         )
                         .when(!m.is_roster_member, |el| {
-                            el.child(badge_pill("新面孔", palette.amber_soft, palette.amber))
+                            el.child(badge_pill_sized(
+                                "新面孔",
+                                palette.amber_soft,
+                                palette.amber,
+                                badge_fs,
+                            ))
                         })
                         .when(is_locked, |el| {
-                            el.child(badge_pill("已锁", palette.bg_elevated, palette.text_muted))
+                            el.child(badge_pill_sized(
+                                "已锁",
+                                palette.bg_elevated,
+                                palette.text_muted,
+                                badge_fs,
+                            ))
                         }),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(12.0))
+                        .text_size(px(density.fs_sm))
                         .font_weight(FontWeight::BOLD)
                         .text_color(accent)
                         .child(format!("{} 分", m.score)),
@@ -930,6 +1015,7 @@ fn render_constraints_card(
     state: &RoomViewState,
     members: &[ResolvedLobbyMember],
     palette: Palette,
+    density: DensityMetrics,
     cb: &RoomCallbacks,
 ) -> Div {
     let name_of = |id: &str| -> String {
@@ -957,6 +1043,7 @@ fn render_constraints_card(
             palette.blue,
             palette.bg_hover,
             palette.blue,
+            density,
             move |w, cx| on_rm(true, idx, w, cx),
         ));
     }
@@ -969,19 +1056,20 @@ fn render_constraints_card(
             palette.red,
             palette.bg_hover,
             palette.red,
+            density,
             move |w, cx| on_rm(false, idx, w, cx),
         ));
     }
     if same_len == 0 && split_len == 0 {
         row = row.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(density.fs_xs))
                 .text_color(palette.text_muted)
                 .child("依次点击两名玩家的「同队」或「拆开」可添加配对约束，再次点击标签可移除。"),
         );
     }
 
-    card(palette)
+    card(palette, density)
         .flex()
         .flex_col()
         .gap_2()
@@ -990,7 +1078,7 @@ fn render_constraints_card(
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(section_title("分组约束", palette))
+                .child(section_title("分队约束", palette, density))
                 .when(has_any, |el| {
                     el.child(action_btn(
                         "room-c-clear",
@@ -999,6 +1087,7 @@ fn render_constraints_card(
                         palette.text_muted,
                         palette.bg_hover,
                         palette.border,
+                        density,
                         move |w, cx| on_clear(w, cx),
                     ))
                 }),
@@ -1006,7 +1095,7 @@ fn render_constraints_card(
         .child(row)
 }
 
-/// 生成可复制到剪贴板的房间分组文本。
+/// 生成可复制到剪贴板的房间分队文本。
 pub fn format_plan_for_clipboard(plan: &TeamPlan, idx: usize, total: usize) -> String {
     let blue_prob = (plan.blue_win_prob * 100.0).clamp(0.0, 100.0);
     let red_prob = 100.0 - blue_prob;
@@ -1026,7 +1115,7 @@ pub fn format_plan_for_clipboard(plan: &TeamPlan, idx: usize, total: usize) -> S
     };
 
     format!(
-        "ZhenxinHex 分组方案 #{} / {}\n均分差：{:.1} ｜ 胜率差：{:.1}%\n蓝方（总分 {} / 均分 {:.1} / 预测胜率 {:.1}%）：{}\n红方（总分 {} / 均分 {:.1} / 预测胜率 {:.1}%）：{}",
+        "ZhenxinHex 分队方案 #{} / {}\n均分差：{:.1} ｜ 胜率差：{:.1}%\n蓝方（总分 {} / 均分 {:.1} / 预测胜率 {:.1}%）：{}\n红方（总分 {} / 均分 {:.1} / 预测胜率 {:.1}%）：{}",
         idx + 1,
         total,
         plan.score_gap,

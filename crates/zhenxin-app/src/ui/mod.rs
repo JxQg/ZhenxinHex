@@ -1,4 +1,4 @@
-//! 桌面壳层组件模块（融合标题导航栏、左侧花名册速切栏、右侧联动抽屉、底部状态栏及公共辅助）。
+//! 桌面壳层组件模块（融合标题导航栏、左侧服务器玩家列表、右侧联动抽屉、底部状态栏及公共辅助）。
 
 pub mod dock;
 pub mod sidebar;
@@ -6,14 +6,11 @@ pub mod statusbar;
 pub mod titlebar;
 
 use crate::theme::Palette;
-use gpui_kit::{div, px, Div, FontWeight, ParentElement as _, Styled as _};
+use gpui::{div, px, Div, FontWeight, Hsla, ParentElement as _, Styled as _};
 use zhenxin_core::ConfidenceLevel;
 
 /// 返回置信度等级的中文标签与对应颜色。
-pub fn confidence_badge(
-    level: ConfidenceLevel,
-    palette: Palette,
-) -> (&'static str, gpui_kit::Hsla) {
+pub fn confidence_badge(level: ConfidenceLevel, palette: Palette) -> (&'static str, Hsla) {
     match level {
         ConfidenceLevel::Provisional => ("暂定", palette.amber),
         ConfidenceLevel::Settling => ("定级中", palette.accent),
@@ -38,15 +35,15 @@ pub fn format_timestamp(ms: i64) -> String {
         .unwrap_or_else(|| "--:--".to_string())
 }
 
-/// 渲染小型状态标签（徽章）。
-pub fn badge_pill(label: impl Into<String>, bg: gpui_kit::Hsla, fg: gpui_kit::Hsla) -> Div {
+/// 渲染指定字号的小型状态标签（徽章）。
+pub fn badge_pill_sized(label: impl Into<String>, bg: Hsla, fg: Hsla, fs: f32) -> Div {
     let text = label.into();
     div()
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(4.0))
         .bg(bg)
-        .text_size(px(11.0))
+        .text_size(px(fs))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(text)

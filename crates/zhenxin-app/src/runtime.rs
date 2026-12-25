@@ -1626,6 +1626,7 @@ async fn sync_accounts(
 ) -> Result<(String, usize), String> {
     let total = accounts.len();
     let mut total_inserted = 0_usize;
+    let mut total_updated = 0_usize;
     let mut total_valid = 0_usize;
     let mut total_skipped = 0_usize;
     let mut failed_accounts = 0_usize;
@@ -1686,8 +1687,9 @@ async fn sync_accounts(
                 batch.push(payload);
                 if batch.len() >= INGEST_BATCH_SIZE {
                     match flush_ingest(client, &mut batch, uploader.clone()).await {
-                        Ok((ins, val, skp)) => {
+                        Ok((ins, upd, val, skp)) => {
                             total_inserted += ins;
+                            total_updated += upd;
                             total_valid += val;
                             total_skipped += skp;
                         }
@@ -1701,8 +1703,9 @@ async fn sync_accounts(
         }
         if !batch.is_empty() {
             match flush_ingest(client, &mut batch, uploader.clone()).await {
-                Ok((ins, val, skp)) => {
+                Ok((ins, upd, val, skp)) => {
                     total_inserted += ins;
+                    total_updated += upd;
                     total_valid += val;
                     total_skipped += skp;
                 }
@@ -1721,30 +1724,40 @@ async fn sync_accounts(
             last_err
         });
     }
+    let updated_part = if total_updated > 0 {
+        format!("，回填 {total_updated} 局")
+    } else {
+        String::new()
+    };
     let summary = if failed_accounts > 0 {
         format!(
-            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}），跳过 {total_skipped}，失败 {failed_accounts} 项"
+            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}，失败 {failed_accounts} 项"
         )
     } else {
         format!(
-            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}），跳过 {total_skipped}"
+            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}"
         )
     };
-    Ok((summary, total_inserted))
+    Ok((summary, total_inserted + total_updated))
 }
 
 async fn flush_ingest(
     client: &ServerClient,
     batch: &mut Vec<MatchIngestPayload>,
     uploaded_by: Option<String>,
-) -> Result<(usize, usize, usize), ApiError> {
+) -> Result<(usize, usize, usize, usize), ApiError> {
     let resp = client
         .ingest_matches(&IngestRequest {
             matches: std::mem::take(batch),
             uploaded_by,
         })
         .await?;
-    Ok((resp.inserted, resp.valid_custom, resp.skipped_existing))
+    Ok((
+        resp.inserted,
+        resp.updated_existing,
+        resp.valid_custom,
+        resp.skipped_existing,
+    ))
 }
 
 fn resolve_with_cache(

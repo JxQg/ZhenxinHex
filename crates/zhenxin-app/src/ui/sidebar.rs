@@ -1,21 +1,129 @@
-//! 可拖拽调宽、可折叠左侧「花名册速切栏」组件。
+//! 可拖拽调宽、可折叠左侧「服务器玩家列表」组件。
 //!
-//! 顶部固定置顶当前 LCU 登录的本机账号，并以强化分割线与花名册主体区隔；
-//! 主体按正式榜（满 10 场有效内战）优先、评分降序展示其余成员。
+//! 顶部内置实时搜索框与本机账号置顶卡片；主体采用紧凑卡片行展示排名/首字徽标、
+//! 玩家名、胜率与战绩（或定级进度）以及右侧醒目分数与上局涨跌角标。
 
 use crate::state::SummonerSnapshot;
-use crate::theme::Palette;
-use crate::ui::badge_pill;
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
-    div, px, App, Div, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window,
+use crate::theme::{DensityMetrics, Palette};
+use crate::ui::badge_pill_sized;
+use gpui::component::input::{Input, InputState};
+use gpui::component::scroll::ScrollableElement as _;
+use gpui::component::{Icon, IconName};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, px, App, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
 };
+use gpui_rsx::rsx;
 use std::collections::HashSet;
 use zhenxin_core::{PlayerProfile, MIN_RANKED_GAMES};
 
-/// 渲染可调宽左侧花名册速切栏。
+fn name_initial(name: &str) -> String {
+    name.chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+fn delta_badge(delta: i32, palette: Palette, fs: f32) -> Option<Div> {
+    if delta == 0 {
+        return None;
+    }
+    let (text, fg) = if delta > 0 {
+        (format!("+{delta}"), palette.green)
+    } else {
+        (format!("{delta}"), palette.red)
+    };
+    Some(
+        div()
+            .text_size(px(fs))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .child(text),
+    )
+}
+
+fn rank_avatar(
+    rank: Option<usize>,
+    initial: String,
+    is_active: bool,
+    palette: Palette,
+    density: DensityMetrics,
+) -> Div {
+    let box_sz = if density.is_compact { 24.0 } else { 28.0 };
+    let (bg, fg, label): (Hsla, Hsla, String) = match rank {
+        Some(1) => (palette.amber_soft, palette.amber, "#1".to_string()),
+        Some(2) => (palette.bg_hover, palette.silver, "#2".to_string()),
+        Some(3) => (palette.blue_soft, palette.blue, "#3".to_string()),
+        Some(n) => (
+            if is_active {
+                palette.accent_soft
+            } else {
+                palette.bg_elevated
+            },
+            if is_active {
+                palette.accent
+            } else {
+                palette.text_secondary
+            },
+            format!("#{n}"),
+        ),
+        None => (
+            if is_active {
+                palette.accent_soft
+            } else {
+                palette.bg_elevated
+            },
+            if is_active {
+                palette.accent
+            } else {
+                palette.text_muted
+            },
+            initial,
+        ),
+    };
+    div()
+        .w(px(box_sz))
+        .h(px(box_sz))
+        .flex_shrink_0()
+        .rounded(px(density.radius))
+        .border_1()
+        .border_color(if is_active {
+            palette.accent
+        } else {
+            palette.border
+        })
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px((density.fs_xs - 0.5).max(10.0)))
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg)
+        .child(label)
+}
+
+fn format_player_subline(p: &PlayerProfile) -> String {
+    let is_ranked = p.rating.games_count >= MIN_RANKED_GAMES;
+    if is_ranked {
+        let total = p.rating.wins + p.rating.losses;
+        let wr = if total > 0 {
+            (p.rating.wins as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
+        format!("胜率 {wr:.0}% · {}W {}L", p.rating.wins, p.rating.losses)
+    } else if p.rating.games_count > 0 {
+        format!(
+            "定级 {}/{MIN_RANKED_GAMES} · {}W {}L",
+            p.rating.games_count, p.rating.wins, p.rating.losses
+        )
+    } else {
+        format!("定级 0/{MIN_RANKED_GAMES}")
+    }
+}
+
+/// 渲染可调宽左侧「服务器玩家列表」。
 #[allow(clippy::too_many_arguments)]
 pub fn render_roster_rail(
     width: f32,
@@ -23,10 +131,12 @@ pub fn render_roster_rail(
     lcu_summoner: Option<&SummonerSnapshot>,
     selected_player_id: Option<&str>,
     highlight_selection: bool,
+    search_input: &Entity<InputState>,
     search_keyword: &str,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
     palette: Palette,
+    density: DensityMetrics,
     on_select_player: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
     on_select_self: impl Fn(String, &mut Window, &mut App) + 'static,
     on_add_self: impl Fn(&mut Window, &mut App) + 'static,
@@ -39,6 +149,25 @@ pub fn render_roster_rail(
             .find(|p| p.accounts.iter().any(|a| a.puuid == s.puuid))
     });
     let self_player_id = self_player.map(|p| p.id.as_str());
+
+    // 先计算全量正式榜排名映射，保证搜索过滤后仍展示真实名次
+    let mut ranked_all: Vec<&PlayerProfile> = players
+        .iter()
+        .filter(|p| p.rating.games_count >= MIN_RANKED_GAMES)
+        .collect();
+    ranked_all.sort_by(|a, b| {
+        b.rating
+            .display_score
+            .cmp(&a.rating.display_score)
+            .then_with(|| b.rating.games_count.cmp(&a.rating.games_count))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    let rank_of = |id: &str| -> Option<usize> {
+        ranked_all
+            .iter()
+            .position(|p| p.id == id)
+            .map(|idx| idx + 1)
+    };
 
     let mut sorted: Vec<&PlayerProfile> = players
         .iter()
@@ -57,58 +186,84 @@ pub fn render_roster_rail(
 
     let self_matched = self_player.is_some_and(|p| matches_keyword(p, &kw));
     let total_shown = sorted.len() + usize::from(self_matched);
+    let pad_x = if density.is_compact { 8.0 } else { 10.0 };
+    let item_py = if density.is_compact { 5.0 } else { 8.0 };
+    let sub_fs = (density.fs_xs - 1.0).max(10.0);
 
-    let header = div()
-        .px_3()
-        .py(px(9.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .border_b_1()
-        .border_color(palette.border)
-        .text_size(px(11.5))
+    let header = rsx! {
+        <div
+            class="flex items-center justify-between flex-shrink-0"
+            px={px(pad_x)}
+            py={px(if density.is_compact { 8.0 } else { 10.0 })}
+            border_b_1
+            border_color={palette.border}
+        >
+            <div
+                text_size={px(density.fs_sm)}
+                font_weight={FontWeight::SEMIBOLD}
+                text_color={palette.text_primary}
+            >
+                {"服务器玩家列表"}
+            </div>
+            <div text_size={px(density.fs_xs)} text_color={palette.text_muted}>
+                {format!("{total_shown}人")}
+            </div>
+        </div>
+    };
+
+    let search_bar = div()
+        .flex_shrink_0()
+        .px(px(pad_x))
+        .pt(px(if density.is_compact { 6.0 } else { 8.0 }))
+        .pb(px(if density.is_compact { 4.0 } else { 6.0 }))
         .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_primary)
-                .child("花名册速切"),
-        )
-        .child(
-            div()
-                .text_color(palette.text_muted)
-                .child(format!("{total_shown}人")),
+            Input::new(search_input)
+                .h(px(density.input_h))
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .size(px(13.0))
+                        .text_color(palette.text_muted),
+                )
+                .cleanable(true),
         );
 
     let pinned_section = if let Some(sp) = self_player {
         let is_active = highlight_selection && selected_player_id == Some(sp.id.as_str());
         let is_ranked = sp.rating.games_count >= MIN_RANKED_GAMES;
         let pid = sp.id.clone();
-        let sub_text = if is_ranked {
-            format!("{}W {}L", sp.rating.wins, sp.rating.losses)
-        } else {
-            format!("定级 {}/{MIN_RANKED_GAMES}", sp.rating.games_count)
-        };
+        let sub_text = format_player_subline(sp);
         let score_text = if is_ranked {
             sp.rating.display_score.to_string()
         } else {
-            "—".to_string()
+            "定级中".to_string()
         };
+        let delta_el = if is_ranked {
+            delta_badge(sp.rating.last_delta, palette, sub_fs)
+        } else {
+            None
+        };
+        let avatar = rank_avatar(
+            rank_of(&sp.id),
+            name_initial(&sp.display_name),
+            is_active,
+            palette,
+            density,
+        );
         Some(
             div()
                 .flex_shrink_0()
-                .px(px(6.0))
-                .pt(px(6.0))
-                .pb(px(6.0))
+                .px(px(pad_x))
+                .pb(px(if density.is_compact { 6.0 } else { 8.0 }))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(if density.is_compact { 5.0 } else { 8.0 }))
                 .child(
                     div()
                         .id("rail-self-player")
                         .w_full()
-                        .px_2()
-                        .py(px(6.0))
-                        .rounded(px(4.0))
+                        .px(px(if density.is_compact { 7.0 } else { 9.0 }))
+                        .py(px(item_py))
+                        .rounded(px(density.radius))
                         .border_1()
                         .border_color(if is_active {
                             palette.accent
@@ -118,15 +273,16 @@ pub fn render_roster_rail(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap(px(8.0))
                         .cursor_pointer()
                         .bg(if is_active {
                             palette.accent_soft
                         } else {
-                            palette.bg_elevated
+                            palette.bg_card
                         })
                         .when(!is_active, |el| el.hover(|s| s.bg(palette.bg_hover)))
                         .on_click(move |_, window, cx| on_select_self(pid.clone(), window, cx))
+                        .child(avatar)
                         .child(
                             div()
                                 .min_w_0()
@@ -140,14 +296,9 @@ pub fn render_roster_rail(
                                         .items_center()
                                         .gap(px(5.0))
                                         .min_w_0()
-                                        .child(div().flex_shrink_0().child(badge_pill(
-                                            "本机",
-                                            palette.accent_soft,
-                                            palette.accent,
-                                        )))
                                         .child(
                                             div()
-                                                .text_size(px(12.0))
+                                                .text_size(px(density.fs_sm))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(if is_active {
                                                     palette.accent
@@ -156,11 +307,17 @@ pub fn render_roster_rail(
                                                 })
                                                 .truncate()
                                                 .child(sp.display_name.clone()),
-                                        ),
+                                        )
+                                        .child(div().flex_shrink_0().child(badge_pill_sized(
+                                            "本机",
+                                            palette.accent_soft,
+                                            palette.accent,
+                                            sub_fs,
+                                        ))),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(sub_fs))
                                         .text_color(palette.text_muted)
                                         .truncate()
                                         .child(sub_text),
@@ -169,16 +326,28 @@ pub fn render_roster_rail(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if !is_ranked {
-                                    palette.amber
-                                } else if is_active {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .child(score_text),
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(if is_ranked {
+                                            density.fs_sm
+                                        } else {
+                                            sub_fs
+                                        }))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if !is_ranked {
+                                            palette.amber
+                                        } else if is_active {
+                                            palette.accent
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .child(score_text),
+                                )
+                                .when_some(delta_el, |el, d| el.child(d)),
                         ),
                 )
                 .child(div().mx(px(2.0)).h(px(1.0)).bg(palette.border_strong)),
@@ -187,20 +356,19 @@ pub fn render_roster_rail(
         lcu_summoner.filter(|s| !s.puuid.is_empty()).map(|me| {
             div()
                 .flex_shrink_0()
-                .px(px(6.0))
-                .pt(px(6.0))
-                .pb(px(6.0))
+                .px(px(pad_x))
+                .pb(px(if density.is_compact { 6.0 } else { 8.0 }))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
                 .child(
                     div()
-                        .px_2()
-                        .py(px(6.0))
-                        .rounded(px(4.0))
+                        .px(px(8.0))
+                        .py(px(item_py))
+                        .rounded(px(density.radius))
                         .border_1()
                         .border_color(palette.border_strong)
-                        .bg(palette.bg_elevated)
+                        .bg(palette.bg_card)
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
@@ -210,14 +378,15 @@ pub fn render_roster_rail(
                                 .items_center()
                                 .gap(px(5.0))
                                 .min_w_0()
-                                .child(div().flex_shrink_0().child(badge_pill(
+                                .child(div().flex_shrink_0().child(badge_pill_sized(
                                     "本机",
                                     palette.accent_soft,
                                     palette.accent,
+                                    sub_fs,
                                 )))
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(density.fs_sm))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
                                         .truncate()
@@ -230,27 +399,28 @@ pub fn render_roster_rail(
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .text_size(px(10.5))
+                                .text_size(px(sub_fs))
                                 .child(div().text_color(palette.text_muted).child("未入名单"))
                                 .when(can_add_member, |el| {
                                     if enrolling_puuids.contains(me.puuid.as_str()) {
-                                        el.child(badge_pill(
+                                        el.child(badge_pill_sized(
                                             "加入中...",
                                             palette.accent_soft,
                                             palette.accent,
+                                            sub_fs,
                                         ))
                                     } else {
                                         el.child(
                                             div()
                                                 .id("rail-enroll-self")
                                                 .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(3.0))
-                                                .bg(palette.accent_soft)
-                                                .text_color(palette.accent)
+                                                .py(px(2.0))
+                                                .rounded(px(density.radius))
+                                                .bg(palette.accent)
+                                                .text_color(palette.accent_fg)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(palette.bg_hover))
+                                                .hover(|s| s.bg(palette.accent_hover))
                                                 .on_click(move |_, w, cx| on_add_self(w, cx))
                                                 .child("+ 加入"),
                                         )
@@ -267,12 +437,12 @@ pub fn render_roster_rail(
             .flex_1()
             .min_h_0()
             .p_3()
-            .text_size(px(11.5))
+            .text_size(px(density.fs_sm))
             .text_color(palette.text_muted)
             .child(if players.is_empty() {
-                "暂无名单成员"
+                "暂无服务器玩家"
             } else if self_player.is_some() && kw.is_empty() {
-                "暂无其他成员"
+                "暂无其他玩家"
             } else {
                 "无匹配玩家"
             })
@@ -282,54 +452,72 @@ pub fn render_roster_rail(
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
-            .p(px(6.0))
+            .px(px(pad_x))
+            .pb(px(pad_x))
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(if density.is_compact { 4.0 } else { 6.0 }))
             .children(sorted.into_iter().enumerate().map(|(idx, p)| {
                 let is_active = highlight_selection && selected_player_id == Some(p.id.as_str());
                 let is_ranked = p.rating.games_count >= MIN_RANKED_GAMES;
                 let pid = p.id.clone();
                 let cb = on_select_player.clone();
-                let sub_text = if is_ranked {
-                    format!("{}W {}L", p.rating.wins, p.rating.losses)
-                } else {
-                    format!("定级 {}/{MIN_RANKED_GAMES}", p.rating.games_count)
-                };
+                let sub_text = format_player_subline(p);
                 let score_text = if is_ranked {
                     p.rating.display_score.to_string()
                 } else {
-                    "—".to_string()
+                    "定级中".to_string()
                 };
+                let delta_el = if is_ranked {
+                    delta_badge(p.rating.last_delta, palette, sub_fs)
+                } else {
+                    None
+                };
+                let avatar = rank_avatar(
+                    rank_of(&p.id),
+                    name_initial(&p.display_name),
+                    is_active,
+                    palette,
+                    density,
+                );
 
                 div()
                     .id(("rail-player", idx))
                     .w_full()
-                    .px_2()
-                    .py(px(6.0))
-                    .rounded(px(4.0))
+                    .px(px(if density.is_compact { 7.0 } else { 9.0 }))
+                    .py(px(item_py))
+                    .rounded(px(density.radius))
+                    .border_1()
+                    .border_color(if is_active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(8.0))
                     .cursor_pointer()
                     .bg(if is_active {
                         palette.accent_soft
                     } else {
-                        palette.bg_chrome
+                        palette.bg_card
                     })
-                    .when(!is_active, |el| el.hover(|s| s.bg(palette.bg_hover)))
+                    .when(!is_active, |el| {
+                        el.hover(|s| s.bg(palette.bg_hover).border_color(palette.border_strong))
+                    })
                     .on_click(move |_, window, cx| cb(pid.clone(), window, cx))
+                    .child(avatar)
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(1.0))
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(density.fs_sm))
                                     .font_weight(if is_active {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -345,7 +533,7 @@ pub fn render_roster_rail(
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(sub_fs))
                                     .text_color(palette.text_muted)
                                     .truncate()
                                     .child(sub_text),
@@ -354,42 +542,51 @@ pub fn render_roster_rail(
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if !is_ranked {
-                                palette.amber
-                            } else if is_active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            })
-                            .child(score_text),
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(if is_ranked { density.fs_sm } else { sub_fs }))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if !is_ranked {
+                                        palette.amber
+                                    } else if is_active {
+                                        palette.accent
+                                    } else {
+                                        palette.text_primary
+                                    })
+                                    .child(score_text),
+                            )
+                            .when_some(delta_el, |el, d| el.child(d)),
                     )
             }))
             .into_any_element()
     };
 
     let footer = div()
-        .px(px(10.0))
-        .py_2()
+        .px(px(pad_x))
+        .py(px(if density.is_compact { 6.0 } else { 8.0 }))
         .border_t_1()
         .border_color(palette.border)
         .flex()
         .items_center()
         .justify_between()
-        .text_size(px(11.0))
+        .text_size(px(density.fs_xs))
         .child(div().text_color(palette.text_muted).child("满 10 场入榜"))
         .when(can_add_member, |el| {
             el.child(
                 div()
                     .id("rail-quick-add")
-                    .px(px(6.0))
+                    .px(px(8.0))
                     .py(px(2.0))
-                    .rounded(px(4.0))
+                    .rounded(px(density.radius))
                     .cursor_pointer()
+                    .bg(palette.accent_soft)
                     .text_color(palette.accent)
                     .font_weight(FontWeight::MEDIUM)
-                    .hover(|s| s.bg(palette.accent_soft))
+                    .hover(|s| s.bg(palette.bg_hover))
                     .on_click(move |_, window, cx| on_quick_add(window, cx))
                     .child("+ 成员"),
             )
@@ -405,6 +602,7 @@ pub fn render_roster_rail(
         .border_r_1()
         .border_color(palette.border)
         .child(header)
+        .child(search_bar)
         .when_some(pinned_section, |el, s| el.child(s))
         .child(list)
         .child(footer)

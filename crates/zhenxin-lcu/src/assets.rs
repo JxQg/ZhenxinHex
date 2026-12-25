@@ -25,12 +25,53 @@ static CDN_READS: Semaphore = Semaphore::const_new(6);
 type Icon = Arc<[u8]>;
 type Index = HashMap<i32, String>;
 
-/// 单个游戏资源条目（中文名与图标路径）。
+/// 海克斯强化稀有度等级（对应 WeGame 银 / 金 / 棱彩边框规则）。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AugmentRarity {
+    Silver,
+    Gold,
+    Prismatic,
+    #[default]
+    Unknown,
+}
+
+impl AugmentRarity {
+    pub fn parse(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.contains("prismatic") {
+            Self::Prismatic
+        } else if lower.contains("gold") {
+            Self::Gold
+        } else if lower.contains("silver") {
+            Self::Silver
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Silver => "白银",
+            Self::Gold => "黄金",
+            Self::Prismatic => "棱彩",
+            Self::Unknown => "海克斯",
+        }
+    }
+}
+
+/// 单个游戏资源条目（中文名、图标路径及可选稀有度、描述与英雄定位）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GameAssetEntry {
     pub name: String,
     pub icon_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rarity: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desc: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
 }
 
 /// 英雄、装备、召唤师技能与海克斯强化中文名/图标路径目录。
@@ -60,6 +101,13 @@ impl GameAssetCatalog {
         lookup_name(&self.champions, id, "英雄")
     }
 
+    pub fn champion_roles(&self, id: i32) -> &[String] {
+        self.champions
+            .get(&id)
+            .map(|e| e.roles.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub fn item_name(&self, id: i32) -> String {
         lookup_name(&self.items, id, "装备")
     }
@@ -87,6 +135,18 @@ impl GameAssetCatalog {
             .is_some_and(|e| !e.icon_path.trim().is_empty())
     }
 
+    pub fn augment_rarity_for_mode(&self, game_mode: &str, id: i32) -> AugmentRarity {
+        self.augment_entry_for_mode(game_mode, id)
+            .map(|e| AugmentRarity::parse(&e.rarity))
+            .unwrap_or(AugmentRarity::Unknown)
+    }
+
+    pub fn augment_desc_for_mode(&self, game_mode: &str, id: i32) -> Option<&str> {
+        self.augment_entry_for_mode(game_mode, id)
+            .map(|e| e.desc.trim())
+            .filter(|s| !s.is_empty())
+    }
+
     fn augment_entry_for_mode(&self, game_mode: &str, id: i32) -> Option<&GameAssetEntry> {
         let maps = match normalize_augment_mode(game_mode) {
             "kiwi" => [&self.kiwi_augments, &self.augments, &self.cherry_augments],
@@ -105,6 +165,30 @@ pub fn normalize_augment_mode(game_mode: &str) -> &'static str {
     } else {
         ""
     }
+}
+
+/// 将 LCU / DataDragon 英雄定位标识规范化为中文类型标签。
+pub fn champion_role_label(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fighter" => Some("战士"),
+        "mage" => Some("法师"),
+        "assassin" => Some("刺客"),
+        "marksman" => Some("射手"),
+        "tank" => Some("坦克"),
+        "support" => Some("辅助"),
+        _ => None,
+    }
+}
+
+fn normalize_roles(roles: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in roles {
+        let norm = r.trim().to_ascii_lowercase();
+        if champion_role_label(&norm).is_some() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
 }
 
 fn lookup_name(map: &HashMap<i32, GameAssetEntry>, id: i32, fallback_prefix: &str) -> String {
@@ -194,11 +278,23 @@ fn merge_lcu_entries(
             continue;
         }
         let icon_path = entry.icon_path.trim();
+        let rarity = entry.rarity.trim();
+        let desc = entry.desc.trim();
+        let roles = normalize_roles(entry.roles);
         match target.get_mut(&id) {
             Some(existing) => {
                 existing.name = name.to_string();
                 if !icon_path.is_empty() {
                     existing.icon_path = icon_path.to_string();
+                }
+                if !rarity.is_empty() {
+                    existing.rarity = rarity.to_string();
+                }
+                if !desc.is_empty() {
+                    existing.desc = desc.to_string();
+                }
+                if !roles.is_empty() {
+                    existing.roles = roles;
                 }
             }
             None => {
@@ -207,6 +303,9 @@ fn merge_lcu_entries(
                     GameAssetEntry {
                         name: name.to_string(),
                         icon_path: icon_path.to_string(),
+                        rarity: rarity.to_string(),
+                        desc: desc.to_string(),
+                        roles,
                     },
                 );
             }
@@ -221,6 +320,9 @@ fn merge_cdn_entries(
     for (id, entry) in incoming {
         let name = entry.name.trim();
         let icon_path = entry.icon_path.trim();
+        let rarity = entry.rarity.trim();
+        let desc = entry.desc.trim();
+        let roles = normalize_roles(entry.roles);
         match target.get_mut(&id) {
             Some(existing) => {
                 if existing.name.trim().is_empty() && !name.is_empty() {
@@ -228,6 +330,15 @@ fn merge_cdn_entries(
                 }
                 if existing.icon_path.trim().is_empty() && !icon_path.is_empty() {
                     existing.icon_path = icon_path.to_string();
+                }
+                if existing.rarity.trim().is_empty() && !rarity.is_empty() {
+                    existing.rarity = rarity.to_string();
+                }
+                if existing.desc.trim().is_empty() && !desc.is_empty() {
+                    existing.desc = desc.to_string();
+                }
+                if existing.roles.is_empty() && !roles.is_empty() {
+                    existing.roles = roles;
                 }
             }
             None => {
@@ -237,6 +348,9 @@ fn merge_cdn_entries(
                         GameAssetEntry {
                             name: name.to_string(),
                             icon_path: icon_path.to_string(),
+                            rarity: rarity.to_string(),
+                            desc: desc.to_string(),
+                            roles,
                         },
                     );
                 }
@@ -272,6 +386,8 @@ struct LocalChampionSummary {
     name: String,
     #[serde(default)]
     square_portrait_path: String,
+    #[serde(default)]
+    roles: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +414,12 @@ struct LocalAugment {
     icon_path: String,
     #[serde(default)]
     augment_large_icon_path: String,
+    #[serde(default)]
+    rarity: String,
+    #[serde(default)]
+    summary_description: String,
+    #[serde(default)]
+    desc: String,
 }
 
 #[derive(Deserialize)]
@@ -312,11 +434,27 @@ struct DragonEntry {
     #[serde(default)]
     name: String,
     image: DragonImage,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct DragonImage {
     full: String,
+}
+
+fn strip_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn parse_augments(rows: Vec<LocalAugment>, out: &mut HashMap<i32, GameAssetEntry>) -> usize {
@@ -341,11 +479,20 @@ fn parse_augments(rows: Vec<LocalAugment>, out: &mut HashMap<i32, GameAssetEntry
         .into_iter()
         .find_map(|s| sanitize_lcu_asset_path(&s))
         .unwrap_or_default();
+        let raw_desc = if !row.summary_description.trim().is_empty() {
+            row.summary_description.as_str()
+        } else {
+            row.desc.as_str()
+        };
+        let desc = strip_html_tags(raw_desc);
         out.insert(
             row.id,
             GameAssetEntry {
                 name: name.to_string(),
                 icon_path,
+                rarity: row.rarity.trim().to_string(),
+                desc,
+                roles: Vec::new(),
             },
         );
         inserted += 1;
@@ -410,7 +557,15 @@ async fn fetch_dragon_entries(
             } else {
                 String::new()
             };
-            Some((id, GameAssetEntry { name, icon_path }))
+            Some((
+                id,
+                GameAssetEntry {
+                    name,
+                    icon_path,
+                    roles: normalize_roles(entry.tags),
+                    ..Default::default()
+                },
+            ))
         })
         .collect())
 }
@@ -624,6 +779,8 @@ impl AssetManager {
                                 name,
                                 icon_path: sanitize_lcu_asset_path(&row.square_portrait_path)
                                     .unwrap_or_default(),
+                                roles: normalize_roles(row.roles),
+                                ..Default::default()
                             },
                         )
                     })
@@ -646,6 +803,7 @@ impl AssetManager {
                                 name,
                                 icon_path: sanitize_lcu_asset_path(&row.icon_path)
                                     .unwrap_or_default(),
+                                ..Default::default()
                             },
                         )
                     })
@@ -668,6 +826,7 @@ impl AssetManager {
                                 name,
                                 icon_path: sanitize_lcu_asset_path(&row.icon_path)
                                     .unwrap_or_default(),
+                                ..Default::default()
                             },
                         )
                     })
@@ -700,7 +859,12 @@ impl AssetManager {
             cat.version = "lcu-zh_CN".to_string();
         }
 
-        let need_dragon_champ = !got_lcu_champ || cat.champions.len() < 100;
+        let missing_champ_roles = cat
+            .champions
+            .iter()
+            .filter(|(&id, _)| id > 0 && id < 10_000)
+            .any(|(_, e)| e.roles.is_empty());
+        let need_dragon_champ = !got_lcu_champ || cat.champions.len() < 100 || missing_champ_roles;
         let need_dragon_item = !got_lcu_item || cat.items.len() < 100;
         let need_dragon_spell = !got_lcu_spell || cat.spells.len() < 10;
         if need_dragon_champ || need_dragon_item || need_dragon_spell {
@@ -910,6 +1074,7 @@ mod tests {
             GameAssetEntry {
                 name: "九尾妖狐".into(),
                 icon_path: "/lol-game-data/assets/v1/champion-icons/103.png".into(),
+                ..Default::default()
             },
         );
         cat.augments.insert(
@@ -918,6 +1083,9 @@ mod tests {
                 name: "珠光护手".into(),
                 icon_path: "/lol-game-data/assets/ASSETS/UX/Cherry/Augments/Icons/Jeweled.png"
                     .into(),
+                rarity: "kPrismatic".into(),
+                desc: "技能可以暴击".into(),
+                roles: Vec::new(),
             },
         );
         let json = serde_json::to_string(&cat).unwrap();
@@ -928,6 +1096,14 @@ mod tests {
         assert_eq!(decoded.item_name(3031), "装备 #3031");
         assert_eq!(decoded.spell_name(4), "技能 #4");
         assert_eq!(decoded.augment_name(1234), "珠光护手");
+        assert_eq!(
+            decoded.augment_rarity_for_mode("KIWI", 1234),
+            AugmentRarity::Prismatic
+        );
+        assert_eq!(
+            decoded.augment_desc_for_mode("KIWI", 1234),
+            Some("技能可以暴击")
+        );
         assert_eq!(decoded.augment_name(888), "海克斯 #888");
     }
 
@@ -954,6 +1130,9 @@ mod tests {
                 augment_small_icon_path: "/lol-game-data/assets/v1/icon.png".into(),
                 icon_path: String::new(),
                 augment_large_icon_path: String::new(),
+                rarity: "kPrismatic".into(),
+                summary_description: "<rules>技能可暴击</rules>".into(),
+                desc: String::new(),
             },
             LocalAugment {
                 id: 2,
@@ -962,6 +1141,9 @@ mod tests {
                 augment_small_icon_path: String::new(),
                 icon_path: "/lol-game-data/assets/v1/icon2.png".into(),
                 augment_large_icon_path: String::new(),
+                rarity: "kGold".into(),
+                summary_description: String::new(),
+                desc: "+40 技能急速".into(),
             },
             LocalAugment {
                 id: -1,
@@ -970,11 +1152,21 @@ mod tests {
                 augment_small_icon_path: String::new(),
                 icon_path: String::new(),
                 augment_large_icon_path: String::new(),
+                rarity: String::new(),
+                summary_description: String::new(),
+                desc: String::new(),
             },
         ];
         assert_eq!(parse_augments(rows, &mut out), 2);
         assert_eq!(out[&1].name, "珠光护手");
+        assert_eq!(
+            AugmentRarity::parse(&out[&1].rarity),
+            AugmentRarity::Prismatic
+        );
+        assert_eq!(out[&1].desc, "技能可暴击");
         assert_eq!(out[&2].name, "海克斯2");
+        assert_eq!(AugmentRarity::parse(&out[&2].rarity), AugmentRarity::Gold);
+        assert_eq!(out[&2].desc, "+40 技能急速");
         assert!(!out.contains_key(&-1));
     }
 
@@ -1016,6 +1208,7 @@ mod tests {
             GameAssetEntry {
                 name: "斗魂海克斯".into(),
                 icon_path: "/lol-game-data/assets/v1/cherry77.png".into(),
+                ..Default::default()
             },
         );
         cat.kiwi_augments.insert(
@@ -1023,6 +1216,7 @@ mod tests {
             GameAssetEntry {
                 name: "大乱斗海克斯".into(),
                 icon_path: "/lol-game-data/assets/v1/kiwi77.png".into(),
+                ..Default::default()
             },
         );
         assert_eq!(cat.augment_name_for_mode("CHERRY", 77), "斗魂海克斯");
@@ -1044,6 +1238,7 @@ mod tests {
             GameAssetEntry {
                 name: "本地名".into(),
                 icon_path: String::new(),
+                ..Default::default()
             },
         )]);
         let cdn = HashMap::from([
@@ -1052,6 +1247,7 @@ mod tests {
                 GameAssetEntry {
                     name: "CDN名".into(),
                     icon_path: "1.png".into(),
+                    ..Default::default()
                 },
             ),
             (
@@ -1059,6 +1255,7 @@ mod tests {
                 GameAssetEntry {
                     name: "新装备".into(),
                     icon_path: "2.png".into(),
+                    ..Default::default()
                 },
             ),
         ]);

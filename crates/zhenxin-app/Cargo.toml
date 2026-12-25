@@ -11,7 +11,8 @@ name = "ZhenxinHex"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit.workspace = true
+gpui.workspace = true
+gpui-rsx.workspace = true
 tray-icon.workspace = true
 image.workspace = true
 serde.workspace = true
@@ -27,7 +28,7 @@ zhenxin-lcu.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-winapi = { version = "0.3.9", features = ["winuser", "windef"] }
+winapi = { version = "0.3.9", features = ["winuser", "windef", "synchapi", "handleapi", "errhandlingapi", "winerror", "winbase", "winnt", "minwindef"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

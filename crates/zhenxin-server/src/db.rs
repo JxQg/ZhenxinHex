@@ -18,6 +18,27 @@ impl Database {
             "INSERT OR IGNORE INTO server_settings(key,value_json) VALUES('scoring',?1)",
             [serde_json::to_string(&ScoringConfig::default())?],
         )?;
+        const STATS_SCHEMA_VERSION: &str = "2";
+        let current_ver: Option<String> = db
+            .query_row(
+                "SELECT value_json FROM server_settings WHERE key='statsSchemaVersion'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current_ver.as_deref() != Some(STATS_SCHEMA_VERSION) {
+            let has_players: bool =
+                db.query_row("SELECT EXISTS(SELECT 1 FROM players LIMIT 1)", [], |r| {
+                    r.get(0)
+                })?;
+            if has_players {
+                recompute_all(&db)?;
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO server_settings(key,value_json) VALUES('statsSchemaVersion',?1)",
+                [STATS_SCHEMA_VERSION],
+            )?;
+        }
         Ok(Self(Arc::new(Mutex::new(db))))
     }
 

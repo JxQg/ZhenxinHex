@@ -3,12 +3,12 @@
 //! 提供实时自定义房间识别与 LOL 好友一键添加两个页签。
 
 use crate::state::{DockTab, FriendSnapshot, RoomViewState};
-use crate::theme::Palette;
-use crate::ui::badge_pill;
+use crate::theme::{DensityMetrics, Palette};
+use crate::ui::badge_pill_sized;
 use crate::views::{action_btn, ActionCb};
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
+use gpui::component::scroll::ScrollableElement as _;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
     div, px, App, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
@@ -45,12 +45,13 @@ pub fn render_dock(
     enrolling_puuids: &HashSet<String>,
     search_keyword: &str,
     palette: Palette,
+    density: DensityMetrics,
     cb: DockCallbacks,
 ) -> Div {
     let tabs = [DockTab::Room, DockTab::Friends];
     let header = div()
         .px_2()
-        .pt(px(6.0))
+        .pt(px(if density.is_compact { 5.0 } else { 7.0 }))
         .flex()
         .items_center()
         .gap(px(2.0))
@@ -62,8 +63,8 @@ pub fn render_dock(
             let on_tab = cb.on_select_tab.clone();
             div()
                 .id(("dock-tab", tab as usize))
-                .px(px(9.0))
-                .py(px(6.0))
+                .px(px(if density.is_compact { 9.0 } else { 11.0 }))
+                .py(px(if density.is_compact { 6.0 } else { 7.0 }))
                 .flex()
                 .items_center()
                 .gap(px(5.0))
@@ -74,7 +75,7 @@ pub fn render_dock(
                 } else {
                     palette.bg_chrome
                 })
-                .text_size(px(11.5))
+                .text_size(px(density.fs_sm))
                 .font_weight(if is_active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -102,7 +103,9 @@ pub fn render_dock(
         }));
 
     let body: Div = match active_tab {
-        DockTab::Room => render_room_pane(room, palette, cb.on_refresh_room, cb.on_go_room),
+        DockTab::Room => {
+            render_room_pane(room, palette, density, cb.on_refresh_room, cb.on_go_room)
+        }
         DockTab::Friends => render_friends_pane(
             roster_players,
             friends,
@@ -114,6 +117,7 @@ pub fn render_dock(
             enrolling_puuids,
             search_keyword,
             palette,
+            density,
             cb.on_refresh_friends,
             cb.on_toggle_friends_all,
             cb.on_add_friend,
@@ -135,7 +139,7 @@ pub fn render_dock(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .p_3()
+                .p(px(if density.is_compact { 10.0 } else { 12.0 }))
                 .child(body),
         )
 }
@@ -143,6 +147,7 @@ pub fn render_dock(
 fn render_room_pane(
     room: &RoomViewState,
     palette: Palette,
+    density: DensityMetrics,
     on_refresh: ActionCb,
     on_go_room: ActionCb,
 ) -> Div {
@@ -158,13 +163,14 @@ fn render_room_pane(
     } else {
         palette.text_muted
     };
+    let sub_fs = (density.fs_xs - 0.5).max(10.5);
 
     let header = div()
         .flex()
         .items_center()
         .justify_between()
         .gap_2()
-        .text_size(px(11.5))
+        .text_size(px(density.fs_sm))
         .child(
             div()
                 .flex()
@@ -195,22 +201,23 @@ fn render_room_pane(
             palette.text_secondary,
             palette.bg_hover,
             palette.border,
+            density,
             move |w, cx| on_refresh(w, cx),
         ));
 
     let list = if room.live_members.is_empty() {
         div()
-            .p_3()
-            .rounded(px(4.0))
+            .p(px(density.pad_card))
+            .rounded(px(density.radius))
             .border_1()
             .border_color(palette.border)
             .bg(palette.bg_card)
-            .text_size(px(11.5))
+            .text_size(px(density.fs_sm))
             .text_color(palette.text_muted)
-            .child("进入 LOL 自定义房间后会自动识别成员，也可前往均衡分组使用离线选人。")
+            .child("进入 LOL 自定义房间后会自动识别成员，也可前往房间分队使用离线选人。")
     } else {
         div()
-            .rounded(px(4.0))
+            .rounded(px(density.radius))
             .border_1()
             .border_color(palette.border)
             .bg(palette.bg_card)
@@ -218,13 +225,13 @@ fn render_room_pane(
             .children(room.live_members.iter().enumerate().map(|(i, m)| {
                 div()
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(if density.is_compact { 6.0 } else { 8.0 }))
                     .when(i > 0, |el| el.border_t_1().border_color(palette.border))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .text_size(px(11.5))
+                    .text_size(px(density.fs_sm))
                     .child(
                         div()
                             .min_w_0()
@@ -239,7 +246,12 @@ fn render_room_pane(
                                     .child(m.display_name.clone()),
                             )
                             .when(!m.is_roster_member, |el| {
-                                el.child(badge_pill("新", palette.amber_soft, palette.amber))
+                                el.child(badge_pill_sized(
+                                    "新",
+                                    palette.amber_soft,
+                                    palette.amber,
+                                    sub_fs,
+                                ))
                             }),
                     )
                     .child(
@@ -255,16 +267,17 @@ fn render_room_pane(
     div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(density.gap))
         .child(header)
         .child(list)
         .child(action_btn(
             "dock-go-room",
-            "前往 5v5 均衡分组",
+            "前往房间分队",
             palette.accent,
             palette.accent_fg,
             palette.accent_hover,
             palette.accent,
+            density,
             move |w, cx| on_go_room(w, cx),
         ))
 }
@@ -283,6 +296,7 @@ fn render_friends_pane(
     enrolling_puuids: &HashSet<String>,
     search_keyword: &str,
     palette: Palette,
+    density: DensityMetrics,
     on_refresh: ActionCb,
     on_toggle_show_all: ActionCb,
     on_add_friend: DockFriendCb,
@@ -317,13 +331,14 @@ fn render_friends_pane(
     } else {
         format!("{total_filtered} 人")
     };
+    let sub_fs = (density.fs_xs - 0.5).max(10.5);
 
     let header = div()
         .flex()
         .items_center()
         .justify_between()
         .gap_2()
-        .text_size(px(11.5))
+        .text_size(px(density.fs_sm))
         .child(
             div()
                 .flex()
@@ -348,6 +363,7 @@ fn render_friends_pane(
             palette.text_secondary,
             palette.bg_hover,
             palette.border,
+            density,
             move |w, cx| {
                 if !friends_loading {
                     on_refresh(w, cx);
@@ -355,11 +371,15 @@ fn render_friends_pane(
             },
         ));
 
-    let mut container = div().flex().flex_col().gap(px(8.0)).child(header);
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap(px(density.gap_sm))
+        .child(header);
     if let Some(err) = friends_error {
         container = container.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(density.fs_xs))
                 .text_color(palette.red)
                 .child(err.to_string()),
         );
@@ -376,18 +396,18 @@ fn render_friends_pane(
         };
         return container.child(
             div()
-                .p_3()
-                .rounded(px(4.0))
+                .p(px(density.pad_card))
+                .rounded(px(density.radius))
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.bg_card)
-                .text_size(px(11.5))
+                .text_size(px(density.fs_sm))
                 .text_color(palette.text_muted)
                 .child(tip),
         );
     }
 
-    let list = div().flex().flex_col().gap(px(6.0)).children(
+    let list = div().flex().flex_col().gap(px(density.gap_sm)).children(
         filtered.into_iter().take(limit).enumerate().map(|(fi, f)| {
             let in_roster = roster_puuids.contains(f.puuid.as_str());
             let is_enrolling = enrolling_puuids.contains(f.puuid.as_str());
@@ -402,8 +422,8 @@ fn render_friends_pane(
             div()
                 .id(("dock-friend-item", fi))
                 .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(4.0))
+                .py(px(if density.is_compact { 6.0 } else { 8.0 }))
+                .rounded(px(density.radius))
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.bg_card)
@@ -420,7 +440,7 @@ fn render_friends_pane(
                         .gap(px(1.0))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(density.fs_sm))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .truncate()
@@ -428,16 +448,17 @@ fn render_friends_pane(
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(sub_fs))
                                 .text_color(status_color)
                                 .child(f.availability_label()),
                         ),
                 )
                 .child(if in_roster {
-                    badge_pill("已在名单", palette.bg_elevated, palette.text_muted)
+                    badge_pill_sized("已在名单", palette.bg_elevated, palette.text_muted, sub_fs)
                         .into_any_element()
                 } else if is_enrolling {
-                    badge_pill("加入中...", palette.accent_soft, palette.accent).into_any_element()
+                    badge_pill_sized("加入中...", palette.accent_soft, palette.accent, sub_fs)
+                        .into_any_element()
                 } else if can_add_member {
                     action_btn(
                         ("dock-friend-add", fi),
@@ -446,11 +467,13 @@ fn render_friends_pane(
                         palette.accent,
                         palette.bg_hover,
                         palette.accent,
+                        density,
                         move |w, cx| on_add(friend_clone.clone(), w, cx),
                     )
                     .into_any_element()
                 } else {
-                    badge_pill("只读", palette.bg_elevated, palette.text_muted).into_any_element()
+                    badge_pill_sized("只读", palette.bg_elevated, palette.text_muted, sub_fs)
+                        .into_any_element()
                 })
         }),
     );
@@ -469,6 +492,7 @@ fn render_friends_pane(
             palette.text_secondary,
             palette.bg_hover,
             palette.border,
+            density,
             move |w, cx| on_toggle_show_all(w, cx),
         ));
     }

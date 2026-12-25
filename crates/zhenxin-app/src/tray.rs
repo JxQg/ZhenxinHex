@@ -110,7 +110,7 @@ fn decode_tray_icon() -> Result<Icon, String> {
 }
 
 /// 隐藏主窗口并从 Windows 任务栏移除图标，仅保留系统托盘。
-pub fn hide_window_to_tray(window: &gpui_kit::Window) {
+pub fn hide_window_to_tray(window: &gpui::Window) {
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -131,12 +131,14 @@ pub fn hide_window_to_tray(window: &gpui_kit::Window) {
 }
 
 /// 从系统托盘恢复显示主窗口并置于前台。
-pub fn restore_window_from_tray(window: &mut gpui_kit::Window) {
+pub fn restore_window_from_tray(window: &mut gpui::Window) {
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use winapi::shared::windef::HWND;
-        use winapi::um::winuser::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
+        use winapi::um::winuser::{
+            BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        };
 
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
             if let RawWindowHandle::Win32(win32) = handle.as_raw() {
@@ -146,6 +148,7 @@ pub fn restore_window_from_tray(window: &mut gpui_kit::Window) {
                     if IsIconic(hwnd) != 0 {
                         ShowWindow(hwnd, SW_RESTORE);
                     }
+                    BringWindowToTop(hwnd);
                     SetForegroundWindow(hwnd);
                 }
             }

@@ -112,6 +112,10 @@ pub struct PlayerStats {
     #[serde(default)]
     pub avg_heal_share: f64,
     pub avg_gold_share: f64,
+    #[serde(default)]
+    pub avg_cs_share: f64,
+    #[serde(default)]
+    pub damage_conversion_rate: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -138,6 +142,8 @@ pub struct IngestParticipant {
     pub game_name: String,
     pub tag_line: String,
     pub champion_id: i32,
+    #[serde(default)]
+    pub champ_level: i32,
     pub spell1_id: i32,
     pub spell2_id: i32,
     pub win: bool,
@@ -198,6 +204,8 @@ pub struct IngestResponse {
     pub received: usize,
     pub inserted: usize,
     pub skipped_existing: usize,
+    #[serde(default)]
+    pub updated_existing: usize,
     pub valid_custom: usize,
     pub recomputed: bool,
 }
@@ -296,6 +304,13 @@ pub struct PlayerMatchSummary {
     pub score_after: Option<i32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChampionCount {
+    pub champion_id: i32,
+    pub count: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerRecordResponse {
@@ -303,6 +318,8 @@ pub struct PlayerRecordResponse {
     pub entries: Vec<RatingEntry>,
     pub samples: Vec<StatsSample>,
     pub matches: Vec<PlayerMatchSummary>,
+    #[serde(default)]
+    pub champion_counts: Vec<ChampionCount>,
     pub total_matches: usize,
     pub page: usize,
     pub page_size: usize,

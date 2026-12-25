@@ -99,14 +99,77 @@ pub fn unbind(db: &Connection, puuid: &str) -> Result<()> {
     recompute_all(db)
 }
 
+fn is_augment_mode(game_mode: &str, queue_id: i32) -> bool {
+    game_mode.eq_ignore_ascii_case("KIWI")
+        || game_mode.eq_ignore_ascii_case("CHERRY")
+        || matches!(queue_id, 1700 | 3270)
+}
+
+fn has_any_augment(match_data: &MatchIngestPayload) -> bool {
+    match_data
+        .participants
+        .iter()
+        .any(|p| p.augments.iter().any(|&id| id > 0))
+}
+
+fn needs_detail_backfill(raw_json: &str, game_mode: &str, queue_id: i32) -> bool {
+    if !is_augment_mode(game_mode, queue_id) {
+        return false;
+    }
+    let Ok(existing) = serde_json::from_str::<MatchIngestPayload>(raw_json) else {
+        return false;
+    };
+    !has_any_augment(&existing)
+}
+
+fn merge_missing_detail_fields(
+    existing: &mut MatchIngestPayload,
+    incoming: &MatchIngestPayload,
+) -> bool {
+    let mut updated = false;
+    for target in &mut existing.participants {
+        let Some(src) = incoming
+            .participants
+            .iter()
+            .find(|p| p.participant_id == target.participant_id)
+        else {
+            continue;
+        };
+        if target.champ_level <= 0 && src.champ_level > 0 {
+            target.champ_level = src.champ_level;
+            updated = true;
+        }
+        for slot in 0..target.augments.len() {
+            if target.augments[slot] <= 0 && src.augments[slot] > 0 {
+                target.augments[slot] = src.augments[slot];
+                updated = true;
+            }
+        }
+    }
+    updated
+}
+
 pub fn known(db: &Connection, req: KnownIdsRequest) -> Result<KnownIdsResponse> {
-    let mut stmt =
-        db.prepare_cached("SELECT 1 FROM matches WHERE platform_id=?1 AND game_id=?2")?;
+    let mut stmt = db.prepare_cached(
+        "SELECT game_mode, queue_id,
+         CASE WHEN upper(game_mode) IN ('KIWI','CHERRY') OR queue_id IN (1700, 3270) THEN raw_detail_json ELSE '' END
+         FROM matches WHERE platform_id=?1 AND game_id=?2",
+    )?;
     let mut seen = HashSet::new();
     let mut known_game_ids = Vec::new();
     for id in req.game_ids {
-        if seen.insert(id) && stmt.exists(params![req.platform_id, id])? {
-            known_game_ids.push(id);
+        if !seen.insert(id) {
+            continue;
+        }
+        let existing: Option<(String, i32, String)> = stmt
+            .query_row(params![req.platform_id, id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        if let Some((game_mode, queue_id, raw_json)) = existing {
+            if !needs_detail_backfill(&raw_json, &game_mode, queue_id) {
+                known_game_ids.push(id);
+            }
         }
     }
     Ok(KnownIdsResponse { known_game_ids })
@@ -122,6 +185,12 @@ pub fn ingest(db: &Connection, req: IngestRequest) -> Result<IngestResponse> {
     let mut insert = db.prepare_cached("INSERT INTO matches(platform_id,game_id,game_creation_ms,game_duration,game_mode,game_type,
         queue_id,map_id,raw_detail_json,matched_roster_count,is_valid_custom,uploaded_by,created_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(platform_id,game_id) DO NOTHING")?;
+    let mut select_existing = db.prepare_cached(
+        "SELECT raw_detail_json FROM matches WHERE platform_id=?1 AND game_id=?2",
+    )?;
+    let mut update_raw = db.prepare_cached(
+        "UPDATE matches SET raw_detail_json=?1 WHERE platform_id=?2 AND game_id=?3",
+    )?;
     let mut participant = db.prepare_cached("INSERT INTO match_participants(platform_id,game_id,participant_id,puuid,resolved_player_id,
         team_id,champion_id,win,kills,deaths,assists,gold_earned,damage_to_champions) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?;
     for g in req.matches {
@@ -143,7 +212,26 @@ pub fn ingest(db: &Connection, req: IngestRequest) -> Result<IngestResponse> {
             now()
         ])? == 0
         {
-            result.skipped_existing += 1;
+            let mut backfilled = false;
+            if let Some(raw_json) = select_existing
+                .query_row(params![g.platform_id, g.game_id], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                if let Ok(mut existing) = serde_json::from_str::<MatchIngestPayload>(&raw_json) {
+                    if merge_missing_detail_fields(&mut existing, &g) {
+                        update_raw.execute(params![
+                            serde_json::to_string(&existing)?,
+                            g.platform_id,
+                            g.game_id
+                        ])?;
+                        result.updated_existing += 1;
+                        backfilled = true;
+                    }
+                }
+            }
+            if !backfilled {
+                result.skipped_existing += 1;
+            }
             continue;
         }
         for p in &g.participants {
@@ -303,7 +391,7 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
     let recent = rows(db, "SELECT m.raw_detail_json,t.participant_id FROM match_rating_deltas d JOIN matches m USING(platform_id,game_id)
         JOIN match_participants t ON t.platform_id=m.platform_id AND t.game_id=m.game_id AND t.resolved_player_id=d.player_id
         WHERE d.player_id=?1 AND (?2 IS NULL OR t.champion_id=?2) ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC LIMIT CASE WHEN ?2 IS NULL THEN 100 ELSE -1 END",
-        params![player.id,query.champion_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+        params![player.id, query.champion_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
         .into_iter().map(|(json, pid)| Ok((serde_json::from_str::<MatchIngestPayload>(&json)?, pid))).collect::<Result<Vec<_>>>()?;
     let mut samples = Vec::new();
     for limit in [0, 100, 50, 20] {
@@ -324,11 +412,23 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         };
         samples.push(StatsSample { limit, stats });
     }
+    let champion_counts = rows(
+        db,
+        "SELECT champion_id, count(*) AS cnt FROM (SELECT DISTINCT platform_id, game_id, champion_id FROM match_participants WHERE resolved_player_id=?1 AND champion_id>0) GROUP BY champion_id ORDER BY cnt DESC, champion_id ASC",
+        [player.id.as_str()],
+        |r| {
+            Ok(ChampionCount {
+                champion_id: r.get(0)?,
+                count: read_count(r, 1)?,
+            })
+        },
+    )?;
     Ok(PlayerRecordResponse {
         player,
         entries,
         samples,
         matches,
+        champion_counts,
         total_matches,
         page,
         page_size,

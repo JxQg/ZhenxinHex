@@ -82,6 +82,7 @@ struct Totals {
     damage_taken: f64,
     heal: f64,
     gold: f64,
+    cs: f64,
 }
 
 impl Totals {
@@ -101,6 +102,16 @@ impl Totals {
             p.gold_earned.max(0) as f64 / self.gold.max(1.0),
         ]
     }
+
+    fn cs_share(&self, p: &IngestParticipant) -> f64 {
+        if self.cs <= 0.0 {
+            0.0
+        } else {
+            let my_cs =
+                p.total_minions_killed.max(0) as f64 + p.neutral_minions_killed.max(0) as f64;
+            (my_cs / self.cs).clamp(0.0, 1.0)
+        }
+    }
 }
 
 fn totals(game: &MatchIngestPayload, team: i32) -> Totals {
@@ -111,6 +122,7 @@ fn totals(game: &MatchIngestPayload, team: i32) -> Totals {
         t.damage_taken += p.total_damage_taken.max(0) as f64;
         t.heal += p.total_heal.max(0) as f64;
         t.gold += p.gold_earned.max(0) as f64;
+        t.cs += p.total_minions_killed.max(0) as f64 + p.neutral_minions_killed.max(0) as f64;
     }
     t
 }
@@ -119,8 +131,11 @@ pub fn aggregate_stats<'a>(
     games: impl IntoIterator<Item = (&'a MatchIngestPayload, &'a IngestParticipant)>,
 ) -> PlayerStats {
     let mut s = PlayerStats::default();
+    let mut total_damage = 0.0_f64;
+    let mut total_gold = 0.0_f64;
     for (game, p) in games {
-        let [_, kp, damage, damage_taken, heal, gold] = totals(game, p.team_id).metrics(p);
+        let t = totals(game, p.team_id);
+        let [_, kp, damage, damage_taken, heal, gold] = t.metrics(p);
         s.games_count += 1;
         s.wins += usize::from(p.win);
         s.kills += i64::from(p.kills);
@@ -131,6 +146,9 @@ pub fn aggregate_stats<'a>(
         s.avg_damage_taken_share += damage_taken;
         s.avg_heal_share += heal;
         s.avg_gold_share += gold;
+        s.avg_cs_share += t.cs_share(p);
+        total_damage += p.total_damage_to_champions.max(0) as f64;
+        total_gold += p.gold_earned.max(0) as f64;
     }
     let n = s.games_count.max(1) as f64;
     s.losses = s.games_count - s.wins;
@@ -144,6 +162,12 @@ pub fn aggregate_stats<'a>(
     s.avg_damage_taken_share /= n;
     s.avg_heal_share /= n;
     s.avg_gold_share /= n;
+    s.avg_cs_share /= n;
+    s.damage_conversion_rate = if total_gold > 0.0 {
+        total_damage / total_gold
+    } else {
+        0.0
+    };
     s
 }
 
@@ -560,6 +584,37 @@ mod tests {
         assert_eq!(stats.avg_damage_taken_share, 0.0);
         assert_eq!(stats.avg_heal_share, 0.0);
         assert_eq!(stats.avg_gold_share, 1.0);
+        assert_eq!(stats.avg_cs_share, 0.0);
+        assert_eq!(stats.damage_conversion_rate, 0.0);
+    }
+
+    #[test]
+    fn aggregates_damage_conversion_and_cs_share() {
+        let game = MatchIngestPayload {
+            participants: vec![
+                IngestParticipant {
+                    team_id: 100,
+                    gold_earned: 10_000,
+                    total_damage_to_champions: 18_000,
+                    total_minions_killed: 50,
+                    neutral_minions_killed: 10,
+                    ..Default::default()
+                },
+                IngestParticipant {
+                    team_id: 100,
+                    gold_earned: 10_000,
+                    total_damage_to_champions: 12_000,
+                    total_minions_killed: 40,
+                    neutral_minions_killed: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let stats = aggregate_stats([(&game, &game.participants[0])]);
+        assert!((stats.damage_conversion_rate - 1.8).abs() < 1e-9);
+        assert!((stats.avg_cs_share - 0.6).abs() < 1e-9);
+        assert!((stats.avg_gold_share - 0.5).abs() < 1e-9);
     }
 
     #[test]

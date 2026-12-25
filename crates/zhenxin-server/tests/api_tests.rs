@@ -310,3 +310,126 @@ async fn invalid_config_and_duplicate_account_roll_back() {
     call(&app, "DELETE", &path, "admin", Value::Null, 204).await;
     assert_eq!(read(&app, "/api/roster").await["players"], json!([]));
 }
+
+#[tokio::test]
+async fn backfills_missing_augments_and_returns_unfiltered_champion_counts() {
+    let (_tmp, app) = setup();
+    let mut req = account(1);
+    req["displayName"] = json!("P1");
+    let player = call(&app, "POST", "/api/roster/players", "admin", req, 200).await;
+    let id = player["id"].as_str().unwrap().to_string();
+    let accounts = format!("/api/roster/players/{id}/accounts");
+    let mut alias = account(1);
+    alias["puuid"] = json!("alt");
+    alias["isPrimary"] = json!(true);
+    call(&app, "POST", &accounts, "admin", alias, 200).await;
+
+    // 1. 先入库一场缺失海克斯（即使已有英雄等级）的旧 KIWI 对局，以及两场不同英雄的对局
+    let mut old_kiwi = game(100, 1);
+    old_kiwi.game_mode = "KIWI".into();
+    old_kiwi.queue_id = 3270;
+    old_kiwi.map_id = 12;
+    old_kiwi.participants[0].champion_id = 103;
+    old_kiwi.participants[0].champ_level = 17;
+    old_kiwi.participants[0].gold_earned = 10_000;
+    old_kiwi.participants[0].total_damage_to_champions = 20_000;
+    old_kiwi.participants[0].total_minions_killed = 60;
+    old_kiwi.participants[1].total_minions_killed = 40;
+
+    let mut m2 = game(101, 1);
+    m2.participants[0].champion_id = 103;
+    m2.participants[0].champ_level = 16;
+
+    let mut m3 = game(102, 1);
+    m3.participants[0].champion_id = 222;
+    m3.participants[0].champ_level = 15;
+
+    let first = call(
+        &app,
+        "POST",
+        "/api/matches/ingest",
+        "member",
+        json!({ "matches": [old_kiwi.clone(), m2, m3] }),
+        200,
+    )
+    .await;
+    assert_eq!(first["inserted"], 3);
+
+    // 2. known-ids 应识别出旧 KIWI 对局需回填，其它对局为已知
+    let known = call(
+        &app,
+        "POST",
+        "/api/matches/known-ids",
+        "member",
+        json!({ "platformId": "CN", "gameIds": [100, 101, 102] }),
+        200,
+    )
+    .await;
+    assert_eq!(known["knownGameIds"], json!([101, 102]));
+
+    // 3. 重新上报含真实海克斯的 KIWI 对局，应安全回填 raw_detail_json 且不重复插行
+    let mut fresh_kiwi = old_kiwi.clone();
+    fresh_kiwi.participants[0].champ_level = 18;
+    fresh_kiwi.participants[0].augments = [1205, 1141, 1002, 0, 0, 0];
+    let backfill = call(
+        &app,
+        "POST",
+        "/api/matches/ingest",
+        "member",
+        json!({ "matches": [fresh_kiwi] }),
+        200,
+    )
+    .await;
+    assert_eq!(backfill["inserted"], 0);
+    assert_eq!(backfill["updatedExisting"], 1);
+    assert_eq!(backfill["skippedExisting"], 0);
+
+    let detail = read(&app, "/api/matches/CN/100").await;
+    assert_eq!(detail["matchData"]["participants"][0]["champLevel"], 17);
+    assert_eq!(
+        detail["matchData"]["participants"][0]["augments"],
+        json!([1205, 1141, 1002, 0, 0, 0])
+    );
+
+    // 4. 按槽位回填后续补充的海克斯，且已知判定不再反复重拉
+    let mut extra_slot = old_kiwi;
+    extra_slot.participants[0].augments = [1205, 1141, 1002, 2046, 0, 0];
+    let backfill_extra = call(
+        &app,
+        "POST",
+        "/api/matches/ingest",
+        "member",
+        json!({ "matches": [extra_slot] }),
+        200,
+    )
+    .await;
+    assert_eq!(backfill_extra["updatedExisting"], 1);
+    let detail2 = read(&app, "/api/matches/CN/100").await;
+    assert_eq!(
+        detail2["matchData"]["participants"][0]["augments"],
+        json!([1205, 1141, 1002, 2046, 0, 0])
+    );
+
+    // 5. 回填完成后，known-ids 应将该局判为已知，防止重复拉取
+    let known_after = call(
+        &app,
+        "POST",
+        "/api/matches/known-ids",
+        "member",
+        json!({ "platformId": "CN", "gameIds": [100, 101, 102] }),
+        200,
+    )
+    .await;
+    assert_eq!(known_after["knownGameIds"], json!([100, 101, 102]));
+
+    // 5. 即使按单个英雄筛选，championCounts 仍应返回全量英雄使用次数（按次数降序）
+    let filtered = read(&app, &format!("/api/players/{id}/record?champion_id=222")).await;
+    assert_eq!(filtered["totalMatches"], 1);
+    assert_eq!(
+        filtered["championCounts"],
+        json!([
+            { "championId": 103, "count": 2 },
+            { "championId": 222, "count": 1 }
+        ])
+    );
+}

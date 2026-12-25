@@ -1,7 +1,7 @@
 //! ZhenxinHex 桌面客户端核心状态定义。
 //!
 //! 集中管理导航视图、服务端连接与权限角色、LCU 状态、同步进度、战绩详情、
-//! 名单排行榜及房间均衡分组所需的内存状态，由后台 Tokio 线程通过通道单向更新。
+//! 排行榜及房间分队所需的内存状态，由后台 Tokio 线程通过通道单向更新。
 
 use std::collections::{HashMap, HashSet};
 use zhenxin_core::{
@@ -24,8 +24,8 @@ impl NavTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Record => "战绩",
-            Self::Roster => "名单榜",
-            Self::Room => "均衡分组",
+            Self::Roster => "排行榜",
+            Self::Room => "房间分队",
             Self::Admin => "管理",
             Self::Settings => "设置",
         }
@@ -306,6 +306,7 @@ pub struct RecordViewState {
     pub page_size: usize,
     pub selected_match: Option<MatchDetailResponse>,
     pub detail_req_id: u64,
+    pub detail_anim_seq: u64,
     pub detail_target: Option<(String, i64)>,
     pub detail_dirty: bool,
     pub detail_feedback: Option<(bool, String)>,
@@ -330,6 +331,7 @@ impl Default for RecordViewState {
             page_size: 15,
             selected_match: None,
             detail_req_id: 0,
+            detail_anim_seq: 0,
             detail_target: None,
             detail_dirty: false,
             detail_feedback: None,
@@ -350,7 +352,7 @@ pub enum RoomMode {
     Offline,
 }
 
-/// 房间识别与均衡分组状态。
+/// 房间识别与房间分队状态。
 #[derive(Clone, Debug, Default)]
 pub struct RoomViewState {
     pub mode: RoomMode,

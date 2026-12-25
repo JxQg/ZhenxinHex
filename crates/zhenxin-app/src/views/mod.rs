@@ -7,8 +7,8 @@ pub mod room;
 pub mod roster;
 pub mod settings;
 
-use crate::theme::Palette;
-use gpui_kit::{
+use crate::theme::{DensityMetrics, Palette};
+use gpui::{
     div, img, px, relative, App, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
     ParentElement as _, RenderImage, Stateful, StatefulInteractiveElement as _, Styled as _,
     Window,
@@ -32,20 +32,20 @@ pub type StrI32Cb = Rc<dyn Fn(String, i32, &mut Window, &mut App)>;
 pub type StrPairCb = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 pub type UsizeCb = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
-/// 统一的卡片容器样式。
-pub fn card(palette: Palette) -> Div {
+/// 统一的卡片容器样式（随展示密度调整圆角与内边距）。
+pub fn card(palette: Palette, density: DensityMetrics) -> Div {
     div()
         .bg(palette.bg_card)
         .border_1()
         .border_color(palette.border)
-        .rounded(px(4.0))
-        .p(px(14.0))
+        .rounded(px(density.radius_lg))
+        .p(px(density.pad_card))
 }
 
 /// 统一的分区小标题。
-pub fn section_title(title: impl Into<String>, palette: Palette) -> Div {
+pub fn section_title(title: impl Into<String>, palette: Palette, density: DensityMetrics) -> Div {
     div()
-        .text_size(px(13.0))
+        .text_size(px(density.fs_title))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.text_primary)
         .child(title.into())
@@ -62,7 +62,8 @@ pub fn decode_png_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
 }
 
-/// 统一的紧凑操作按钮（避免依赖外部变体扩展细节）。
+/// 统一的操作按钮（自动响应舒适/紧凑密度与当前按钮主题色）。
+#[allow(clippy::too_many_arguments)]
 pub fn action_btn(
     id: impl Into<ElementId>,
     label: impl Into<String>,
@@ -70,17 +71,18 @@ pub fn action_btn(
     fg: Hsla,
     hover_bg: Hsla,
     border_color: Hsla,
+    density: DensityMetrics,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .px_3()
-        .py(px(5.0))
-        .rounded(px(4.0))
+        .px(px(density.btn_px))
+        .py(px(density.btn_py))
+        .rounded(px(density.radius))
         .bg(bg)
         .border_1()
         .border_color(border_color)
-        .text_size(px(12.0))
+        .text_size(px(density.fs_sm))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
@@ -124,7 +126,7 @@ pub fn asset_icon_slot(
 }
 
 /// 渲染横向五维表现对比条（KDA、参团率、伤害占比、承伤占比、治疗占比）。
-pub fn five_dim_bars(stats: &PlayerStats, palette: Palette) -> Div {
+pub fn five_dim_bars(stats: &PlayerStats, palette: Palette, density: DensityMetrics) -> Div {
     let rows = [
         (
             "KDA",
@@ -158,13 +160,17 @@ pub fn five_dim_bars(stats: &PlayerStats, palette: Palette) -> Div {
         ),
     ];
 
+    let bar_h = if density.is_compact { 5.5 } else { 7.0 };
+    let label_w = if density.is_compact { 50.0 } else { 58.0 };
+    let val_w = if density.is_compact { 44.0 } else { 50.0 };
+
     div()
         .flex()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(if density.is_compact { 4.0 } else { 6.0 }))
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(density.fs_xs))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_muted)
                 .child("五维表现均值"),
@@ -179,10 +185,10 @@ pub fn five_dim_bars(stats: &PlayerStats, palette: Palette) -> Div {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(11.0))
+                .text_size(px(density.fs_xs))
                 .child(
                     div()
-                        .w(px(50.0))
+                        .w(px(label_w))
                         .flex_shrink_0()
                         .text_color(palette.text_secondary)
                         .child(label),
@@ -190,8 +196,8 @@ pub fn five_dim_bars(stats: &PlayerStats, palette: Palette) -> Div {
                 .child(
                     div()
                         .flex_1()
-                        .h(px(6.0))
-                        .rounded(px(2.0))
+                        .h(px(bar_h))
+                        .rounded(px(3.0))
                         .bg(palette.bg_elevated)
                         .border_1()
                         .border_color(palette.border)
@@ -200,7 +206,7 @@ pub fn five_dim_bars(stats: &PlayerStats, palette: Palette) -> Div {
                 )
                 .child(
                     div()
-                        .w(px(44.0))
+                        .w(px(val_w))
                         .flex_shrink_0()
                         .flex()
                         .justify_end()

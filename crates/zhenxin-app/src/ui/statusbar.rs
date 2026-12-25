@@ -1,22 +1,19 @@
-//! 26px Windows 自定义底部状态栏组件。
+//! Windows 自定义底部状态栏组件。
 //!
-//! 复用 `gpui_kit::component::status_bar::StatusBar`，分三区展示：
+//! 复用 `gpui::component::status_bar::StatusBar`，分三区展示：
 //! 左侧 LCU 连接状态与游戏阶段；中间同步进度或最近同步时间；
 //! 右侧自建服务端状态、角色徽章（Member/Admin）与快捷操作按钮。
 
 use crate::state::{LcuStatus, ServerStatus, SyncStatus};
-use crate::theme::Palette;
+use crate::theme::{DensityMetrics, Palette};
 use chrono::{DateTime, Local};
-use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::{Icon, IconName};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
+use gpui::component::status_bar::StatusBar;
+use gpui::component::{Icon, IconName};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
     div, px, App, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
-
-/// 底部状态栏高度（px）。
-pub const STATUS_BAR_HEIGHT: f32 = 26.0;
 
 /// 格式化 Unix 秒时间戳为 `HH:mm:ss` 本地时间。
 pub fn format_clock(ts: i64) -> String {
@@ -25,7 +22,7 @@ pub fn format_clock(ts: i64) -> String {
         .unwrap_or_else(|| "--:--:--".to_string())
 }
 
-/// 渲染 26px 自定义底部状态栏。
+/// 渲染自定义底部状态栏（舒适 30px / 紧凑 26px）。
 #[allow(clippy::too_many_arguments)]
 pub fn render_statusbar(
     lcu: &LcuStatus,
@@ -33,6 +30,7 @@ pub fn render_statusbar(
     admin_verified: bool,
     sync: &SyncStatus,
     palette: Palette,
+    density: DensityMetrics,
     on_sync_self: impl Fn(&mut Window, &mut App) + 'static,
     on_refresh_roster: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -90,13 +88,15 @@ pub fn render_statusbar(
         None
     };
 
+    let fs = (density.fs_xs - 0.5).max(10.5);
+
     StatusBar::new()
-        .h(px(STATUS_BAR_HEIGHT))
+        .h(px(density.statusbar_h))
         .px_3()
         .bg(palette.bg_chrome)
         .border_t_1()
         .border_color(palette.border)
-        .text_size(px(11.0))
+        .text_size(px(fs))
         .left(
             div()
                 .flex()
@@ -130,7 +130,7 @@ pub fn render_statusbar(
                             .py(px(1.0))
                             .rounded(px(4.0))
                             .bg(role_bg)
-                            .text_size(px(10.5))
+                            .text_size(px((fs - 0.5).max(10.0)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(role_fg)
                             .child(label),

@@ -2,13 +2,14 @@
 
 //! ZhenxinHex 桌面客户端主入口与 GPUI 根视图壳层。
 //!
-//! 布局结构：44px 融合标题导航栏 + 可折叠 184px 左侧花名册速切栏 + 可滚动主舞台 + 可折叠 282px 右侧多态联动抽屉 + 26px 底部状态栏。
+//! 布局结构：融合标题导航栏 + 可折叠左侧服务器玩家列表 + 可滚动主舞台 + 可折叠右侧多态联动抽屉 + 底部状态栏。
 //! 同时集成 Windows 系统托盘（`tray-icon`）、本地配置与离线名单缓存持久化、
-//! 后台 Tokio 通道事件轮询以及 `zhenxin-core` 均衡分组引擎。
+//! 后台 Tokio 通道事件轮询以及 `zhenxin-core` 房间分队引擎。
 
 mod api;
 mod config;
 mod runtime;
+mod single_instance;
 mod state;
 mod theme;
 mod tray;
@@ -16,21 +17,23 @@ mod ui;
 mod views;
 
 use config::{
-    asset_cache_stats, clear_asset_cache, load_config, load_roster_cache, save_config, AppConfig,
-    DEFAULT_DOCK_WIDTH, DEFAULT_RAIL_WIDTH, MAX_DOCK_WIDTH, MAX_RAIL_WIDTH, MIN_DOCK_WIDTH,
-    MIN_MAIN_STAGE_WIDTH, MIN_RAIL_WIDTH,
+    asset_cache_stats, clear_asset_cache, load_config, load_roster_cache, save_config,
+    AccentPreset, AppConfig, ThemePreference, UiDensity, DEFAULT_DOCK_WIDTH, DEFAULT_RAIL_WIDTH,
+    MAX_DOCK_WIDTH, MAX_RAIL_WIDTH, MIN_DOCK_WIDTH, MIN_MAIN_STAGE_WIDTH, MIN_RAIL_WIDTH,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::TitleBar;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
-    canvas, div, px, size, App, AppContext as _, Bounds, ClipboardItem, Context, DispatchPhase,
-    Entity, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Render, RenderImage, Styled as _, Subscription, TaskExt as _,
+use gpui::component::input::{InputEvent, InputState};
+use gpui::component::scroll::ScrollableElement as _;
+use gpui::component::TitleBar;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    canvas, div, ease_out_quint, px, size, Animation, AnimationExt as _, App, AppContext as _,
+    Bounds, ClipboardItem, Context, DispatchPhase, Entity, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Render, RenderImage, StatefulInteractiveElement as _, Styled as _, Subscription, TaskExt as _,
     Window, WindowBounds, WindowOptions,
 };
 use runtime::RuntimeHandle;
+use single_instance::{AcquireResult, SingleInstanceGuard};
 use state::{
     sanitize_riot_query, AdminAuthStatus, AppCommand, AppEvent, DockTab, FeedbackScope,
     FriendSnapshot, LcuStatus, LookupState, LookupTarget, NavTab, ParticipantAddTarget,
@@ -44,7 +47,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tray::{AppTray, TrayAction};
 use ui::{dock, sidebar, statusbar, titlebar};
-use views::{admin, decode_png_render_image, record, room, roster, settings};
+use views::{admin, decode_png_render_image, match_detail, record, room, roster, settings};
 use zhenxin_core::{balance_teams, BalanceMember, MatchDetailResponse, ScoringConfig, DEFAULT_MU};
 use zhenxin_lcu::{normalize_augment_mode, GameAssetCatalog};
 
@@ -92,6 +95,7 @@ struct ZhenxinApp {
     icon_gen: u64,
     enrolling_puuids: HashSet<String>,
     runtime: RuntimeHandle,
+    single_instance: Arc<SingleInstanceGuard>,
     tray: Option<AppTray>,
     app_icon: Option<Arc<RenderImage>>,
     allow_close: Rc<Cell<bool>>,
@@ -140,8 +144,14 @@ struct ZhenxinApp {
 }
 
 impl ZhenxinApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        window: &mut Window,
+        single_instance: Arc<SingleInstanceGuard>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let cfg = load_config();
+        let init_dark = cfg.theme.resolve_dark(window.appearance());
+        theme::apply_theme(init_dark, cfg.accent, cfg.density, cx);
         let cached_roster = load_roster_cache(&cfg.server_url);
         let mut roster_state = RosterState::default();
         if let Some(resp) = cached_roster {
@@ -273,6 +283,13 @@ impl ZhenxinApp {
                 cx.notify();
             }
         });
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.cfg.theme == ThemePreference::System {
+                let is_dark = this.cfg.theme.resolve_dark(window.appearance());
+                theme::apply_theme(is_dark, this.cfg.accent, this.cfg.density, cx);
+                cx.notify();
+            }
+        });
 
         let app_icon = decode_png_render_image(APP_ICON_PNG);
         let runtime = RuntimeHandle::start(cfg.clone());
@@ -289,6 +306,7 @@ impl ZhenxinApp {
             icon_gen: 0,
             enrolling_puuids: HashSet::new(),
             runtime,
+            single_instance,
             tray,
             app_icon,
             allow_close,
@@ -338,6 +356,7 @@ impl ZhenxinApp {
                 roster_query_sub,
                 admin_query_sub,
                 activation_sub,
+                appearance_sub,
             ],
         };
         app.start_event_pump(window, cx);
@@ -362,6 +381,10 @@ impl ZhenxinApp {
                     .unwrap_or_default();
                 for action in tray_actions {
                     app.handle_tray_action(action, window, cx);
+                    changed = true;
+                }
+                if app.single_instance.poll_wake_signal() {
+                    tray::restore_window_from_tray(window);
                     changed = true;
                 }
                 if let Some(expires_at) = app.record.error_expires_at {
@@ -454,6 +477,13 @@ impl ZhenxinApp {
                 self.sync = status;
                 if finished_with_new {
                     self.reconcile_default_record_player(true);
+                    if let Some((plat, gid)) = self.record.detail_target.clone() {
+                        if self.record.loading_detail {
+                            self.record.detail_dirty = true;
+                        } else {
+                            self.trigger_match_detail_reload(plat, gid);
+                        }
+                    }
                 }
                 self.update_tray_tooltip();
             }
@@ -534,6 +564,11 @@ impl ZhenxinApp {
                         for e in &resp.entries {
                             if e.champion_id > 0 {
                                 keys.push(format!("champ:{}", e.champion_id));
+                            }
+                        }
+                        for c in &resp.champion_counts {
+                            if c.champion_id > 0 {
+                                keys.push(format!("champ:{}", c.champion_id));
                             }
                         }
                         self.record.selected_player_id = Some(resp.player.id.clone());
@@ -1142,6 +1177,11 @@ impl ZhenxinApp {
                     push_if_resolvable(format!("champ:{}", e.champion_id));
                 }
             }
+            for c in &rec.champion_counts {
+                if c.champion_id > 0 {
+                    push_if_resolvable(format!("champ:{}", c.champion_id));
+                }
+            }
         }
         if let Some(detail) = &self.record.selected_match {
             for key in collect_match_icon_keys(detail) {
@@ -1274,7 +1314,7 @@ impl ZhenxinApp {
         match balance_teams(&balance_members, &self.room.constraints) {
             Ok(plans) => {
                 self.room.error = None;
-                self.room.notice = Some(format!("已生成 {} 套均衡分组方案。", plans.len()));
+                self.room.notice = Some(format!("已生成 {} 套房间分队方案。", plans.len()));
                 self.room.plans = plans;
                 self.room.current_plan_idx = 0;
             }
@@ -1296,7 +1336,7 @@ impl ZhenxinApp {
             );
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.room.error = None;
-            self.room.notice = Some("已复制当前分组方案到剪贴板。".to_string());
+            self.room.notice = Some("已复制当前分队方案到剪贴板。".to_string());
         }
     }
 
@@ -1412,11 +1452,59 @@ impl ZhenxinApp {
         }
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.cfg.theme = self.cfg.theme.toggled();
-        theme::apply_theme(self.cfg.theme, cx);
+    fn close_match_detail(&mut self) {
+        self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1).max(1);
+        self.record.detail_target = None;
+        self.record.selected_match = None;
+        self.record.detail_dirty = false;
+        self.record.detail_feedback = None;
+        self.record.detail_error = None;
+        self.record.loading_detail = false;
+    }
+
+    fn cycle_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let next = self.cfg.theme.cycled();
+        self.set_theme_preference(next, window, cx);
+    }
+
+    fn set_theme_preference(
+        &mut self,
+        pref: ThemePreference,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cfg.theme == pref {
+            return;
+        }
+        self.cfg.theme = pref;
+        let is_dark = self.cfg.theme.resolve_dark(window.appearance());
+        theme::apply_theme(is_dark, self.cfg.accent, self.cfg.density, cx);
         if let Err(err) = save_config(&self.cfg) {
             self.settings_notice = Some(format!("保存主题偏好失败: {err}"));
+        }
+    }
+
+    fn set_accent_preset(&mut self, preset: AccentPreset, window: &Window, cx: &mut Context<Self>) {
+        if self.cfg.accent == preset {
+            return;
+        }
+        self.cfg.accent = preset;
+        let is_dark = self.cfg.theme.resolve_dark(window.appearance());
+        theme::apply_theme(is_dark, self.cfg.accent, self.cfg.density, cx);
+        if let Err(err) = save_config(&self.cfg) {
+            self.settings_notice = Some(format!("保存主题色偏好失败: {err}"));
+        }
+    }
+
+    fn set_density(&mut self, density: UiDensity, window: &Window, cx: &mut Context<Self>) {
+        if self.cfg.density == density {
+            return;
+        }
+        self.cfg.density = density;
+        let is_dark = self.cfg.theme.resolve_dark(window.appearance());
+        theme::apply_theme(is_dark, self.cfg.accent, self.cfg.density, cx);
+        if let Err(err) = save_config(&self.cfg) {
+            self.settings_notice = Some(format!("保存展示密度偏好失败: {err}"));
         }
     }
 
@@ -1885,8 +1973,9 @@ impl ZhenxinApp {
 
 impl Render for ZhenxinApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = theme::Palette::for_pref(self.cfg.theme);
-        let is_dark = self.cfg.theme.is_dark();
+        let is_dark = self.cfg.theme.resolve_dark(window.appearance());
+        let palette = theme::Palette::for_mode(is_dark, self.cfg.accent);
+        let density = theme::DensityMetrics::for_density(self.cfg.density);
         let admin_verified = self.admin_auth.verified;
         if !admin_verified && self.active_tab == NavTab::Admin {
             self.active_tab = NavTab::Record;
@@ -1894,6 +1983,7 @@ impl Render for ZhenxinApp {
         let is_admin = admin_verified;
         let can_add_member = self.server.connected && self.server.role.is_some();
         let viewport_w = f32::from(window.viewport_size().width);
+        let viewport_h = f32::from(window.viewport_size().height);
         let layout = self.current_sidebar_layout(viewport_w);
         let (rail_width, dock_width) = (layout.rail_width, layout.dock_width);
         let entity = cx.entity();
@@ -1907,15 +1997,19 @@ impl Render for ZhenxinApp {
             self.active_tab,
             self.room.in_custom_lobby,
             admin_verified,
-            &self.search_input,
             self.rail_open,
             self.dock_open,
             palette,
+            density,
+            self.cfg.theme,
             is_dark,
             self.roster.from_offline_cache,
             move |tab, _w, cx| {
                 e_nav.update(cx, |this, cx| {
                     this.active_tab = tab;
+                    if tab != NavTab::Record {
+                        this.close_match_detail();
+                    }
                     if tab == NavTab::Room && this.room.mode == RoomMode::Live {
                         this.request_resolve_live_lobby();
                     } else if tab == NavTab::Roster
@@ -1952,9 +2046,9 @@ impl Render for ZhenxinApp {
                     cx.notify();
                 });
             },
-            move |_w, cx| {
+            move |w, cx| {
                 e_theme.update(cx, |this, cx| {
-                    this.toggle_theme(cx);
+                    this.cycle_theme(w, cx);
                     cx.notify();
                 });
             },
@@ -1970,10 +2064,12 @@ impl Render for ZhenxinApp {
             self.lcu.summoner.as_ref(),
             self.record.selected_player_id.as_deref(),
             matches!(self.active_tab, NavTab::Record | NavTab::Roster),
+            &self.search_input,
             &self.search_keyword,
             can_add_member,
             &self.enrolling_puuids,
             palette,
+            density,
             move |pid, _w, cx| {
                 e_rail_sel.update(cx, |this, cx| {
                     this.user_picked_player = true;
@@ -2025,6 +2121,7 @@ impl Render for ZhenxinApp {
             &self.enrolling_puuids,
             &self.search_keyword,
             palette,
+            density,
             dock::DockCallbacks {
                 on_select_tab: Rc::new(move |tab, _w, cx| {
                     e_d_tab.update(cx, |this, cx| {
@@ -2089,6 +2186,7 @@ impl Render for ZhenxinApp {
             admin_verified,
             &self.sync,
             palette,
+            density,
             move |_w, cx| {
                 e_sb_sync.update(cx, |this, cx| {
                     this.runtime.send(AppCommand::SyncSelfMatches);
@@ -2111,10 +2209,6 @@ impl Render for ZhenxinApp {
                 let e3 = entity.clone();
                 let e4 = entity.clone();
                 let e5 = entity.clone();
-                let e6 = entity.clone();
-                let e7 = entity.clone();
-                let e8 = entity.clone();
-                let e9 = entity.clone();
                 let e10 = entity.clone();
                 record::render_record_view(
                     &self.record,
@@ -2122,10 +2216,10 @@ impl Render for ZhenxinApp {
                     &self.asset_catalog,
                     &self.roster.players,
                     self.lcu.summoner.as_ref(),
-                    is_admin,
                     can_add_member,
                     &self.enrolling_puuids,
                     palette,
+                    density,
                     record::RecordCallbacks {
                         on_select_sample: Rc::new(move |limit, _w, cx| {
                             e1.update(cx, |this, cx| {
@@ -2155,19 +2249,15 @@ impl Render for ZhenxinApp {
                                 let same_target = this.record.detail_target.as_ref()
                                     == Some(&(plat.clone(), gid));
                                 if same_target && !this.record.loading_detail {
-                                    this.record.detail_req_id =
-                                        this.record.detail_req_id.wrapping_add(1).max(1);
-                                    this.record.detail_target = None;
-                                    this.record.selected_match = None;
-                                    this.record.detail_dirty = false;
-                                    this.record.detail_feedback = None;
-                                    this.record.detail_error = None;
+                                    this.close_match_detail();
                                     cx.notify();
                                     return;
                                 }
                                 if !same_target {
                                     this.record.selected_match = None;
                                     this.record.detail_feedback = None;
+                                    this.record.detail_anim_seq =
+                                        this.record.detail_anim_seq.wrapping_add(1).max(1);
                                 }
                                 this.record.detail_error = None;
                                 this.trigger_match_detail_reload(plat, gid);
@@ -2183,52 +2273,6 @@ impl Render for ZhenxinApp {
                         on_add_self: Rc::new(move |_w, cx| {
                             e10.update(cx, |this, cx| {
                                 this.add_current_lcu_to_roster(FeedbackScope::Global);
-                                cx.notify();
-                            });
-                        }),
-                        on_close_detail: Rc::new(move |_w, cx| {
-                            e6.update(cx, |this, cx| {
-                                this.record.detail_req_id =
-                                    this.record.detail_req_id.wrapping_add(1).max(1);
-                                this.record.detail_target = None;
-                                this.record.selected_match = None;
-                                this.record.detail_dirty = false;
-                                this.record.detail_feedback = None;
-                                this.record.detail_error = None;
-                                this.record.loading_detail = false;
-                                cx.notify();
-                            });
-                        }),
-                        on_open_player: Rc::new(move |pid, _w, cx| {
-                            e7.update(cx, |this, cx| {
-                                this.user_picked_player = true;
-                                this.active_tab = NavTab::Record;
-                                this.request_player_record(pid, None, 1, false);
-                                cx.notify();
-                            });
-                        }),
-                        on_add_participant: Rc::new(move |target, _w, cx| {
-                            e8.update(cx, |this, cx| {
-                                this.add_participant_to_roster(target);
-                                cx.notify();
-                            });
-                        }),
-                        on_override_match: Rc::new(move |plat, gid, ov, _w, cx| {
-                            e9.update(cx, |this, cx| {
-                                if this.record.loading_detail {
-                                    return;
-                                }
-                                this.record.loading_detail = true;
-                                this.record.detail_error = None;
-                                this.record.detail_feedback = None;
-                                let req_id = this.record.detail_req_id;
-                                this.runtime.send(AppCommand::OverrideMatch {
-                                    config_gen: this.config_gen,
-                                    req_id,
-                                    platform_id: plat,
-                                    game_id: gid,
-                                    manual_override: ov,
-                                });
                                 cx.notify();
                             });
                         }),
@@ -2261,11 +2305,13 @@ impl Render for ZhenxinApp {
                     &self.enrolling_puuids,
                     self.sync.running,
                     roster::RosterInputs {
+                        search_input: &self.search_input,
                         add_display_name: &self.add_display_name,
                         add_note: &self.add_note,
                         add_riot_query: &self.add_riot_query,
                     },
                     palette,
+                    density,
                     roster::RosterCallbacks {
                         on_open_record: Rc::new(move |pid, _w, cx| {
                             e1.update(cx, |this, cx| {
@@ -2378,6 +2424,7 @@ impl Render for ZhenxinApp {
                         override_game_id: &self.admin_override_game_id,
                     },
                     palette,
+                    density,
                     admin::AdminCallbacks {
                         on_reverify_admin: Rc::new(move |_w, cx| {
                             e1.update(cx, |this, cx| {
@@ -2480,6 +2527,7 @@ impl Render for ZhenxinApp {
                     can_add_member,
                     &self.enrolling_puuids,
                     palette,
+                    density,
                     room::RoomCallbacks {
                         on_switch_mode: Rc::new(move |mode, _w, cx| {
                             e1.update(cx, |this, cx| {
@@ -2556,7 +2604,7 @@ impl Render for ZhenxinApp {
                                 this.room.constraints = Default::default();
                                 this.room.pending_pair_member = None;
                                 this.invalidate_room_plans();
-                                this.room.notice = Some("已清空所有分组约束。".to_string());
+                                this.room.notice = Some("已清空所有分队约束。".to_string());
                                 cx.notify();
                             });
                         }),
@@ -2635,8 +2683,11 @@ impl Render for ZhenxinApp {
                 let e7 = entity.clone();
                 let e8 = entity.clone();
                 let e9 = entity.clone();
+                let e10 = entity.clone();
+                let e11 = entity.clone();
                 settings::render_settings_view(
                     &self.cfg,
+                    is_dark,
                     &self.server,
                     &self.admin_auth,
                     self.cache_bytes,
@@ -2649,6 +2700,7 @@ impl Render for ZhenxinApp {
                         uploader_name: &self.cfg_uploader_name,
                     },
                     palette,
+                    density,
                     settings::SettingsCallbacks {
                         on_save_and_test: Rc::new(move |_w, cx| {
                             e1.update(cx, |this, cx| {
@@ -2682,9 +2734,21 @@ impl Render for ZhenxinApp {
                                 cx.notify();
                             });
                         }),
-                        on_toggle_theme: Rc::new(move |_w, cx| {
+                        on_select_theme: Rc::new(move |mode, w, cx| {
                             e3.update(cx, |this, cx| {
-                                this.toggle_theme(cx);
+                                this.set_theme_preference(mode, w, cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_select_accent: Rc::new(move |preset, w, cx| {
+                            e10.update(cx, |this, cx| {
+                                this.set_accent_preset(preset, w, cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_select_density: Rc::new(move |mode, w, cx| {
+                            e11.update(cx, |this, cx| {
+                                this.set_density(mode, w, cx);
                                 cx.notify();
                             });
                         }),
@@ -2811,6 +2875,166 @@ impl Render for ZhenxinApp {
             .size_0()
         });
 
+        let detail_open = self.active_tab == NavTab::Record
+            && (self.record.detail_target.is_some()
+                || self.record.selected_match.is_some()
+                || self.record.loading_detail
+                || self.record.detail_error.is_some());
+        let detail_modal_overlay = detail_open.then(|| {
+            let left_rail_space = if layout.show_rail {
+                rail_width + RESIZE_HANDLE_WIDTH
+            } else {
+                0.0
+            };
+            let workspace_h = (viewport_h - density.titlebar_h - density.statusbar_h).max(360.0);
+            let max_drawer_w = (viewport_w - 36.0).clamp(480.0, 1380.0).min(viewport_w);
+            let beside_rail_w = viewport_w - left_rail_space - 16.0;
+            // 宽屏下尽量贴齐主舞台左缘（不遮挡左侧玩家列表），窄屏自动跨过侧栏以保证一屏清晰展示
+            let drawer_w = if beside_rail_w >= 920.0 {
+                beside_rail_w.min(1380.0)
+            } else {
+                max_drawer_w
+            };
+            let anim_seq = self.record.detail_anim_seq as usize;
+            let e_close_btn = entity.clone();
+            let e_close_bg = entity.clone();
+            let e_close_esc = entity.clone();
+            let e_open_player = entity.clone();
+            let e_add_part = entity.clone();
+            let e_override = entity.clone();
+            let detail_panel = match_detail::render_match_detail_stage(
+                self.record.selected_match.as_ref(),
+                self.record.loading_detail,
+                self.record.detail_error.as_deref(),
+                self.record
+                    .detail_feedback
+                    .as_ref()
+                    .map(|(ok, s)| (*ok, s.as_str())),
+                drawer_w,
+                workspace_h,
+                &self.icon_cache,
+                &self.asset_catalog,
+                &self.roster.players,
+                is_admin,
+                can_add_member,
+                &self.enrolling_puuids,
+                palette,
+                density,
+                Rc::new(move |_w, cx| {
+                    e_close_btn.update(cx, |this, cx| {
+                        this.close_match_detail();
+                        cx.notify();
+                    });
+                }),
+                Rc::new(move |pid, _w, cx| {
+                    e_open_player.update(cx, |this, cx| {
+                        this.user_picked_player = true;
+                        this.active_tab = NavTab::Record;
+                        this.close_match_detail();
+                        this.request_player_record(pid, None, 1, false);
+                        cx.notify();
+                    });
+                }),
+                Rc::new(move |target, _w, cx| {
+                    e_add_part.update(cx, |this, cx| {
+                        this.add_participant_to_roster(target);
+                        cx.notify();
+                    });
+                }),
+                Rc::new(move |plat, gid, ov, _w, cx| {
+                    e_override.update(cx, |this, cx| {
+                        if this.record.loading_detail {
+                            return;
+                        }
+                        this.record.loading_detail = true;
+                        this.record.detail_error = None;
+                        this.record.detail_feedback = None;
+                        let req_id = this.record.detail_req_id;
+                        this.runtime.send(AppCommand::OverrideMatch {
+                            config_gen: this.config_gen,
+                            req_id,
+                            platform_id: plat,
+                            game_id: gid,
+                            manual_override: ov,
+                        });
+                        cx.notify();
+                    });
+                }),
+            );
+            let esc_listener = canvas(
+                |_bounds, _window, _cx| (),
+                move |_bounds, (), window, _cx| {
+                    window.on_key_event(move |ev: &KeyDownEvent, phase, _w, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && ev.keystroke.key.eq_ignore_ascii_case("escape")
+                        {
+                            e_close_esc.update(cx, |this, cx| {
+                                this.close_match_detail();
+                                cx.notify();
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0();
+            let backdrop_alpha = if is_dark { 0.48_f32 } else { 0.30_f32 };
+            div()
+                .id("match-detail-modal-layer")
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .child(esc_listener)
+                .child(
+                    div()
+                        .id("match-detail-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(move |_, _w, cx| {
+                            e_close_bg.update(cx, |this, cx| {
+                                this.close_match_detail();
+                                cx.notify();
+                            });
+                        })
+                        .with_animation(
+                            ("match-detail-backdrop-anim", anim_seq),
+                            Animation::new(Duration::from_millis(200))
+                                .with_easing(ease_out_quint()),
+                            move |el, delta| el.bg(theme::hexa(0x000000, backdrop_alpha * delta)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("match-detail-drawer-shell")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(drawer_w))
+                        .border_l_1()
+                        .border_color(palette.border_strong)
+                        .bg(palette.bg_card)
+                        .shadow_xl()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(detail_panel)
+                        .with_animation(
+                            ("match-detail-drawer-anim", anim_seq),
+                            Animation::new(Duration::from_millis(230))
+                                .with_easing(ease_out_quint()),
+                            move |el, delta| {
+                                let offset = -drawer_w * (1.0 - delta);
+                                el.right(px(offset)).opacity(0.35 + 0.65 * delta)
+                            },
+                        ),
+                )
+        });
+
         div()
             .id("app-root-shell")
             .size_full()
@@ -2826,6 +3050,8 @@ impl Render for ZhenxinApp {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .relative()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .when(layout.show_rail, |el| el.child(rail).child(left_resizer))
@@ -2835,12 +3061,13 @@ impl Render for ZhenxinApp {
                             .min_w_0()
                             .min_h_0()
                             .overflow_y_scrollbar()
-                            .p(px(14.0))
+                            .p(px(density.pad_page))
                             .child(content),
                     )
                     .when(layout.show_dock, |el| {
                         el.child(right_resizer).child(dock_panel)
-                    }),
+                    })
+                    .when_some(detail_modal_overlay, |el, overlay| el.child(overlay)),
             )
             .child(status_bar)
     }
@@ -2854,12 +3081,22 @@ fn main() {
         )
         .init();
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx: &mut App| {
-            gpui_kit::init(cx);
+    let instance_guard = match single_instance::acquire() {
+        AcquireResult::Primary(guard) => Arc::new(guard),
+        AcquireResult::AlreadyRunning => {
+            tracing::info!("ZhenxinHex 已在运行，已唤醒已有窗口并退出当前实例");
+            return;
+        }
+    };
+    let app_guard = Arc::clone(&instance_guard);
+
+    gpui::application()
+        .with_assets(gpui::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui::init(cx);
             let cfg = load_config();
-            theme::apply_theme(cfg.theme, cx);
+            let is_dark = cfg.theme.resolve_dark(cx.window_appearance());
+            theme::apply_theme(is_dark, cfg.accent, cfg.density, cx);
 
             let bounds = Bounds::centered(None, size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx);
             let mut base_options = TitleBar::window_options();
@@ -2872,11 +3109,13 @@ fn main() {
                 window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
                 ..base_options
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ZhenxinApp::new(window, cx))
+            gpui::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| ZhenxinApp::new(window, app_guard, cx))
             })
             .detach_and_log_err(cx);
         });
+
+    drop(instance_guard);
 }
 
 fn resize_handle(
@@ -3125,5 +3364,44 @@ mod tests {
         assert!(!l560.show_dock);
         assert_eq!(l560.rail_width, 0.0);
         assert_eq!(l560.dock_width, 0.0);
+    }
+
+    #[test]
+    fn default_config_uses_combat_gray_ivory_and_comfortable_density() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.accent, AccentPreset::Default);
+        assert_eq!(cfg.density, UiDensity::Comfortable);
+        assert!(!cfg.density.is_compact());
+
+        // 兼容旧版未含 accent / density 字段的 JSON 反序列化
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"serverUrl":"http://x:8787","theme":"light"}"#).unwrap();
+        assert_eq!(legacy.accent, AccentPreset::Default);
+        assert_eq!(legacy.density, UiDensity::Comfortable);
+
+        let dark_default = theme::Palette::for_mode(true, AccentPreset::Default);
+        let light_default = theme::Palette::for_mode(false, AccentPreset::Default);
+        assert_eq!(dark_default.accent, theme::hex(0xF2EFE9));
+        assert_eq!(light_default.accent, theme::hex(0x3F4856));
+
+        // 跟随系统主题能正确映射明暗外观并支持配置序列化
+        assert!(ThemePreference::System.resolve_dark(gpui::WindowAppearance::Dark));
+        assert!(ThemePreference::System.resolve_dark(gpui::WindowAppearance::VibrantDark));
+        assert!(!ThemePreference::System.resolve_dark(gpui::WindowAppearance::Light));
+        assert!(!ThemePreference::System.resolve_dark(gpui::WindowAppearance::VibrantLight));
+        let sys_cfg: AppConfig = serde_json::from_str(r#"{"theme":"system"}"#).unwrap();
+        assert_eq!(sys_cfg.theme, ThemePreference::System);
+
+        // 切换按钮主题色不影响深浅底色
+        let dark_gold = theme::Palette::for_mode(true, AccentPreset::HextechGold);
+        assert_eq!(dark_gold.bg_canvas, dark_default.bg_canvas);
+        assert_eq!(dark_gold.bg_card, dark_default.bg_card);
+        assert_ne!(dark_gold.accent, dark_default.accent);
+
+        let comfy = theme::DensityMetrics::for_density(UiDensity::Comfortable);
+        let compact = theme::DensityMetrics::for_density(UiDensity::Compact);
+        assert!(comfy.fs_base > compact.fs_base);
+        assert!(comfy.pad_card > compact.pad_card);
+        assert!(comfy.titlebar_h > compact.titlebar_h);
     }
 }

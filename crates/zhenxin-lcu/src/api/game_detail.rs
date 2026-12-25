@@ -58,10 +58,19 @@ struct Participant {
     stats: Stats,
 }
 
+fn de_i32_or_default<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or(0))
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Stats {
     win: bool,
+    #[serde(deserialize_with = "de_i32_or_default")]
+    champ_level: i32,
     game_ended_in_early_surrender: bool,
     kills: i32,
     deaths: i32,
@@ -80,11 +89,17 @@ struct Stats {
     item4: i32,
     item5: i32,
     item6: i32,
+    #[serde(deserialize_with = "de_i32_or_default", alias = "augment1")]
     player_augment1: i32,
+    #[serde(deserialize_with = "de_i32_or_default", alias = "augment2")]
     player_augment2: i32,
+    #[serde(deserialize_with = "de_i32_or_default", alias = "augment3")]
     player_augment3: i32,
+    #[serde(deserialize_with = "de_i32_or_default", alias = "augment4")]
     player_augment4: i32,
+    #[serde(deserialize_with = "de_i32_or_default", alias = "augment5")]
     player_augment5: i32,
+    #[serde(deserialize_with = "de_i32_or_default", alias = "augment6")]
     player_augment6: i32,
 }
 
@@ -148,6 +163,7 @@ impl GameDetail {
                 game_name: who.game_name,
                 tag_line: who.tag_line,
                 champion_id: p.champion_id,
+                champ_level: s.champ_level,
                 spell1_id: p.spell1_id,
                 spell2_id: p.spell2_id,
                 win: s.win,
@@ -249,6 +265,7 @@ mod tests {
                 "championId": 103,
                 "stats": {
                     "win": true,
+                    "champLevel": 18,
                     "playerAugment1": 101,
                     "playerAugment2": 202,
                     "playerAugment3": 303,
@@ -268,6 +285,7 @@ mod tests {
         }))
         .unwrap();
         let g = detail.into_payload(456, "HN1").unwrap();
+        assert_eq!(g.participants[0].champ_level, 18);
         assert_eq!(g.participants[0].augments, [101, 202, 303, 404, 505, 606]);
     }
 
