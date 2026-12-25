@@ -136,18 +136,30 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           function Find-Iscc {
-            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
-            if ($cmd) { return $cmd.Source }
             $found = Get-Item -Path @(
               "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe",
-              "$env:ProgramFiles\Inno Setup*\ISCC.exe"
-            ) -ErrorAction SilentlyContinue | Select-Object -First 1
+              "$env:ProgramFiles\Inno Setup*\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup*\ISCC.exe"
+            ) -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
             if ($found) { return $found.FullName }
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
             return $null
           }
           function Get-IsccVersion([string]$Path) {
-            $raw = (Get-Item -LiteralPath $Path).VersionInfo.FileVersion
-            if ($raw -match '(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
+            $info = (Get-Item -LiteralPath $Path).VersionInfo
+            foreach ($raw in @($info.ProductVersion, $info.FileVersion)) {
+              if ($raw -match '(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
+            }
+            $prevEap = $ErrorActionPreference
+            try {
+              $ErrorActionPreference = 'Continue'
+              $banner = (& $Path /? 2>&1 | Out-String)
+            } finally {
+              $ErrorActionPreference = $prevEap
+              $global:LASTEXITCODE = 0
+            }
+            if ($banner -match '(?:Inno Setup|version)\s+(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
             return [version]'0.0.0'
           }
           $minVersion = [version]'6.3.0'
@@ -171,9 +183,14 @@ jobs:
           }
           Write-Host "Using Inno Setup compiler: $iscc (v$isccVer)"
           $isccDir = Split-Path -Parent $iscc
+          $langFile = Get-Item -Path @(
+            (Join-Path $isccDir "Languages\ChineseSimplified.isl"),
+            "${env:ProgramFiles(x86)}\Inno Setup*\Languages\ChineseSimplified.isl",
+            "$env:ProgramFiles\Inno Setup*\Languages\ChineseSimplified.isl"
+          ) -ErrorAction SilentlyContinue | Select-Object -First 1
           $isccArgs = @("/DMyAppVersion=$($env:CLEAN_VERSION)")
-          if (Test-Path -LiteralPath (Join-Path $isccDir "Languages\ChineseSimplified.isl")) {
-            Write-Host "Found ChineseSimplified.isl, enabling Simplified Chinese installer UI"
+          if ($langFile) {
+            Write-Host "Found $($langFile.FullName), enabling Simplified Chinese installer UI"
             $isccArgs += "/DHasChineseSimplified=1"
           }
           $isccArgs += "packaging\windows\ZhenxinHex.iss"
