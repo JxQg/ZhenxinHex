@@ -146,43 +146,27 @@ jobs:
             if ($cmd) { return $cmd.Source }
             return $null
           }
-          function Get-IsccVersion([string]$Path) {
-            $info = (Get-Item -LiteralPath $Path).VersionInfo
-            foreach ($raw in @($info.ProductVersion, $info.FileVersion)) {
-              if ($raw -match '(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
-            }
-            $prevEap = $ErrorActionPreference
-            try {
-              $ErrorActionPreference = 'Continue'
-              $banner = (& $Path /? 2>&1 | Out-String)
-            } finally {
-              $ErrorActionPreference = $prevEap
-              $global:LASTEXITCODE = 0
-            }
-            if ($banner -match '(?:Inno Setup|version)\s+(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
-            return [version]'0.0.0'
-          }
-          $minVersion = [version]'6.3.0'
           $iscc = Find-Iscc
-          if (-not $iscc -or (Get-IsccVersion $iscc) -lt $minVersion) {
-            if ($iscc) {
-              Write-Host "Found Inno Setup at $iscc (version $(Get-IsccVersion $iscc)), upgrading to >= $minVersion via Chocolatey..."
-            } else {
-              Write-Host "ISCC.exe not found, installing Inno Setup via Chocolatey..."
-            }
-            choco upgrade innosetup --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "Failed to install/upgrade Inno Setup" }
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found, installing Inno Setup via Chocolatey..."
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup" }
             $iscc = Find-Iscc
           }
           if (-not $iscc) {
             throw "ISCC.exe not found after installation"
           }
-          $isccVer = Get-IsccVersion $iscc
-          if ($isccVer -lt $minVersion) {
-            throw "Inno Setup version $isccVer at $iscc is older than required $minVersion (needed for x64compatible)"
-          }
-          Write-Host "Using Inno Setup compiler: $iscc (v$isccVer)"
           $isccDir = Split-Path -Parent $iscc
+          $verProbe = Get-Item -Path @(
+            (Join-Path $isccDir "ISCmplr.dll"),
+            (Join-Path $isccDir "Compil32.exe"),
+            $iscc
+          ) -ErrorAction SilentlyContinue | ForEach-Object { $_.VersionInfo.ProductVersion; $_.VersionInfo.FileVersion } | Where-Object { $_ -match '\d+\.\d+' } | Select-Object -First 1
+          if ($verProbe) {
+            Write-Host "Using Inno Setup compiler: $iscc ($verProbe)"
+          } else {
+            Write-Host "Using Inno Setup compiler: $iscc"
+          }
           $langFile = Get-Item -Path @(
             (Join-Path $isccDir "Languages\ChineseSimplified.isl"),
             "${env:ProgramFiles(x86)}\Inno Setup*\Languages\ChineseSimplified.isl",
