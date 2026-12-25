@@ -7,7 +7,7 @@ ZhenxinHex 是一套面向熟人开黑与社区内战的纯 Rust 英雄联盟自
 ## Workspace 结构
 
 ```text
-Cargo.toml                  # 4-crate Workspace（edition 2021，v0.1.0）
+Cargo.toml                  # 4-crate Workspace（edition 2021，v0.2.0）
 crates/zhenxin-core/        # 共享 DTO、有效内战判定、OpenSkill 评分与均衡分组算法
 crates/zhenxin-lcu/         # 本地 LCU HTTP 客户端、好友列表与混合图标缓存
 crates/zhenxin-server/      # Axum 0.8 + SQLite WAL 同步服务端与 Dockerfile

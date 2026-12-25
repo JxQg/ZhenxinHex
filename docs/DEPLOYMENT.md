@@ -65,7 +65,7 @@ docker compose up --build -d
 
 ```bash
 curl -fsS http://127.0.0.1:8787/api/health
-# 预期输出：{"ok":true,"version":"0.1.0"}
+# 预期输出：{"ok":true,"version":"0.2.0"}
 ```
 
 验证鉴权接口：

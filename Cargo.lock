@@ -9439,7 +9439,7 @@ dependencies = [
 
 [[package]]
 name = "zhenxin-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -9465,7 +9465,7 @@ dependencies = [
 
 [[package]]
 name = "zhenxin-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -9473,7 +9473,7 @@ dependencies = [
 
 [[package]]
 name = "zhenxin-lcu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -9495,7 +9495,7 @@ dependencies = [
 
 [[package]]
 name = "zhenxin-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "chrono",
