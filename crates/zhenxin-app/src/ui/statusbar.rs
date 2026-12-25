@@ -4,7 +4,7 @@
 //! 左侧 LCU 连接状态与游戏阶段；中间同步进度或最近同步时间；
 //! 右侧自建服务端状态、角色徽章（Member/Admin）与快捷操作按钮。
 
-use crate::state::{LcuStatus, ServerStatus, SyncStatus};
+use crate::state::{LcuStatus, ServerStatus, SyncStatus, UpdatePhase, UpdateState};
 use crate::theme::{DensityMetrics, Palette};
 use chrono::{DateTime, Local};
 use gpui::component::status_bar::StatusBar;
@@ -29,10 +29,12 @@ pub fn render_statusbar(
     server: &ServerStatus,
     admin_verified: bool,
     sync: &SyncStatus,
+    update: &UpdateState,
     palette: Palette,
     density: DensityMetrics,
     on_sync_self: impl Fn(&mut Window, &mut App) + 'static,
     on_refresh_roster: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_update: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let lcu_dot = if lcu.connected {
         palette.green
@@ -45,13 +47,27 @@ pub fn render_statusbar(
         format!("LCU: {}", lcu.phase_label())
     };
 
-    let server_dot = if server.connected {
+    let is_unconfigured = !server.checking
+        && !server.connected
+        && server
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("未配置"));
+    let server_dot = if server.checking {
+        palette.amber
+    } else if server.connected {
         palette.green
+    } else if is_unconfigured {
+        palette.text_muted
     } else {
         palette.red
     };
-    let server_text = if server.connected {
+    let server_text = if server.checking {
+        "服务端检测中...".to_string()
+    } else if server.connected {
         format!("服务端在线 {}", server.version.as_deref().unwrap_or(""))
+    } else if is_unconfigured {
+        "服务端未配置".to_string()
     } else {
         "服务端离线".to_string()
     };
@@ -86,6 +102,31 @@ pub fn render_statusbar(
         Some(("Member", palette.accent_soft, palette.accent))
     } else {
         None
+    };
+
+    let update_badge = match update.phase {
+        UpdatePhase::Available => update.release.as_ref().map(|r| {
+            (
+                format!("发现新版本 v{}", r.version),
+                palette.amber_soft,
+                palette.amber,
+            )
+        }),
+        UpdatePhase::Downloading => {
+            let label = match update.total_bytes.filter(|&t| t > 0) {
+                Some(total) => {
+                    let pct =
+                        ((update.downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("更新下载 {pct:.0}%")
+                }
+                None => "更新下载中...".to_string(),
+            };
+            Some((label, palette.accent_soft, palette.accent))
+        }
+        UpdatePhase::Error if update.error.is_some() => {
+            Some(("更新失败".to_string(), palette.red_soft, palette.red))
+        }
+        _ => None,
     };
 
     let fs = (density.fs_xs - 0.5).max(10.5);
@@ -133,6 +174,23 @@ pub fn render_statusbar(
                             .text_size(px((fs - 0.5).max(10.0)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(role_fg)
+                            .child(label),
+                    )
+                })
+                .when_some(update_badge, |el, (label, ub_bg, ub_fg)| {
+                    el.child(
+                        div()
+                            .id("sb-update-badge")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(ub_bg)
+                            .text_size(px((fs - 0.5).max(10.0)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ub_fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.opacity(0.85))
+                            .on_click(move |_, window, cx| on_open_update(window, cx))
                             .child(label),
                     )
                 })

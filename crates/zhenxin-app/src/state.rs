@@ -3,6 +3,7 @@
 //! 集中管理导航视图、服务端连接与权限角色、LCU 状态、同步进度、战绩详情、
 //! 排行榜及房间分队所需的内存状态，由后台 Tokio 线程通过通道单向更新。
 
+use crate::config::GithubMirrorPreset;
 use std::collections::{HashMap, HashSet};
 use zhenxin_core::{
     AuthRole, BalanceConstraints, MatchDetailResponse, PlayerProfile, PlayerRecordResponse,
@@ -226,6 +227,7 @@ impl LcuStatus {
 #[derive(Clone, Debug, Default)]
 pub struct ServerStatus {
     pub connected: bool,
+    pub checking: bool,
     pub role: Option<AuthRole>,
     pub version: Option<String>,
     pub error: Option<String>,
@@ -262,6 +264,53 @@ pub struct SyncStatus {
     pub last_sync_at: Option<i64>,
     pub last_summary: Option<String>,
     pub last_error: Option<String>,
+    /// 最近一次同步失败是否由服务端连接/网络错误引起（用于重连后精准清理）。
+    pub last_error_is_server_conn: bool,
+}
+
+/// GitHub Release 发布的可用更新版本信息。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub version: String,
+    #[allow(dead_code)]
+    pub tag_name: String,
+    pub notes: String,
+    pub html_url: String,
+    #[allow(dead_code)]
+    pub published_at: Option<String>,
+    pub installer_name: String,
+    pub installer_url: String,
+    pub installer_size: Option<u64>,
+    pub sha256_url: Option<String>,
+    /// 是否来自官方 GitHub API 且同时匹配规范命名的安装包与 `.sha256` 校验资产。
+    pub official_verified: bool,
+}
+
+/// 客户端自动更新流程阶段。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installing,
+    Error,
+}
+
+/// 客户端自动更新界面状态。
+#[derive(Clone, Debug, Default)]
+pub struct UpdateState {
+    pub phase: UpdatePhase,
+    pub release: Option<ReleaseInfo>,
+    pub active_task_id: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+    #[allow(dead_code)]
+    pub last_checked_at: Option<i64>,
 }
 
 /// 名单排行榜快照（支持离线本地缓存）。
@@ -443,6 +492,7 @@ pub enum AppEvent {
     LcuUpdated(LcuStatus),
     ServerStatusUpdated {
         config_gen: u64,
+        probe_seq: u64,
         status: ServerStatus,
     },
     AdminStatusUpdated {
@@ -525,6 +575,15 @@ pub enum AppEvent {
     },
     /// 游戏资源中文名称与图标路径目录。
     AssetCatalogLoaded(zhenxin_lcu::GameAssetCatalog),
+    /// 自动更新状态变化。
+    UpdateStateChanged(UpdateState),
+    /// 安装包已下载并通过官方 SHA-256 校验，准备启动安装并退出当前进程。
+    UpdateInstallerReady {
+        task_id: u64,
+        version: String,
+        installer_path: String,
+        expected_sha256: String,
+    },
 }
 
 /// UI 线程向后台 Tokio 线程发送的命令。
@@ -535,6 +594,12 @@ pub enum AppCommand {
         server_url: String,
         token: String,
         admin_token: String,
+        auto_sync: bool,
+        auto_enroll_self: bool,
+        uploader_name: String,
+    },
+    /// 更新不涉及端点/令牌切换的同步与上传偏好（不递增 `config_gen`）。
+    UpdateSyncPreferences {
         auto_sync: bool,
         auto_enroll_self: bool,
         uploader_name: String,
@@ -626,5 +691,23 @@ pub enum AppCommand {
     },
     ClearIconCache {
         icon_gen: u64,
+    },
+    /// 更新后台持有的自动检查更新与 GitHub 加速配置。
+    UpdateMirrorConfig {
+        auto_check_update: bool,
+        github_mirror: GithubMirrorPreset,
+        github_mirror_custom_url: String,
+    },
+    /// 检查 GitHub Release 最新版本。
+    CheckForUpdate {
+        manual: bool,
+    },
+    /// 用户手动确认后下载、校验并启动安装包更新。
+    StartUpdateInstall {
+        release: ReleaseInfo,
+    },
+    /// UI 启动安装脚本失败或拒绝接管时释放更新互斥锁。
+    ReleaseUpdateLock {
+        task_id: u64,
     },
 }

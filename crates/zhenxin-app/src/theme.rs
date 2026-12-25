@@ -236,6 +236,7 @@ pub struct Palette {
     pub amber_soft: Hsla,
     /// 棱彩海克斯高亮色。
     pub prismatic: Hsla,
+    #[allow(dead_code)]
     pub prismatic_soft: Hsla,
     /// 白银海克斯高亮色。
     pub silver: Hsla,
@@ -243,6 +244,13 @@ pub struct Palette {
     pub blue_team_bg: Hsla,
     /// 红色阵营底色。
     pub red_team_bg: Hsla,
+    /// 海克斯强化图标深色兜底背景（避免浅色主题下透明白色 PNG 不可见）。
+    pub aug_bg_prismatic: Hsla,
+    pub aug_bg_gold: Hsla,
+    pub aug_bg_silver: Hsla,
+    pub aug_bg_default: Hsla,
+    /// 海克斯强化图标未加载时的深色底占位文字前景色。
+    pub aug_fallback_fg: Hsla,
 }
 
 impl Palette {
@@ -292,6 +300,11 @@ impl Palette {
             silver: hex(0x94A3B8),
             blue_team_bg: hexa(0x3B82F6, 0.08),
             red_team_bg: hexa(0xE11D48, 0.08),
+            aug_bg_prismatic: hex(0x281736),
+            aug_bg_gold: hex(0x2B2010),
+            aug_bg_silver: hex(0x1B2433),
+            aug_bg_default: hex(0x182130),
+            aug_fallback_fg: hex(0xF1F5F9),
         }
     }
 
@@ -326,6 +339,11 @@ impl Palette {
             silver: hex(0x64748B),
             blue_team_bg: hexa(0x2563EB, 0.08),
             red_team_bg: hexa(0xE11D48, 0.08),
+            aug_bg_prismatic: hex(0x2C183D),
+            aug_bg_gold: hex(0x33240F),
+            aug_bg_silver: hex(0x243041),
+            aug_bg_default: hex(0x222D3D),
+            aug_fallback_fg: hex(0xF8FAFC),
         }
     }
 }

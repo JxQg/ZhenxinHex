@@ -1363,10 +1363,10 @@ fn augment_icon_slot(
     }
     let rarity = catalog.augment_rarity_for_mode(game_mode, aid);
     let (border_c, bg_c, rarity_tag) = match rarity {
-        AugmentRarity::Prismatic => (palette.prismatic, palette.prismatic_soft, "棱彩"),
-        AugmentRarity::Gold => (palette.amber, palette.amber_soft, "黄金"),
-        AugmentRarity::Silver => (palette.silver, palette.bg_elevated, "白银"),
-        AugmentRarity::Unknown => (palette.accent, palette.accent_soft, "海克斯"),
+        AugmentRarity::Prismatic => (palette.prismatic, palette.aug_bg_prismatic, "棱彩"),
+        AugmentRarity::Gold => (palette.amber, palette.aug_bg_gold, "黄金"),
+        AugmentRarity::Silver => (palette.silver, palette.aug_bg_silver, "白银"),
+        AugmentRarity::Unknown => (palette.accent, palette.aug_bg_default, "海克斯"),
     };
     let name = catalog.augment_name_for_mode(game_mode, aid);
     let desc = catalog.augment_desc_for_mode(game_mode, aid).unwrap_or("");
@@ -1404,7 +1404,7 @@ fn augment_icon_slot(
     } else {
         slot.text_size(px((size_px * 0.42).max(8.0)))
             .font_weight(FontWeight::BOLD)
-            .text_color(border_c)
+            .text_color(palette.aug_fallback_fg)
             .child(rarity_tag.chars().next().unwrap_or('H').to_string())
     };
     div().flex_shrink_0().child(slot)

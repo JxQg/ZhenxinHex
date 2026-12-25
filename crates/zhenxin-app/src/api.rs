@@ -20,6 +20,7 @@ use zhenxin_core::{
 pub struct ApiError {
     pub status: Option<u16>,
     pub message: String,
+    pub retryable: bool,
 }
 
 impl ApiError {
@@ -27,7 +28,20 @@ impl ApiError {
         Self {
             status: None,
             message: message.into(),
+            retryable: false,
         }
+    }
+
+    pub fn retryable_network(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
+    pub fn is_retryable_server_error(&self) -> bool {
+        self.retryable
     }
 
     pub fn is_auth_failure(&self) -> bool {
@@ -101,22 +115,24 @@ impl ServerClient {
         }
         let resp = req.send().await.map_err(|e| {
             if e.is_timeout() {
-                ApiError::other("连接服务端超时，请检查网络或地址")
+                ApiError::retryable_network("连接服务端超时，请检查网络或地址")
             } else if e.is_connect() {
-                ApiError::other(format!(
+                ApiError::retryable_network(format!(
                     "无法连接到服务端 ({})，请确认服务已启动",
                     self.base_url
                 ))
             } else {
-                ApiError::other(format!("网络请求失败: {e}"))
+                ApiError::retryable_network(format!("网络请求失败: {e}"))
             }
         })?;
         let status = resp.status();
         if !status.is_success() {
             let detail = resp.text().await.unwrap_or_default();
+            let code = status.as_u16();
             return Err(ApiError {
-                status: Some(status.as_u16()),
+                status: Some(code),
                 message: format_http_error(status, &detail),
+                retryable: matches!(code, 408 | 429 | 500..=599),
             });
         }
         Ok(resp)

@@ -5,7 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::net::IpAddr;
 use std::path::PathBuf;
+use url::{Host, Url};
 use zhenxin_core::RosterResponse;
 
 const APP_DIR_NAME: &str = "ZhenxinHex";
@@ -127,6 +129,212 @@ impl UiDensity {
     }
 }
 
+/// GitHub Release 下载加速节点预设。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubMirrorPreset {
+    /// 不使用加速，直连 GitHub 官方地址。
+    #[default]
+    Direct,
+    /// 公开加速节点：gh-proxy.com。
+    GhProxyCom,
+    /// 公开加速节点：ghfast.top。
+    GhFastTop,
+    /// 公开加速节点：ghproxy.net。
+    GhProxyNet,
+    /// 用户自定义加速前缀或 `{url}` 模板。
+    Custom,
+}
+
+impl GithubMirrorPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Direct,
+        Self::GhProxyCom,
+        Self::GhFastTop,
+        Self::GhProxyNet,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "直连 GitHub",
+            Self::GhProxyCom => "gh-proxy.com",
+            Self::GhFastTop => "ghfast.top",
+            Self::GhProxyNet => "ghproxy.net",
+            Self::Custom => "自定义",
+        }
+    }
+
+    pub fn base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Direct => None,
+            Self::GhProxyCom => Some("https://gh-proxy.com/"),
+            Self::GhFastTop => Some("https://ghfast.top/"),
+            Self::GhProxyNet => Some("https://ghproxy.net/"),
+            Self::Custom => None,
+        }
+    }
+}
+
+/// 判断 IP 是否属于回环、私网、链路本地、保留或非公网单播地址。
+pub fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        }
+    }
+}
+
+/// 判断 GitHub 镜像 URL 是否不安全（仅放行无 userinfo 的公网 HTTPS 地址）。
+pub fn is_disallowed_mirror_url(url: &Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return true;
+    }
+    match url.host() {
+        Some(Host::Domain(d)) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+        }
+        Some(Host::Ipv4(v4)) => is_disallowed_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => is_disallowed_ip(IpAddr::V6(v6)),
+        None => true,
+    }
+}
+
+/// 校验并规范化自定义 GitHub 加速地址（仅允许公网 HTTPS，支持前缀或含单个 `{url}` 占位符的模板）。
+pub fn validate_github_mirror_custom(custom: &str) -> Result<String, String> {
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        return Err("已选择自定义加速地址，但未填写有效 URL".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("自定义加速地址不能包含空白或控制字符".to_string());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("自定义加速地址须以 https:// 开头".to_string());
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("自定义加速地址仅支持 https://（已禁用明文 http://）".to_string());
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("自定义加速地址缺少有效主机名".to_string());
+    }
+    let placeholder_count = trimmed.matches("{url}").count();
+    if placeholder_count > 1 {
+        return Err("自定义加速模板最多只能包含一个 {url} 占位符".to_string());
+    }
+    if placeholder_count == 1 {
+        if authority.contains("{url}") {
+            return Err("{url} 占位符不能位于协议或主机名位置".to_string());
+        }
+        let idx = trimmed.find("{url}").unwrap_or(0);
+        if let Some(frag_idx) = trimmed.find('#') {
+            if idx > frag_idx {
+                return Err("{url} 占位符不能位于 URL 片段（#）之后".to_string());
+            }
+        }
+        let sample = trimmed.replace("{url}", "https%3A%2F%2Fgithub.com%2FJxQg%2FZhenxinHex");
+        let parsed = Url::parse(&sample).map_err(|e| format!("自定义加速模板格式无效: {e}"))?;
+        if is_disallowed_mirror_url(&parsed) {
+            return Err(
+                "自定义加速模板须为公网 HTTPS 地址，且不能包含账号信息或本地/私网地址".to_string(),
+            );
+        }
+        return Ok(trimmed.to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("自定义加速地址格式无效: {e}"))?;
+    if is_disallowed_mirror_url(&parsed) {
+        return Err(
+            "自定义加速地址须为公网 HTTPS 地址，且不能包含账号信息或本地/私网地址".to_string(),
+        );
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("含查询参数或片段的加速地址请使用 {url} 占位符模板".to_string());
+    }
+    Ok(format!("{}/", trimmed.trim_end_matches('/')))
+}
+
+/// 根据所选 GitHub 下载加速配置转换目标 URL（支持前缀拼接与 `{url}` 模板）。
+pub fn apply_github_mirror(
+    target_url: &str,
+    preset: GithubMirrorPreset,
+    custom: &str,
+) -> Result<String, String> {
+    let target = target_url.trim();
+    if target.is_empty() {
+        return Err("目标下载地址为空".to_string());
+    }
+    if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("目标下载地址包含非法空白或控制字符".to_string());
+    }
+    let parsed_target = Url::parse(target).map_err(|e| format!("目标下载地址无效: {e}"))?;
+    if parsed_target.scheme() != "https" || parsed_target.host_str().is_none_or(str::is_empty) {
+        return Err("目标下载地址必须为合法的 HTTPS URL".to_string());
+    }
+    let combined = match preset {
+        GithubMirrorPreset::Direct => return Ok(target.to_string()),
+        GithubMirrorPreset::Custom => {
+            let normalized = validate_github_mirror_custom(custom)?;
+            if let Some(placeholder_idx) = normalized.find("{url}") {
+                let in_query = normalized
+                    .find('?')
+                    .is_some_and(|q_idx| placeholder_idx > q_idx);
+                if in_query {
+                    let encoded = urlencoding::encode(target);
+                    normalized.replace("{url}", &encoded)
+                } else {
+                    normalized.replace("{url}", target)
+                }
+            } else {
+                format!("{normalized}{target}")
+            }
+        }
+        _ => {
+            let base = preset.base_url().unwrap_or("");
+            format!("{base}{target}")
+        }
+    };
+    let parsed_out = Url::parse(&combined).map_err(|e| format!("生成的加速地址无效: {e}"))?;
+    if is_disallowed_mirror_url(&parsed_out) {
+        return Err("生成的加速地址不安全（仅允许公网 HTTPS 地址）".to_string());
+    }
+    Ok(combined)
+}
+
 /// ZhenxinHex 客户端持久化配置。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -161,9 +369,22 @@ pub struct AppConfig {
     /// 右侧联动抽屉宽度（px）。
     #[serde(default = "default_dock_width")]
     pub dock_width: f32,
+    /// 启动时是否自动检查 GitHub Release 新版本（仅提醒，不自动下载或安装）。
+    #[serde(default = "default_auto_check_update")]
+    pub auto_check_update: bool,
+    /// GitHub Release 下载加速预设。
+    #[serde(default)]
+    pub github_mirror: GithubMirrorPreset,
+    /// 自定义 GitHub 加速地址（支持前缀或 `{url}` 占位符）。
+    #[serde(default)]
+    pub github_mirror_custom_url: String,
 }
 
 fn default_auto_enroll() -> bool {
+    true
+}
+
+fn default_auto_check_update() -> bool {
     true
 }
 
@@ -198,6 +419,9 @@ impl Default for AppConfig {
             uploader_name: String::new(),
             rail_width: DEFAULT_RAIL_WIDTH,
             dock_width: DEFAULT_DOCK_WIDTH,
+            auto_check_update: true,
+            github_mirror: GithubMirrorPreset::Direct,
+            github_mirror_custom_url: String::new(),
         }
     }
 }
@@ -351,6 +575,14 @@ pub fn asset_cache_dir() -> PathBuf {
         .join(APP_DIR_NAME)
         .join("cache")
         .join("assets")
+}
+
+/// 返回自动更新安装包暂存目录路径（`%LOCALAPPDATA%\ZhenxinHex\updates`）。
+pub fn update_download_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_DIR_NAME)
+        .join("updates")
 }
 
 /// 统计磁盘缓存目录的总大小与文件数。

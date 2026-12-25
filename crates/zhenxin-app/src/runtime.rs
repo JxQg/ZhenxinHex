@@ -5,13 +5,17 @@
 //! 通过 `mpsc` 通道向 GPUI UI 线程单向推送 `AppEvent`。
 
 use crate::api::{ApiError, ServerClient};
-use crate::config::{load_roster_cache, save_roster_cache, AppConfig};
+use crate::config::{load_roster_cache, save_roster_cache, AppConfig, GithubMirrorPreset};
 use crate::state::{
     AdminAuthStatus, AppCommand, AppEvent, FeedbackScope, FriendSnapshot, LcuStatus,
-    RecordQueryKey, ServerStatus, SummonerSnapshot, SyncStatus,
+    RecordQueryKey, ReleaseInfo, ServerStatus, SummonerSnapshot, SyncStatus, UpdatePhase,
+    UpdateState,
 };
+use crate::updater::{self, UpdateCheckOutcome};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -58,7 +62,7 @@ impl RuntimeHandle {
                     Ok(rt) => rt,
                     Err(err) => {
                         let _ = event_tx.send(AppEvent::ActionFeedback {
-                            config_gen: 0,
+                            config_gen: 1,
                             scope: FeedbackScope::Global,
                             ok: false,
                             message: format!("初始化后台运行时失败: {err}"),
@@ -86,6 +90,19 @@ impl RuntimeHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateTaskKind {
+    Checking,
+    Downloading,
+    Installing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncKind {
+    SelfOnly,
+    Roster,
+}
+
 enum InternalMsg {
     RosterFetched {
         config_gen: u64,
@@ -95,10 +112,31 @@ enum InternalMsg {
     RefreshRosterOnly {
         config_gen: u64,
     },
+    ServerProbeFinished {
+        config_gen: u64,
+        probe_seq: u64,
+        status: ServerStatus,
+    },
     SyncFinished {
         config_gen: u64,
+        kind: SyncKind,
         should_refresh_roster: bool,
+        ok: bool,
+        is_server_conn_err: bool,
     },
+    UpdateCheckFinished {
+        task_id: u64,
+        mirror_gen: u64,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateDownloadFinished {
+        task_id: u64,
+        release: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+        result: Result<updater::VerifiedInstaller, String>,
+    },
+    AutoCheckUpdateTimer,
     IconFinished {
         icon_gen: u64,
         key: String,
@@ -129,6 +167,11 @@ enum InternalMsg {
 
 struct WorkerState {
     config_gen: u64,
+    server_probe_seq: u64,
+    server_probe_in_flight: bool,
+    server_connected: bool,
+    next_reconnect_probe_at: Option<Instant>,
+    reconnect_probe_backoff_secs: u64,
     admin_verify_seq: u64,
     icon_gen: u64,
     server_url: String,
@@ -152,6 +195,17 @@ struct WorkerState {
     last_phase: String,
     lobby_req_id: u64,
     sync_busy: bool,
+    pending_self_sync: bool,
+    sync_retry_budget: u8,
+    auto_check_update: bool,
+    github_mirror: GithubMirrorPreset,
+    github_mirror_custom_url: String,
+    mirror_config_gen: u64,
+    update_busy: bool,
+    update_kind: Option<UpdateTaskKind>,
+    update_manual_promoted: bool,
+    update_task_id: u64,
+    update_task_mirror_gen: u64,
     icon_in_flight: HashSet<String>,
     icon_done: HashSet<String>,
     icon_failed_at: HashMap<String, Instant>,
@@ -174,7 +228,12 @@ impl WorkerState {
         let client = build_client(&cfg.server_url, effective_token);
         let admin_client = build_client(&cfg.server_url, &admin_token);
         Self {
-            config_gen: 0,
+            config_gen: 1,
+            server_probe_seq: 0,
+            server_probe_in_flight: false,
+            server_connected: false,
+            next_reconnect_probe_at: None,
+            reconnect_probe_backoff_secs: 5,
             admin_verify_seq: 0,
             icon_gen: 0,
             server_url: cfg.normalized_server_url(),
@@ -198,6 +257,17 @@ impl WorkerState {
             last_phase: String::new(),
             lobby_req_id: 0,
             sync_busy: false,
+            pending_self_sync: false,
+            sync_retry_budget: 0,
+            auto_check_update: cfg.auto_check_update,
+            github_mirror: cfg.github_mirror,
+            github_mirror_custom_url: cfg.github_mirror_custom_url.trim().to_string(),
+            mirror_config_gen: 1,
+            update_busy: false,
+            update_kind: None,
+            update_manual_promoted: false,
+            update_task_id: 0,
+            update_task_mirror_gen: 0,
             icon_in_flight: HashSet::new(),
             icon_done: HashSet::new(),
             icon_failed_at: HashMap::new(),
@@ -249,13 +319,20 @@ impl WorkerState {
         }
     }
 
-    fn spawn_test_server(&self) {
+    fn spawn_test_server(&mut self) {
         let config_gen = self.config_gen;
+        self.server_probe_seq = self.server_probe_seq.wrapping_add(1).max(1);
+        let probe_seq = self.server_probe_seq;
         let Some(client) = self.client.clone() else {
+            self.server_connected = false;
+            self.server_probe_in_flight = false;
+            self.next_reconnect_probe_at = None;
             self.emit(AppEvent::ServerStatusUpdated {
                 config_gen,
+                probe_seq,
                 status: ServerStatus {
                     connected: false,
+                    checking: false,
                     error: Some("未配置服务端地址或访问令牌".to_string()),
                     last_checked_at: Some(now_secs()),
                     ..ServerStatus::default()
@@ -263,11 +340,23 @@ impl WorkerState {
             });
             return;
         };
-        let tx = self.event_tx.clone();
+        self.server_probe_in_flight = true;
+        self.next_reconnect_probe_at = None;
+        self.emit(AppEvent::ServerStatusUpdated {
+            config_gen,
+            probe_seq,
+            status: ServerStatus {
+                connected: self.server_connected,
+                checking: true,
+                ..ServerStatus::default()
+            },
+        });
+        let itx = self.internal_tx.clone();
         tokio::spawn(async move {
             let status = match client.whoami().await {
                 Ok(resp) => ServerStatus {
                     connected: true,
+                    checking: false,
                     role: Some(resp.role),
                     version: Some(resp.version),
                     error: None,
@@ -275,14 +364,58 @@ impl WorkerState {
                 },
                 Err(err) => ServerStatus {
                     connected: false,
+                    checking: false,
                     role: None,
                     version: None,
                     error: Some(err.message),
                     last_checked_at: Some(now_secs()),
                 },
             };
-            let _ = tx.send(AppEvent::ServerStatusUpdated { config_gen, status });
+            let _ = itx.send(InternalMsg::ServerProbeFinished {
+                config_gen,
+                probe_seq,
+                status,
+            });
         });
+    }
+
+    fn schedule_reconnect_probe(&mut self, now: Instant) {
+        let wait = Duration::from_secs(self.reconnect_probe_backoff_secs.clamp(5, 60));
+        self.next_reconnect_probe_at = Some(now + wait);
+        self.reconnect_probe_backoff_secs =
+            self.reconnect_probe_backoff_secs.saturating_mul(2).min(60);
+    }
+
+    fn should_trigger_reconnect_probe(&self, now: Instant) -> bool {
+        self.pending_self_sync
+            && !self.server_connected
+            && !self.server_probe_in_flight
+            && self.auto_sync
+            && self.lcu.connected
+            && self.is_configured()
+            && self.next_reconnect_probe_at.is_some_and(|t| now >= t)
+    }
+
+    fn maybe_schedule_reconnect_probe(&mut self, now: Instant) {
+        if self.should_trigger_reconnect_probe(now) {
+            self.next_reconnect_probe_at = None;
+            self.spawn_test_server();
+        }
+    }
+
+    fn maybe_trigger_pending_self_sync(&mut self) {
+        if self.server_connected
+            && self.pending_self_sync
+            && self.sync_retry_budget > 0
+            && self.auto_sync
+            && self.lcu.connected
+            && self.is_configured()
+            && !self.sync_busy
+        {
+            self.pending_self_sync = false;
+            self.sync_retry_budget = self.sync_retry_budget.saturating_sub(1);
+            self.spawn_sync_self();
+        }
     }
 
     fn spawn_verify_admin(&mut self) {
@@ -765,7 +898,13 @@ impl WorkerState {
             self.lcu.platform_id.clone(),
             me.full_name(),
         )];
-        self.start_sync(client, accounts, "本人战绩", SELF_SYNC_PAGES);
+        self.start_sync(
+            client,
+            SyncKind::SelfOnly,
+            accounts,
+            "本人战绩",
+            SELF_SYNC_PAGES,
+        );
     }
 
     fn spawn_sync_roster(&mut self) {
@@ -801,12 +940,19 @@ impl WorkerState {
             self.emit_feedback(FeedbackScope::Roster, false, "名单中暂无可同步账号");
             return;
         }
-        self.start_sync(client, accounts, "全名单", ROSTER_SYNC_PAGES);
+        self.start_sync(
+            client,
+            SyncKind::Roster,
+            accounts,
+            "全名单",
+            ROSTER_SYNC_PAGES,
+        );
     }
 
     fn start_sync(
         &mut self,
         client: ServerClient,
+        kind: SyncKind,
         accounts: Vec<(String, String, String)>,
         label: &'static str,
         max_pages: usize,
@@ -829,7 +975,7 @@ impl WorkerState {
             inserted_matches: 0,
         });
         tokio::spawn(async move {
-            let result = sync_accounts(
+            let report = sync_accounts(
                 config_gen, &client, accounts, label, max_pages, uploader, &tx,
             )
             .await;
@@ -841,41 +987,53 @@ impl WorkerState {
                 last_sync_at: Some(now_secs()),
                 ..SyncStatus::default()
             };
-            let should_refresh_roster = match result {
-                Ok((summary, inserted)) => {
-                    status.last_summary = Some(summary.clone());
-                    let _ = tx.send(AppEvent::SyncUpdated {
-                        config_gen,
-                        status,
-                        inserted_matches: inserted,
-                    });
-                    let _ = tx.send(AppEvent::ActionFeedback {
-                        config_gen,
-                        scope: FeedbackScope::Global,
-                        ok: true,
-                        message: summary,
-                    });
-                    inserted > 0
+            let (should_refresh_roster, ok, is_server_conn_err) = if report.failed_accounts == 0 {
+                status.last_summary = Some(report.summary.clone());
+                let _ = tx.send(AppEvent::SyncUpdated {
+                    config_gen,
+                    status,
+                    inserted_matches: report.inserted_or_updated,
+                });
+                let _ = tx.send(AppEvent::ActionFeedback {
+                    config_gen,
+                    scope: FeedbackScope::Global,
+                    ok: true,
+                    message: report.summary,
+                });
+                (report.inserted_or_updated > 0, true, false)
+            } else {
+                let err_msg = report
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| report.summary.clone());
+                if report.inserted_or_updated > 0 {
+                    status.last_summary = Some(report.summary);
                 }
-                Err(err) => {
-                    status.last_error = Some(err.clone());
-                    let _ = tx.send(AppEvent::SyncUpdated {
-                        config_gen,
-                        status,
-                        inserted_matches: 0,
-                    });
-                    let _ = tx.send(AppEvent::ActionFeedback {
-                        config_gen,
-                        scope: FeedbackScope::Global,
-                        ok: false,
-                        message: err,
-                    });
-                    false
-                }
+                status.last_error = Some(err_msg.clone());
+                status.last_error_is_server_conn = report.has_retryable_server_err;
+                let _ = tx.send(AppEvent::SyncUpdated {
+                    config_gen,
+                    status,
+                    inserted_matches: report.inserted_or_updated,
+                });
+                let _ = tx.send(AppEvent::ActionFeedback {
+                    config_gen,
+                    scope: FeedbackScope::Global,
+                    ok: false,
+                    message: err_msg,
+                });
+                (
+                    report.inserted_or_updated > 0,
+                    false,
+                    report.has_retryable_server_err,
+                )
             };
             let _ = itx.send(InternalMsg::SyncFinished {
                 config_gen,
+                kind,
                 should_refresh_roster,
+                ok,
+                is_server_conn_err,
             });
         });
     }
@@ -891,6 +1049,123 @@ impl WorkerState {
                 Ok(catalog) => send_catalog(&tx, catalog),
                 Err(err) => tracing::warn!("加载游戏资源目录失败: {err}"),
             }
+        });
+    }
+
+    fn spawn_check_update(&mut self, manual: bool) {
+        if self.update_busy {
+            if manual && self.update_kind == Some(UpdateTaskKind::Checking) {
+                if self.update_task_mirror_gen == self.mirror_config_gen {
+                    self.update_manual_promoted = true;
+                    self.emit(AppEvent::UpdateStateChanged(UpdateState {
+                        phase: UpdatePhase::Checking,
+                        message: Some("正在检查 GitHub Release 最新版本...".to_string()),
+                        ..UpdateState::default()
+                    }));
+                    return;
+                }
+                // 加速配置已变化：废弃旧检查任务，改用最新配置重新检查。
+            } else {
+                return;
+            }
+        }
+        self.update_busy = true;
+        self.update_kind = Some(UpdateTaskKind::Checking);
+        self.update_manual_promoted = manual;
+        self.update_task_id = self.update_task_id.wrapping_add(1).max(1);
+        self.update_task_mirror_gen = self.mirror_config_gen;
+        let task_id = self.update_task_id;
+        let mirror_gen = self.mirror_config_gen;
+        let preset = self.github_mirror;
+        let custom_url = self.github_mirror_custom_url.clone();
+        let itx = self.internal_tx.clone();
+        if manual {
+            self.emit(AppEvent::UpdateStateChanged(UpdateState {
+                phase: UpdatePhase::Checking,
+                message: Some("正在检查 GitHub Release 最新版本...".to_string()),
+                ..UpdateState::default()
+            }));
+        }
+        tokio::spawn(async move {
+            let result = updater::check_latest_release(preset, &custom_url).await;
+            let _ = itx.send(InternalMsg::UpdateCheckFinished {
+                task_id,
+                mirror_gen,
+                result,
+            });
+        });
+    }
+
+    fn spawn_install_update(&mut self, release: ReleaseInfo) {
+        if self.update_busy {
+            return;
+        }
+        if !release.official_verified {
+            self.emit(AppEvent::UpdateStateChanged(UpdateState {
+                phase: UpdatePhase::Available,
+                release: Some(release),
+                error: Some(
+                    "该版本尚未通过官方 GitHub API 与 .sha256 校验资产核验，请前往 GitHub Release 手动下载"
+                        .to_string(),
+                ),
+                last_checked_at: Some(now_secs()),
+                ..UpdateState::default()
+            }));
+            return;
+        }
+        self.update_busy = true;
+        self.update_kind = Some(UpdateTaskKind::Downloading);
+        self.update_manual_promoted = true;
+        self.update_task_id = self.update_task_id.wrapping_add(1).max(1);
+        let task_id = self.update_task_id;
+        let preset = self.github_mirror;
+        let custom_url = self.github_mirror_custom_url.clone();
+        let tx = self.event_tx.clone();
+        let itx = self.internal_tx.clone();
+        let last_done = Arc::new(AtomicU64::new(0));
+        let last_total = Arc::new(AtomicU64::new(release.installer_size.unwrap_or(0)));
+        self.emit(AppEvent::UpdateStateChanged(UpdateState {
+            phase: UpdatePhase::Downloading,
+            release: Some(release.clone()),
+            total_bytes: release.installer_size,
+            message: Some("正在校验官方摘要并下载安装包...".to_string()),
+            last_checked_at: Some(now_secs()),
+            ..UpdateState::default()
+        }));
+        tokio::spawn(async move {
+            let progress_tx = tx.clone();
+            let progress_release = release.clone();
+            let done_ref = Arc::clone(&last_done);
+            let total_ref = Arc::clone(&last_total);
+            let result = updater::download_and_verify_installer(
+                &release,
+                preset,
+                &custom_url,
+                move |downloaded, total| {
+                    done_ref.store(downloaded, Ordering::Relaxed);
+                    total_ref.store(total.unwrap_or(0), Ordering::Relaxed);
+                    let _ = progress_tx.send(AppEvent::UpdateStateChanged(UpdateState {
+                        phase: UpdatePhase::Downloading,
+                        release: Some(progress_release.clone()),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        message: Some(
+                            "正在下载安装包（镜像失败将自动回退官方直连）...".to_string(),
+                        ),
+                        last_checked_at: Some(now_secs()),
+                        ..UpdateState::default()
+                    }));
+                },
+            )
+            .await;
+            let total_raw = last_total.load(Ordering::Relaxed);
+            let _ = itx.send(InternalMsg::UpdateDownloadFinished {
+                task_id,
+                release,
+                downloaded: last_done.load(Ordering::Relaxed),
+                total: (total_raw > 0).then_some(total_raw),
+                result,
+            });
         });
     }
 
@@ -999,7 +1274,9 @@ impl WorkerState {
                 let next_url = server_url.trim().trim_end_matches('/').to_string();
                 let next_token = token.trim().to_string();
                 let next_admin = admin_token.trim().to_string();
-                let endpoint_changed = self.server_url != next_url || self.token != next_token;
+                let endpoint_changed = self.server_url != next_url
+                    || self.token != next_token
+                    || (next_token.is_empty() && self.admin_token != next_admin);
                 self.config_gen = config_gen;
                 self.admin_verify_seq = self.admin_verify_seq.wrapping_add(1).max(1);
                 self.admin_verified = false;
@@ -1011,10 +1288,17 @@ impl WorkerState {
                 self.uploader_name = uploader_name.trim().to_string();
                 if endpoint_changed {
                     self.cached_roster = load_roster_cache(&self.server_url);
+                    self.server_connected = false;
+                    self.server_probe_in_flight = false;
+                    self.next_reconnect_probe_at = None;
+                    self.reconnect_probe_backoff_secs = 5;
+                    self.pending_self_sync =
+                        self.auto_sync && self.lcu.connected && self.is_configured();
+                    self.sync_retry_budget = 1;
+                    self.auto_enrolled_puuids.clear();
+                    self.enroll_in_flight.clear();
+                    self.auto_enroll_failed_at.clear();
                 }
-                self.auto_enrolled_puuids.clear();
-                self.enroll_in_flight.clear();
-                self.auto_enroll_failed_at.clear();
                 let effective_token = if self.token.is_empty() {
                     self.admin_token.as_str()
                 } else {
@@ -1025,6 +1309,22 @@ impl WorkerState {
                 self.spawn_test_server();
                 self.spawn_verify_admin();
                 self.spawn_refresh_roster();
+            }
+            AppCommand::UpdateSyncPreferences {
+                auto_sync,
+                auto_enroll_self,
+                uploader_name,
+            } => {
+                let turned_on = !self.auto_sync && auto_sync;
+                self.auto_sync = auto_sync;
+                self.auto_enroll_self = auto_enroll_self;
+                self.uploader_name = uploader_name.trim().to_string();
+                if turned_on {
+                    self.maybe_trigger_pending_self_sync();
+                }
+                if self.auto_enroll_self {
+                    self.maybe_auto_enroll_self();
+                }
             }
             AppCommand::TestServerConnection => {
                 self.spawn_test_server();
@@ -1437,6 +1737,34 @@ impl WorkerState {
                     }
                 });
             }
+            AppCommand::UpdateMirrorConfig {
+                auto_check_update,
+                github_mirror,
+                github_mirror_custom_url,
+            } => {
+                let next_custom = github_mirror_custom_url.trim().to_string();
+                if self.github_mirror != github_mirror
+                    || self.github_mirror_custom_url != next_custom
+                {
+                    self.mirror_config_gen = self.mirror_config_gen.wrapping_add(1).max(1);
+                }
+                self.auto_check_update = auto_check_update;
+                self.github_mirror = github_mirror;
+                self.github_mirror_custom_url = next_custom;
+            }
+            AppCommand::CheckForUpdate { manual } => {
+                self.spawn_check_update(manual);
+            }
+            AppCommand::StartUpdateInstall { release } => {
+                self.spawn_install_update(release);
+            }
+            AppCommand::ReleaseUpdateLock { task_id } => {
+                if self.update_task_id == task_id {
+                    self.update_busy = false;
+                    self.update_kind = None;
+                    self.update_manual_promoted = false;
+                }
+            }
         }
     }
 }
@@ -1454,6 +1782,13 @@ async fn run_loop(
     state.spawn_test_server();
     state.spawn_verify_admin();
     state.spawn_refresh_roster();
+    if state.auto_check_update {
+        let itx = state.internal_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = itx.send(InternalMsg::AutoCheckUpdateTimer);
+        });
+    }
     state.poll_lcu().await;
 
     let mut tick = interval(Duration::from_secs(POLL_INTERVAL_SECS));
@@ -1465,6 +1800,7 @@ async fn run_loop(
         tokio::select! {
             _ = tick.tick() => {
                 state.poll_lcu().await;
+                state.maybe_schedule_reconnect_probe(Instant::now());
             }
             Some(cmd) = cmd_rx.recv() => {
                 state.handle_command(cmd);
@@ -1512,13 +1848,183 @@ async fn run_loop(
                             state.spawn_refresh_roster();
                         }
                     }
+                    InternalMsg::ServerProbeFinished {
+                        config_gen,
+                        probe_seq,
+                        status,
+                    } => {
+                        if config_gen != state.config_gen || probe_seq != state.server_probe_seq {
+                            continue;
+                        }
+                        state.server_probe_in_flight = false;
+                        let connected = status.connected;
+                        state.server_connected = connected;
+                        state.emit(AppEvent::ServerStatusUpdated {
+                            config_gen,
+                            probe_seq,
+                            status,
+                        });
+                        if connected {
+                            state.next_reconnect_probe_at = None;
+                            state.reconnect_probe_backoff_secs = 5;
+                            state.sync_retry_budget = 1;
+                            state.maybe_trigger_pending_self_sync();
+                        } else if state.pending_self_sync && state.auto_sync && state.lcu.connected {
+                            state.schedule_reconnect_probe(Instant::now());
+                        }
+                    }
                     InternalMsg::SyncFinished {
                         config_gen,
+                        kind,
                         should_refresh_roster,
+                        ok,
+                        is_server_conn_err,
                     } => {
                         state.sync_busy = false;
-                        if config_gen == state.config_gen && should_refresh_roster {
-                            state.spawn_refresh_roster();
+                        if config_gen == state.config_gen {
+                            if kind == SyncKind::SelfOnly {
+                                if ok {
+                                    state.pending_self_sync = false;
+                                    state.next_reconnect_probe_at = None;
+                                    state.reconnect_probe_backoff_secs = 5;
+                                } else if is_server_conn_err {
+                                    state.pending_self_sync = true;
+                                    if state.sync_retry_budget == 0 || !state.server_connected {
+                                        state.server_connected = false;
+                                        if !state.server_probe_in_flight {
+                                            state.schedule_reconnect_probe(Instant::now());
+                                        }
+                                    }
+                                }
+                            }
+                            if should_refresh_roster {
+                                state.spawn_refresh_roster();
+                            }
+                        }
+                        state.maybe_trigger_pending_self_sync();
+                    }
+                    InternalMsg::UpdateCheckFinished {
+                        task_id,
+                        mirror_gen,
+                        result,
+                    } => {
+                        if task_id != state.update_task_id {
+                            continue;
+                        }
+                        let manual = state.update_manual_promoted;
+                        state.update_busy = false;
+                        state.update_kind = None;
+                        state.update_manual_promoted = false;
+                        if mirror_gen != state.mirror_config_gen && !manual {
+                            tracing::debug!("丢弃过期的自动更新检查结果（加速配置已切换）");
+                            continue;
+                        }
+                        match result {
+                            Ok(UpdateCheckOutcome::UpToDate {
+                                current_version,
+                                latest_version,
+                                note,
+                            }) => {
+                                let base = if current_version == latest_version {
+                                    format!("当前已是最新版本 v{current_version}")
+                                } else {
+                                    format!("未发现更新（当前 v{current_version}，远端最新 v{latest_version}）")
+                                };
+                                let msg = match note {
+                                    Some(n) => format!("{base}（{n}）"),
+                                    None => base,
+                                };
+                                state.emit(AppEvent::UpdateStateChanged(UpdateState {
+                                    phase: UpdatePhase::UpToDate,
+                                    message: Some(msg),
+                                    last_checked_at: Some(now_secs()),
+                                    ..UpdateState::default()
+                                }));
+                            }
+                            Ok(UpdateCheckOutcome::Available(release)) => {
+                                let msg = if release.official_verified {
+                                    format!("发现新版本 v{}，请点击确认下载并安装", release.version)
+                                } else {
+                                    format!(
+                                        "发现新版本 v{}，但无法核验官方校验文件，请前往 GitHub Release 手动下载",
+                                        release.version
+                                    )
+                                };
+                                state.emit(AppEvent::UpdateStateChanged(UpdateState {
+                                    phase: UpdatePhase::Available,
+                                    message: Some(msg),
+                                    release: Some(release),
+                                    last_checked_at: Some(now_secs()),
+                                    ..UpdateState::default()
+                                }));
+                            }
+                            Err(err) => {
+                                if manual {
+                                    state.emit(AppEvent::UpdateStateChanged(UpdateState {
+                                        phase: UpdatePhase::Error,
+                                        error: Some(err),
+                                        last_checked_at: Some(now_secs()),
+                                        ..UpdateState::default()
+                                    }));
+                                } else {
+                                    tracing::debug!(
+                                        "启动时自动检查更新未成功（已静默忽略）: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    InternalMsg::UpdateDownloadFinished {
+                        task_id,
+                        release,
+                        downloaded,
+                        total,
+                        result,
+                    } => {
+                        if task_id != state.update_task_id {
+                            continue;
+                        }
+                        match result {
+                            Ok(verified) => {
+                                // 保持 update_busy = true 直到 UI 成功退出或发送 ReleaseUpdateLock。
+                                state.update_kind = Some(UpdateTaskKind::Installing);
+                                state.emit(AppEvent::UpdateStateChanged(UpdateState {
+                                    phase: UpdatePhase::Installing,
+                                    release: Some(release.clone()),
+                                    active_task_id: Some(task_id),
+                                    downloaded_bytes: downloaded,
+                                    total_bytes: total,
+                                    message: Some(
+                                        "安装包已通过官方 SHA-256 校验，正在启动安装程序..."
+                                            .to_string(),
+                                    ),
+                                    last_checked_at: Some(now_secs()),
+                                    ..UpdateState::default()
+                                }));
+                                state.emit(AppEvent::UpdateInstallerReady {
+                                    task_id,
+                                    version: release.version,
+                                    installer_path: verified.path.to_string_lossy().to_string(),
+                                    expected_sha256: verified.sha256,
+                                });
+                            }
+                            Err(err) => {
+                                state.update_busy = false;
+                                state.update_kind = None;
+                                state.update_manual_promoted = false;
+                                state.emit(AppEvent::UpdateStateChanged(UpdateState {
+                                    phase: UpdatePhase::Error,
+                                    release: Some(release),
+                                    error: Some(err),
+                                    last_checked_at: Some(now_secs()),
+                                    ..UpdateState::default()
+                                }));
+                            }
+                        }
+                    }
+                    InternalMsg::AutoCheckUpdateTimer => {
+                        if state.auto_check_update && !state.update_busy {
+                            state.spawn_check_update(false);
                         }
                     }
                     InternalMsg::IconFinished { icon_gen, key, ok } => {
@@ -1615,6 +2121,97 @@ async fn run_loop(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyncRunReport {
+    summary: String,
+    inserted_or_updated: usize,
+    failed_accounts: usize,
+    total_accounts: usize,
+    last_error: Option<String>,
+    has_retryable_server_err: bool,
+}
+
+#[derive(Default)]
+struct AccountSyncAccumulator {
+    failed: bool,
+    retryable_server_err: bool,
+    last_error: Option<String>,
+}
+
+impl AccountSyncAccumulator {
+    fn record_lcu_error(&mut self, account_label: &str, err: impl std::fmt::Display) {
+        self.failed = true;
+        self.last_error = Some(format!("{account_label}: {err}"));
+    }
+
+    fn record_server_error(&mut self, account_label: &str, err: &ApiError) {
+        self.failed = true;
+        self.retryable_server_err |= err.is_retryable_server_error();
+        self.last_error = Some(format!("{account_label}: {}", err.message));
+    }
+
+    fn commit_into(
+        self,
+        failed_accounts: &mut usize,
+        last_error: &mut Option<String>,
+        has_retryable_server_err: &mut bool,
+    ) {
+        if self.failed {
+            *failed_accounts += 1;
+            if let Some(err) = self.last_error {
+                *last_error = Some(err);
+            }
+            *has_retryable_server_err |= self.retryable_server_err;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_sync_report(
+    total_accounts: usize,
+    total_inserted: usize,
+    total_updated: usize,
+    total_valid: usize,
+    total_skipped: usize,
+    failed_accounts: usize,
+    last_error: Option<String>,
+    has_retryable_server_err: bool,
+) -> SyncRunReport {
+    let clamped_failed = failed_accounts.min(total_accounts);
+    let inserted_or_updated = total_inserted + total_updated;
+    let normalized_err = if clamped_failed == 0 {
+        None
+    } else {
+        last_error
+            .filter(|msg| !msg.trim().is_empty())
+            .or_else(|| Some("同步失败，请确认 LOL 客户端已运行".to_string()))
+    };
+    let updated_part = if total_updated > 0 {
+        format!("，回填 {total_updated} 局")
+    } else {
+        String::new()
+    };
+    let summary = if clamped_failed == total_accounts && total_accounts > 0 {
+        format!("同步失败：{clamped_failed}/{total_accounts} 个账号未完成")
+    } else if clamped_failed > 0 {
+        format!(
+            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}，失败 {clamped_failed} 个账号"
+        )
+    } else {
+        format!(
+            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}"
+        )
+    };
+    SyncRunReport {
+        summary,
+        inserted_or_updated,
+        failed_accounts: clamped_failed,
+        total_accounts,
+        last_error: normalized_err,
+        has_retryable_server_err: clamped_failed > 0 && has_retryable_server_err,
+    }
+}
+
 async fn sync_accounts(
     config_gen: u64,
     client: &ServerClient,
@@ -1623,14 +2220,15 @@ async fn sync_accounts(
     max_pages: usize,
     uploader: Option<String>,
     tx: &Sender<AppEvent>,
-) -> Result<(String, usize), String> {
+) -> SyncRunReport {
     let total = accounts.len();
     let mut total_inserted = 0_usize;
     let mut total_updated = 0_usize;
     let mut total_valid = 0_usize;
     let mut total_skipped = 0_usize;
     let mut failed_accounts = 0_usize;
-    let mut last_err = String::new();
+    let mut last_err: Option<String> = None;
+    let mut has_retryable_server_err = false;
 
     for (idx, (puuid, fallback_platform, account_label)) in accounts.into_iter().enumerate() {
         let _ = tx.send(AppEvent::SyncUpdated {
@@ -1645,11 +2243,17 @@ async fn sync_accounts(
             inserted_matches: 0,
         });
 
+        let mut account_outcome = AccountSyncAccumulator::default();
+
         let (detected_platform, game_ids) = match get_recent_game_ids(&puuid, max_pages).await {
             Ok(res) => res,
             Err(err) => {
-                failed_accounts += 1;
-                last_err = format!("{account_label}: {err}");
+                account_outcome.record_lcu_error(&account_label, err);
+                account_outcome.commit_into(
+                    &mut failed_accounts,
+                    &mut last_err,
+                    &mut has_retryable_server_err,
+                );
                 continue;
             }
         };
@@ -1671,8 +2275,12 @@ async fn sync_accounts(
         {
             Ok(resp) => resp.known_game_ids.into_iter().collect(),
             Err(err) => {
-                failed_accounts += 1;
-                last_err = format!("{account_label}: {}", err.message);
+                account_outcome.record_server_error(&account_label, &err);
+                account_outcome.commit_into(
+                    &mut failed_accounts,
+                    &mut last_err,
+                    &mut has_retryable_server_err,
+                );
                 continue;
             }
         };
@@ -1694,8 +2302,7 @@ async fn sync_accounts(
                             total_skipped += skp;
                         }
                         Err(err) => {
-                            failed_accounts += 1;
-                            last_err = err.message;
+                            account_outcome.record_server_error(&account_label, &err);
                         }
                     }
                 }
@@ -1710,35 +2317,27 @@ async fn sync_accounts(
                     total_skipped += skp;
                 }
                 Err(err) => {
-                    failed_accounts += 1;
-                    last_err = err.message;
+                    account_outcome.record_server_error(&account_label, &err);
                 }
             }
         }
+        account_outcome.commit_into(
+            &mut failed_accounts,
+            &mut last_err,
+            &mut has_retryable_server_err,
+        );
     }
 
-    if failed_accounts == total && total > 0 {
-        return Err(if last_err.is_empty() {
-            "同步失败，请确认 LOL 客户端已运行".to_string()
-        } else {
-            last_err
-        });
-    }
-    let updated_part = if total_updated > 0 {
-        format!("，回填 {total_updated} 局")
-    } else {
-        String::new()
-    };
-    let summary = if failed_accounts > 0 {
-        format!(
-            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}，失败 {failed_accounts} 项"
-        )
-    } else {
-        format!(
-            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}"
-        )
-    };
-    Ok((summary, total_inserted + total_updated))
+    finalize_sync_report(
+        total,
+        total_inserted,
+        total_updated,
+        total_valid,
+        total_skipped,
+        failed_accounts,
+        last_err,
+        has_retryable_server_err,
+    )
 }
 
 async fn flush_ingest(
@@ -1883,4 +2482,118 @@ fn send_catalog(tx: &Sender<AppEvent>, catalog: GameAssetCatalog) {
 
 fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_sync_batches_count_as_one_failed_account_and_classify_retryable() {
+        let mut failed_accounts = 0_usize;
+        let mut last_error = None;
+        let mut has_retryable = false;
+
+        let mut retryable_acc = AccountSyncAccumulator::default();
+        retryable_acc.record_server_error("甲#0001", &ApiError::retryable_network("连接超时"));
+        retryable_acc.record_server_error(
+            "甲#0001",
+            &ApiError {
+                status: Some(503),
+                message: "服务暂不可用".to_string(),
+                retryable: true,
+            },
+        );
+        retryable_acc.commit_into(&mut failed_accounts, &mut last_error, &mut has_retryable);
+
+        let report =
+            finalize_sync_report(1, 0, 0, 0, 0, failed_accounts, last_error, has_retryable);
+        assert_eq!(report.failed_accounts, 1);
+        assert_eq!(report.total_accounts, 1);
+        assert!(report.has_retryable_server_err);
+        assert!(report
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("服务暂不可用"));
+
+        let mut auth_failed_accounts = 0_usize;
+        let mut auth_last_error = None;
+        let mut auth_has_retryable = false;
+        let mut auth_acc = AccountSyncAccumulator::default();
+        auth_acc.record_server_error(
+            "乙#0002",
+            &ApiError {
+                status: Some(401),
+                message: "令牌无效".to_string(),
+                retryable: false,
+            },
+        );
+        auth_acc.record_server_error(
+            "乙#0002",
+            &ApiError {
+                status: Some(403),
+                message: "无权限".to_string(),
+                retryable: false,
+            },
+        );
+        auth_acc.commit_into(
+            &mut auth_failed_accounts,
+            &mut auth_last_error,
+            &mut auth_has_retryable,
+        );
+
+        let auth_report = finalize_sync_report(
+            2,
+            1,
+            0,
+            1,
+            0,
+            auth_failed_accounts,
+            auth_last_error,
+            auth_has_retryable,
+        );
+        assert_eq!(auth_report.failed_accounts, 1);
+        assert!(!auth_report.has_retryable_server_err);
+        assert!(auth_report.summary.contains("失败 1 个账号"));
+    }
+
+    #[test]
+    fn reconnect_probe_backoff_caps_at_60s_and_requires_pending_state() {
+        let (event_tx, _event_rx) = mpsc::channel();
+        let (internal_tx, _internal_rx) = tokio_mpsc::unbounded_channel();
+        let cfg = AppConfig {
+            server_url: "https://example.com".to_string(),
+            api_token: "tok".to_string(),
+            auto_sync: true,
+            ..AppConfig::default()
+        };
+        let mut state = WorkerState::new(cfg, None, event_tx, internal_tx);
+        state.lcu.connected = true;
+        state.pending_self_sync = true;
+        state.server_connected = false;
+        state.server_probe_in_flight = false;
+
+        let base = Instant::now();
+        assert!(!state.should_trigger_reconnect_probe(base));
+
+        let expected_waits = [5_u64, 10, 20, 40, 60, 60];
+        for secs in expected_waits {
+            state.schedule_reconnect_probe(base);
+            assert!(!state.should_trigger_reconnect_probe(base + Duration::from_secs(secs - 1)));
+            assert!(state.should_trigger_reconnect_probe(base + Duration::from_secs(secs)));
+        }
+        assert_eq!(state.reconnect_probe_backoff_secs, 60);
+
+        state.server_probe_in_flight = true;
+        assert!(!state.should_trigger_reconnect_probe(base + Duration::from_secs(120)));
+        state.server_probe_in_flight = false;
+
+        // 恢复连接后退避重置回 5s
+        state.server_connected = true;
+        state.next_reconnect_probe_at = None;
+        state.reconnect_probe_backoff_secs = 5;
+        assert!(!state.should_trigger_reconnect_probe(base + Duration::from_secs(120)));
+        assert_eq!(state.reconnect_probe_backoff_secs, 5);
+    }
 }

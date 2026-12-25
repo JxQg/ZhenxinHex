@@ -14,12 +14,14 @@ mod state;
 mod theme;
 mod tray;
 mod ui;
+mod updater;
 mod views;
 
 use config::{
     asset_cache_stats, clear_asset_cache, load_config, load_roster_cache, save_config,
-    AccentPreset, AppConfig, ThemePreference, UiDensity, DEFAULT_DOCK_WIDTH, DEFAULT_RAIL_WIDTH,
-    MAX_DOCK_WIDTH, MAX_RAIL_WIDTH, MIN_DOCK_WIDTH, MIN_MAIN_STAGE_WIDTH, MIN_RAIL_WIDTH,
+    AccentPreset, AppConfig, GithubMirrorPreset, ThemePreference, UiDensity, DEFAULT_DOCK_WIDTH,
+    DEFAULT_RAIL_WIDTH, MAX_DOCK_WIDTH, MAX_RAIL_WIDTH, MIN_DOCK_WIDTH, MIN_MAIN_STAGE_WIDTH,
+    MIN_RAIL_WIDTH,
 };
 use gpui::component::input::{InputEvent, InputState};
 use gpui::component::scroll::ScrollableElement as _;
@@ -38,7 +40,7 @@ use state::{
     sanitize_riot_query, AdminAuthStatus, AppCommand, AppEvent, DockTab, FeedbackScope,
     FriendSnapshot, LcuStatus, LookupState, LookupTarget, NavTab, ParticipantAddTarget,
     RecordQueryKey, RecordViewState, RoomMode, RoomViewState, RosterState, ServerStatus,
-    SyncStatus,
+    SyncStatus, UpdatePhase, UpdateState,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -92,6 +94,7 @@ struct ZhenxinApp {
     user_picked_player: bool,
     active_drag: Option<ResizeDrag>,
     config_gen: u64,
+    last_server_probe_seq: u64,
     icon_gen: u64,
     enrolling_puuids: HashSet<String>,
     runtime: RuntimeHandle,
@@ -104,6 +107,9 @@ struct ZhenxinApp {
     server: ServerStatus,
     admin_auth: AdminAuthStatus,
     sync: SyncStatus,
+    update: UpdateState,
+    mirror_picker: GithubMirrorPreset,
+    install_kind: updater::InstallKind,
     roster: RosterState,
     record: RecordViewState,
     room: RoomViewState,
@@ -140,6 +146,7 @@ struct ZhenxinApp {
     cfg_api_token: Entity<InputState>,
     cfg_admin_token: Entity<InputState>,
     cfg_uploader_name: Entity<InputState>,
+    cfg_github_mirror_custom: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -240,6 +247,11 @@ impl ZhenxinApp {
                 .placeholder("留空则自动使用当前召唤师名")
                 .default_value(cfg.uploader_name.clone())
         });
+        let cfg_github_mirror_custom = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 https://mirror.example.com/ 或含 {url} 的模板")
+                .default_value(cfg.github_mirror_custom_url.clone())
+        });
         cfg_api_token.update(cx, |s, cx| s.set_masked(true, window, cx));
         cfg_admin_token.update(cx, |s, cx| s.set_masked(true, window, cx));
 
@@ -292,6 +304,16 @@ impl ZhenxinApp {
         });
 
         let app_icon = decode_png_render_image(APP_ICON_PNG);
+        let init_mirror_picker = cfg.github_mirror;
+        let install_kind = updater::detect_install_kind();
+        let initial_update = match updater::take_last_update_failure() {
+            Some(err) => UpdateState {
+                phase: UpdatePhase::Error,
+                error: Some(err),
+                ..UpdateState::default()
+            },
+            None => UpdateState::default(),
+        };
         let runtime = RuntimeHandle::start(cfg.clone());
         let app = Self {
             cfg,
@@ -302,7 +324,8 @@ impl ZhenxinApp {
             show_add_member_drawer: false,
             user_picked_player: false,
             active_drag: None,
-            config_gen: 0,
+            config_gen: 1,
+            last_server_probe_seq: 0,
             icon_gen: 0,
             enrolling_puuids: HashSet::new(),
             runtime,
@@ -315,6 +338,9 @@ impl ZhenxinApp {
             server: ServerStatus::default(),
             admin_auth: AdminAuthStatus::default(),
             sync: SyncStatus::default(),
+            update: initial_update,
+            mirror_picker: init_mirror_picker,
+            install_kind,
             roster: roster_state,
             record: RecordViewState::default(),
             room: RoomViewState::default(),
@@ -351,6 +377,7 @@ impl ZhenxinApp {
             cfg_api_token,
             cfg_admin_token,
             cfg_uploader_name,
+            cfg_github_mirror_custom,
             _subscriptions: vec![
                 search_sub,
                 roster_query_sub,
@@ -446,12 +473,36 @@ impl ZhenxinApp {
                 }
                 self.update_tray_tooltip();
             }
-            AppEvent::ServerStatusUpdated { config_gen, status } => {
-                if config_gen != self.config_gen {
+            AppEvent::ServerStatusUpdated {
+                config_gen,
+                probe_seq,
+                status,
+            } => {
+                if config_gen != self.config_gen || probe_seq < self.last_server_probe_seq {
                     return;
                 }
-                let became_online = !self.server.connected && status.connected;
+                self.last_server_probe_seq = probe_seq;
+                let became_online = !self.server.connected && !status.checking && status.connected;
+                let is_settled = !status.checking;
+                let is_online = status.connected;
                 self.server = status;
+                if is_settled && is_online {
+                    if !self.sync.running && self.sync.last_error_is_server_conn {
+                        self.sync.last_error = None;
+                        self.sync.last_error_is_server_conn = false;
+                    }
+                    if self.settings_notice.as_deref() == Some("配置已保存，正在校验连接与密钥...")
+                    {
+                        self.settings_notice = Some("服务端连接成功".to_string());
+                    }
+                } else if is_settled
+                    && matches!(
+                        self.settings_notice.as_deref(),
+                        Some("配置已保存，正在校验连接与密钥...") | Some("服务端连接成功")
+                    )
+                {
+                    self.settings_notice = None;
+                }
                 if became_online {
                     self.reconcile_default_record_player(false);
                 }
@@ -712,7 +763,7 @@ impl ZhenxinApp {
                 ok,
                 message,
             } => {
-                if config_gen != 0 && config_gen != self.config_gen {
+                if config_gen != self.config_gen {
                     return;
                 }
                 self.apply_feedback(scope, ok, message);
@@ -794,6 +845,42 @@ impl ZhenxinApp {
             AppEvent::AssetCatalogLoaded(catalog) => {
                 self.asset_catalog = catalog;
                 self.retry_missing_visible_icons();
+            }
+            AppEvent::UpdateStateChanged(state) => {
+                self.update = state;
+            }
+            AppEvent::UpdateInstallerReady {
+                task_id,
+                version,
+                installer_path,
+                expected_sha256,
+            } => {
+                if self.update.phase != UpdatePhase::Installing
+                    || self.update.active_task_id != Some(task_id)
+                {
+                    self.runtime.send(AppCommand::ReleaseUpdateLock { task_id });
+                    return;
+                }
+                let path = std::path::Path::new(&installer_path);
+                match updater::launch_installer_and_prepare_exit(
+                    path,
+                    &expected_sha256,
+                    &version,
+                    &self.install_kind,
+                ) {
+                    Ok(()) => {
+                        tracing::info!("已启动 v{version} 安装程序，准备退出当前客户端");
+                        self.allow_close.set(true);
+                        cx.quit();
+                    }
+                    Err(err) => {
+                        self.runtime.send(AppCommand::ReleaseUpdateLock { task_id });
+                        self.update.phase = UpdatePhase::Error;
+                        self.update.active_task_id = None;
+                        self.update.message = None;
+                        self.update.error = Some(err);
+                    }
+                }
             }
         }
     }
@@ -908,7 +995,14 @@ impl ZhenxinApp {
                 }
             }
             FeedbackScope::Global => {
-                self.settings_notice = Some(message.clone());
+                let keep_conn_notice = self.server.checking
+                    || matches!(
+                        self.settings_notice.as_deref(),
+                        Some("配置已保存，正在校验连接与密钥...") | Some("服务端连接成功")
+                    );
+                if !keep_conn_notice {
+                    self.settings_notice = Some(message.clone());
+                }
                 if !ok {
                     match self.active_tab {
                         NavTab::Admin => self.admin_feedback = Some((false, message)),
@@ -1413,17 +1507,22 @@ impl ZhenxinApp {
         let next_url = url.trim().trim_end_matches('/').to_string();
         let next_token = token.trim().to_string();
         let next_admin = admin_token.trim().to_string();
+        let next_uploader = uploader.trim().to_string();
         let endpoint_changed = self.cfg.server_url != next_url
             || self.cfg.api_token != next_token
             || (next_token.is_empty() && self.cfg.admin_token != next_admin);
-        self.cfg.server_url = next_url;
-        self.cfg.api_token = next_token;
-        self.cfg.admin_token = next_admin;
-        self.cfg.uploader_name = uploader.trim().to_string();
-        match save_config(&self.cfg) {
+        let admin_changed = self.cfg.admin_token != next_admin;
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.server_url = next_url;
+        next_cfg.api_token = next_token;
+        next_cfg.admin_token = next_admin;
+        next_cfg.uploader_name = next_uploader;
+        match save_config(&next_cfg) {
             Ok(()) => {
-                if endpoint_changed {
+                self.cfg = next_cfg;
+                let config_gen = if endpoint_changed {
                     self.server = ServerStatus::default();
+                    self.sync = SyncStatus::default();
                     self.roster = RosterState::default();
                     if let Some(resp) = load_roster_cache(&self.cfg.server_url) {
                         self.roster.apply_response(resp, true);
@@ -1433,8 +1532,23 @@ impl ZhenxinApp {
                     self.room.in_custom_lobby = false;
                     self.room.live_members.clear();
                     self.invalidate_room_plans();
-                }
-                let config_gen = self.next_config_gen();
+                    self.last_server_probe_seq = 0;
+                    self.next_config_gen()
+                } else {
+                    if admin_changed {
+                        let has_admin = !self.cfg.admin_token.is_empty();
+                        self.admin_auth = AdminAuthStatus {
+                            configured: has_admin,
+                            verified: false,
+                            checking: has_admin && !self.cfg.server_url.is_empty(),
+                            error: None,
+                        };
+                        if self.active_tab == NavTab::Admin {
+                            self.active_tab = NavTab::Record;
+                        }
+                    }
+                    self.config_gen
+                };
                 self.settings_notice = Some("配置已保存，正在校验连接与密钥...".to_string());
                 self.runtime.send(AppCommand::ReloadConfig {
                     config_gen,
@@ -1509,17 +1623,14 @@ impl ZhenxinApp {
     }
 
     fn toggle_auto_sync(&mut self, enabled: bool) {
-        self.cfg.auto_sync = enabled;
-        if let Err(err) = save_config(&self.cfg) {
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.auto_sync = enabled;
+        if let Err(err) = save_config(&next_cfg) {
             self.settings_notice = Some(format!("保存自动同步偏好失败: {err}"));
             return;
         }
-        let config_gen = self.next_config_gen();
-        self.runtime.send(AppCommand::ReloadConfig {
-            config_gen,
-            server_url: self.cfg.server_url.clone(),
-            token: self.cfg.api_token.clone(),
-            admin_token: self.cfg.admin_token.clone(),
+        self.cfg.auto_sync = enabled;
+        self.runtime.send(AppCommand::UpdateSyncPreferences {
             auto_sync: enabled,
             auto_enroll_self: self.cfg.auto_enroll_self,
             uploader_name: self.cfg.uploader_name.clone(),
@@ -1527,17 +1638,14 @@ impl ZhenxinApp {
     }
 
     fn toggle_auto_enroll(&mut self, enabled: bool) {
-        self.cfg.auto_enroll_self = enabled;
-        if let Err(err) = save_config(&self.cfg) {
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.auto_enroll_self = enabled;
+        if let Err(err) = save_config(&next_cfg) {
             self.settings_notice = Some(format!("保存自动加入名单偏好失败: {err}"));
             return;
         }
-        let config_gen = self.next_config_gen();
-        self.runtime.send(AppCommand::ReloadConfig {
-            config_gen,
-            server_url: self.cfg.server_url.clone(),
-            token: self.cfg.api_token.clone(),
-            admin_token: self.cfg.admin_token.clone(),
+        self.cfg.auto_enroll_self = enabled;
+        self.runtime.send(AppCommand::UpdateSyncPreferences {
             auto_sync: self.cfg.auto_sync,
             auto_enroll_self: enabled,
             uploader_name: self.cfg.uploader_name.clone(),
@@ -1551,6 +1659,151 @@ impl ZhenxinApp {
             self.settings_notice = Some(format!("保存托盘偏好失败: {err}"));
         } else if enabled && self.tray.is_none() {
             self.settings_notice = Some("系统托盘初始化失败，已降级为正常关闭窗口。".to_string());
+        }
+    }
+
+    fn send_update_mirror_config(&self) {
+        self.runtime.send(AppCommand::UpdateMirrorConfig {
+            auto_check_update: self.cfg.auto_check_update,
+            github_mirror: self.cfg.github_mirror,
+            github_mirror_custom_url: self.cfg.github_mirror_custom_url.clone(),
+        });
+    }
+
+    fn toggle_auto_check_update(&mut self, enabled: bool) {
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.auto_check_update = enabled;
+        if let Err(err) = save_config(&next_cfg) {
+            self.settings_notice = Some(format!("保存自动检查更新偏好失败: {err}"));
+            return;
+        }
+        self.cfg.auto_check_update = enabled;
+        self.send_update_mirror_config();
+    }
+
+    fn select_github_mirror(&mut self, preset: GithubMirrorPreset) {
+        if matches!(
+            self.update.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing
+        ) {
+            return;
+        }
+        if preset == GithubMirrorPreset::Custom {
+            self.mirror_picker = GithubMirrorPreset::Custom;
+            if self.cfg.github_mirror_custom_url.trim().is_empty() {
+                self.settings_notice = Some("请填写自定义加速地址并点击保存后生效".to_string());
+                return;
+            }
+            if self.cfg.github_mirror == GithubMirrorPreset::Custom {
+                return;
+            }
+        } else if self.cfg.github_mirror == preset && self.mirror_picker == preset {
+            return;
+        }
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.github_mirror = preset;
+        if let Err(err) = save_config(&next_cfg) {
+            self.settings_notice = Some(format!("保存 GitHub 加速节点失败: {err}"));
+            return;
+        }
+        self.cfg.github_mirror = preset;
+        self.mirror_picker = preset;
+        self.send_update_mirror_config();
+        self.settings_notice = Some(format!("已切换 GitHub 下载通道：{}", preset.label()));
+    }
+
+    fn save_github_mirror_custom(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing
+        ) {
+            return;
+        }
+        let raw = self
+            .cfg_github_mirror_custom
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let normalized = match config::validate_github_mirror_custom(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                self.update.error = Some(err);
+                return;
+            }
+        };
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.github_mirror = GithubMirrorPreset::Custom;
+        next_cfg.github_mirror_custom_url = normalized.clone();
+        match save_config(&next_cfg) {
+            Ok(()) => {
+                self.cfg = next_cfg;
+                self.mirror_picker = GithubMirrorPreset::Custom;
+                self.send_update_mirror_config();
+                if self.update.phase == UpdatePhase::Error {
+                    self.update.phase = if self.update.release.is_some() {
+                        UpdatePhase::Available
+                    } else {
+                        UpdatePhase::Idle
+                    };
+                }
+                self.update.error = None;
+                self.settings_notice = Some("已保存自定义 GitHub 加速地址".to_string());
+            }
+            Err(err) => {
+                self.settings_notice = Some(format!("保存自定义加速地址失败: {err}"));
+            }
+        }
+    }
+
+    fn trigger_check_update(&mut self) {
+        if matches!(
+            self.update.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing
+        ) {
+            return;
+        }
+        self.send_update_mirror_config();
+        self.runtime
+            .send(AppCommand::CheckForUpdate { manual: true });
+    }
+
+    fn trigger_install_update(&mut self) {
+        if matches!(
+            self.update.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing
+        ) {
+            return;
+        }
+        let Some(release) = self.update.release.clone() else {
+            return;
+        };
+        if let Some(reason) = self.install_kind.block_reason() {
+            self.update.error = Some(reason.to_string());
+            return;
+        }
+        if !release.official_verified {
+            self.update.error = Some(
+                "该版本尚未通过官方 GitHub API 与 .sha256 校验资产核验，请前往 GitHub Release 手动下载"
+                    .to_string(),
+            );
+            return;
+        }
+        self.send_update_mirror_config();
+        self.runtime
+            .send(AppCommand::StartUpdateInstall { release });
+    }
+
+    fn open_update_release_page(&mut self) {
+        let target = self
+            .update
+            .release
+            .as_ref()
+            .map(|r| r.html_url.as_str())
+            .filter(|u| updater::is_official_release_page_url(u))
+            .unwrap_or("https://github.com/JxQg/ZhenxinHex/releases");
+        if let Err(err) = updater::open_release_page(target) {
+            self.update.error = Some(err);
         }
     }
 
@@ -2180,11 +2433,13 @@ impl Render for ZhenxinApp {
 
         let e_sb_sync = entity.clone();
         let e_sb_ref = entity.clone();
+        let e_sb_upd = entity.clone();
         let status_bar = statusbar::render_statusbar(
             &self.lcu,
             &self.server,
             admin_verified,
             &self.sync,
+            &self.update,
             palette,
             density,
             move |_w, cx| {
@@ -2197,6 +2452,13 @@ impl Render for ZhenxinApp {
                 e_sb_ref.update(cx, |this, cx| {
                     this.roster.loading = true;
                     this.runtime.send(AppCommand::RefreshRoster);
+                    cx.notify();
+                });
+            },
+            move |_w, cx| {
+                e_sb_upd.update(cx, |this, cx| {
+                    this.close_match_detail();
+                    this.active_tab = NavTab::Settings;
                     cx.notify();
                 });
             },
@@ -2685,11 +2947,20 @@ impl Render for ZhenxinApp {
                 let e9 = entity.clone();
                 let e10 = entity.clone();
                 let e11 = entity.clone();
+                let e12 = entity.clone();
+                let e13 = entity.clone();
+                let e14 = entity.clone();
+                let e15 = entity.clone();
+                let e16 = entity.clone();
+                let e17 = entity.clone();
                 settings::render_settings_view(
                     &self.cfg,
                     is_dark,
                     &self.server,
                     &self.admin_auth,
+                    &self.update,
+                    self.mirror_picker,
+                    &self.install_kind,
                     self.cache_bytes,
                     self.cache_files,
                     self.settings_notice.as_deref(),
@@ -2698,6 +2969,7 @@ impl Render for ZhenxinApp {
                         api_token: &self.cfg_api_token,
                         admin_token: &self.cfg_admin_token,
                         uploader_name: &self.cfg_uploader_name,
+                        github_mirror_custom_url: &self.cfg_github_mirror_custom,
                     },
                     palette,
                     density,
@@ -2782,6 +3054,42 @@ impl Render for ZhenxinApp {
                         on_clear_cache: Rc::new(move |_w, cx| {
                             e7.update(cx, |this, cx| {
                                 this.clear_cache();
+                                cx.notify();
+                            });
+                        }),
+                        on_check_update: Rc::new(move |_w, cx| {
+                            e12.update(cx, |this, cx| {
+                                this.trigger_check_update();
+                                cx.notify();
+                            });
+                        }),
+                        on_install_update: Rc::new(move |_w, cx| {
+                            e13.update(cx, |this, cx| {
+                                this.trigger_install_update();
+                                cx.notify();
+                            });
+                        }),
+                        on_open_release_page: Rc::new(move |_w, cx| {
+                            e17.update(cx, |this, cx| {
+                                this.open_update_release_page();
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_auto_check_update: Rc::new(move |enabled, _w, cx| {
+                            e14.update(cx, |this, cx| {
+                                this.toggle_auto_check_update(enabled);
+                                cx.notify();
+                            });
+                        }),
+                        on_select_github_mirror: Rc::new(move |preset, _w, cx| {
+                            e15.update(cx, |this, cx| {
+                                this.select_github_mirror(preset);
+                                cx.notify();
+                            });
+                        }),
+                        on_save_github_mirror_custom: Rc::new(move |_w, cx| {
+                            e16.update(cx, |this, cx| {
+                                this.save_github_mirror_custom(cx);
                                 cx.notify();
                             });
                         }),
@@ -3403,5 +3711,17 @@ mod tests {
         assert!(comfy.fs_base > compact.fs_base);
         assert!(comfy.pad_card > compact.pad_card);
         assert!(comfy.titlebar_h > compact.titlebar_h);
+
+        // 兼容旧版未含更新与加速配置字段的 JSON，默认开启检查提醒且直连 GitHub
+        assert!(legacy.auto_check_update);
+        assert_eq!(legacy.github_mirror, GithubMirrorPreset::Direct);
+        assert_eq!(legacy.github_mirror_custom_url, "");
+
+        // 浅色主题下海克斯图标槽位仍须使用不透明深色兜底背景与亮色占位前景色
+        assert!(light_default.aug_bg_prismatic.l < 0.30);
+        assert!(light_default.aug_bg_gold.l < 0.30);
+        assert!(light_default.aug_bg_silver.l < 0.30);
+        assert!(light_default.aug_bg_default.l < 0.30);
+        assert!(light_default.aug_fallback_fg.l > 0.85);
     }
 }
