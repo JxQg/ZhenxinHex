@@ -26,16 +26,23 @@ jobs:
       tag_version: ${{ steps.meta.outputs.tag_version }}
       clean_version: ${{ steps.meta.outputs.clean_version }}
       image_name: ${{ steps.meta.outputs.image_name }}
+      target_ref: ${{ steps.meta.outputs.target_ref }}
     steps:
       - name: Parse version and image name
         id: meta
         shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            VERSION="${{ github.ref_name }}"
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="$REF_NAME"
           else
-            VERSION="${{ github.event.inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
           if [ -z "$VERSION" ]; then
             echo "::error::Missing version. Push a v* tag or provide the 'version' input."
@@ -46,12 +53,17 @@ jobs:
             *) TAG_VERSION="v$VERSION" ;;
           esac
           CLEAN_VERSION="${TAG_VERSION#v}"
-          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          if ! printf '%s' "$CLEAN_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid SemVer version '$VERSION'. Expected format like v0.1.0 or v0.1.0-rc.1."
+            exit 1
+          fi
+          OWNER_LOWER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           IMAGE_NAME="ghcr.io/${OWNER_LOWER}/zhenxinhex-server"
           echo "tag_version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "clean_version=${CLEAN_VERSION}" >> "$GITHUB_OUTPUT"
           echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Tag: ${TAG_VERSION}, Clean: ${CLEAN_VERSION}, Image: ${IMAGE_NAME}"
+          echo "target_ref=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Tag: ${TAG_VERSION}, Clean: ${CLEAN_VERSION}, Image: ${IMAGE_NAME}, Ref: ${TARGET_SHA}"
 
   build-windows-client:
     name: Build Windows Client (x86_64)
@@ -59,7 +71,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-version.outputs.target_ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -74,12 +88,17 @@ jobs:
         run: |
           $content = Get-Content -LiteralPath Cargo.toml -Raw -Encoding UTF8
           $pattern = '(?ms)(\[workspace\.package\].*?^version\s*=\s*")([^"]+)(")'
-          $updated = [regex]::Replace($content, $pattern, "`${1}$($env:CLEAN_VERSION)`${3}", 1)
-          if ($updated -eq $content) {
-            Write-Warning "Cargo.toml workspace version unchanged or pattern not matched"
+          $regex = [regex]::new($pattern)
+          if (-not $regex.IsMatch($content)) {
+            throw "Cargo.toml [workspace.package] version field not found"
           }
-          Set-Content -LiteralPath Cargo.toml -Value $updated -Encoding UTF8
-          Write-Host "Updated Cargo.toml version to $($env:CLEAN_VERSION)"
+          $updated = $regex.Replace($content, "`${1}$($env:CLEAN_VERSION)`${3}", 1)
+          if ($updated -ne $content) {
+            Set-Content -LiteralPath Cargo.toml -Value $updated -Encoding UTF8 -NoNewline
+            Write-Host "Updated Cargo.toml version to $($env:CLEAN_VERSION)"
+          } else {
+            Write-Host "Cargo.toml version already matches $($env:CLEAN_VERSION)"
+          }
 
       - name: Build release binary (GPUI)
         run: cargo build --release -p zhenxin-app --bin ZhenxinHex
@@ -119,7 +138,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-version.outputs.target_ref }}
+
+      - name: Sync workspace version
+        shell: bash
+        env:
+          CLEAN_VERSION: ${{ needs.resolve-version.outputs.clean_version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          version = os.environ["CLEAN_VERSION"]
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              content = f.read()
+          pattern = re.compile(r"(\[workspace\.package\].*?^version\s*=\s*\")([^\"]+)(\")", re.M | re.S)
+          if not pattern.search(content):
+              raise SystemExit("Cargo.toml [workspace.package] version field not found")
+          updated = pattern.sub(rf"\g<1>{version}\g<3>", content, count=1)
+          if updated != content:
+              with open("Cargo.toml", "w", encoding="utf-8") as f:
+                  f.write(updated)
+          print(f"Synced Cargo.toml version to {version}")
+          PY
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -163,9 +205,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          ref: ${{ needs.resolve-version.outputs.target_ref }}
           fetch-depth: 0
+
+      - name: Verify target tag consistency
+        shell: bash
+        env:
+          TAG_VERSION: ${{ needs.resolve-version.outputs.tag_version }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG_VERSION}^{commit}" >/dev/null 2>&1; then
+            TAG_COMMIT="$(git rev-parse "refs/tags/${TAG_VERSION}^{commit}")"
+            HEAD_COMMIT="$(git rev-parse HEAD)"
+            if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+              echo "::error::Tag ${TAG_VERSION} points to ${TAG_COMMIT}, which differs from checked-out commit ${HEAD_COMMIT}."
+              exit 1
+            fi
+          fi
 
       - name: Download Windows client artifact
         uses: actions/download-artifact@v4
@@ -174,13 +232,111 @@ jobs:
           path: release-assets
 
       - name: Generate changelog
-        id: cliff
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: .github/cliff.toml
-          args: --verbose --latest --strip header
+        shell: bash
         env:
-          OUTPUT: CHANGELOG.md
+          TAG_VERSION: ${{ needs.resolve-version.outputs.tag_version }}
+          CLEAN_VERSION: ${{ needs.resolve-version.outputs.clean_version }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          tag = os.environ["TAG_VERSION"]
+          clean = os.environ["CLEAN_VERSION"]
+          repo = os.environ["REPO_SLUG"]
+
+          def git(*args):
+              return subprocess.check_output(
+                  ["git", *args], text=True, encoding="utf-8", errors="replace"
+              ).strip()
+
+          head_commit = git("rev-parse", "HEAD")
+          semver_re = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+          candidates = []
+          for t in git("tag", "--merged", "HEAD").splitlines():
+              t = t.strip()
+              if not t or t == tag or re.search(r"beta|alpha", t, re.I):
+                  continue
+              m = semver_re.match(t)
+              if not m:
+                  continue
+              tag_commit = git("rev-parse", f"refs/tags/{t}^{{commit}}")
+              if tag_commit == head_commit:
+                  continue
+              candidates.append((tuple(int(x) for x in m.groups()), t))
+
+          candidates.sort(key=lambda item: item[0], reverse=True)
+          prev_tag = candidates[0][1] if candidates else None
+
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          raw = subprocess.check_output(
+              ["git", "log", "--reverse", "--pretty=format:%H%x00%s%x00%b%x00", rev_range],
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+
+          rules = [
+              (re.compile(r"^feat(\(.+?\))?(!)?[：:]", re.I), "新功能"),
+              (re.compile(r"^fix(\(.+?\))?(!)?[：:]", re.I), "问题修复"),
+              (re.compile(r"^docs?(\(.+?\))?(!)?[：:]", re.I), "文档更新"),
+              (re.compile(r"^perf(\(.+?\))?(!)?[：:]", re.I), "性能优化"),
+              (re.compile(r"^refactor(\(.+?\))?(!)?[：:]", re.I), "架构重构"),
+              (re.compile(r"^style(\(.+?\))?(!)?[：:]", re.I), "界面与样式"),
+              (re.compile(r"^test(\(.+?\))?(!)?[：:]", re.I), "测试补充"),
+              (re.compile(r"^ci(\(.+?\))?(!)?[：:]", re.I), "持续集成"),
+          ]
+          skip_re = re.compile(r"^chore(\(.+?\))?(!)?[：:]", re.I)
+          breaking_body_re = re.compile(r"^BREAKING[ -]CHANGE[：:]", re.M | re.I)
+
+          fields = raw.split("\x00")
+          groups = {}
+          for i in range(0, len(fields) - 2, 3):
+              sha = fields[i].strip()
+              subj = fields[i + 1].strip()
+              body = fields[i + 2]
+              if not sha or skip_re.match(subj):
+                  continue
+              group = None
+              is_breaking = bool(breaking_body_re.search(body))
+              for pat, name in rules:
+                  m = pat.match(subj)
+                  if m:
+                      group = name
+                      if m.group(2):
+                          is_breaking = True
+                      break
+              if group is None and re.search(r"security", body, re.I):
+                  group = "安全改进"
+              if group is None:
+                  continue
+              clean_subj = re.sub(r"^[a-zA-Z]+(\(.+?\))?!?[：:]\s*", "", subj)
+              if clean_subj:
+                  clean_subj = clean_subj[0].upper() + clean_subj[1:]
+              prefix = "[破坏性变更] " if is_breaking else ""
+              short_sha = sha[:7]
+              entry = f"- {prefix}{clean_subj} ([{short_sha}](https://github.com/{repo}/commit/{sha}))"
+              groups.setdefault(group, []).append(entry)
+
+          lines = []
+          if prev_tag:
+              lines.append(f"### [{clean}](https://github.com/{repo}/compare/{prev_tag}...{tag})")
+          else:
+              lines.append(f"### {clean}")
+          lines.append("")
+          if groups:
+              for g in sorted(groups.keys()):
+                  lines.append(f"#### {g}")
+                  lines.extend(groups[g])
+                  lines.append("")
+          else:
+              lines.append("暂无匹配的常规提交变更记录。")
+              lines.append("")
+
+          with open("CHANGELOG.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines).rstrip() + "\n")
+          PY
 
       - name: Compose release notes
         shell: bash
