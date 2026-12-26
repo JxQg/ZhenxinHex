@@ -269,6 +269,8 @@ pub struct RosterResponse {
     pub api_version: u32,
     pub config: ScoringConfig,
     pub players: Vec<PlayerProfile>,
+    #[serde(default)]
+    pub pending_puuids: Vec<String>,
     pub total_matches: usize,
     pub valid_matches: usize,
     pub updated_at: i64,

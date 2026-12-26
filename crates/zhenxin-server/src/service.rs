@@ -31,17 +31,89 @@ fn changed(n: usize) -> Result<()> {
 }
 
 pub fn create(db: &Connection, req: CreatePlayerRequest, role: AuthRole) -> Result<PlayerProfile> {
+    let display_name = required(&req.display_name)?;
+    let platform_id = lobby::platform(&req.platform_id)?;
+    let puuid = req.puuid.trim();
+    if !valid_capture_account(puuid) {
+        return Err(ApiError::Bad("账号标识无效".into()));
+    }
+    let current = active(db)?;
+    if let Some((existing_id, existing_name)) = db
+        .query_row(
+            "SELECT a.player_id, p.display_name FROM roster_accounts a JOIN roster_people p ON p.id=a.player_id WHERE a.puuid=?1",
+            [puuid],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        let in_active_accounts: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subject_accounts WHERE run_id=?1 AND puuid=?2)",
+            params![current.id, puuid],
+            |r| r.get(0),
+        )?;
+        if in_active_accounts {
+            return Err(ApiError::ConflictMsg(format!(
+                "该账号已绑定到名单成员「{existing_name}」"
+            )));
+        }
+        let owner_in_active: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rating_subjects WHERE run_id=?1 AND subject_id=?2 AND is_member=1)",
+            params![current.id, existing_id],
+            |r| r.get(0),
+        )?;
+        if owner_in_active {
+            return Err(ApiError::ConflictMsg(format!(
+                "该账号已暂存绑定到名单成员「{existing_name}」，正在等待管理员试算并发布"
+            )));
+        }
+        if existing_name == display_name {
+            let initial = scoring::initial(&rule(db, &current.rule)?);
+            let mut profile = editable_profiles(db)?
+                .into_iter()
+                .find(|p| p.id == existing_id)
+                .ok_or(ApiError::Internal)?;
+            profile.rating = initial;
+            profile.stats = PlayerStats::default();
+            profile.pending_review = true;
+            return Ok(profile);
+        }
+        return Err(ApiError::ConflictMsg(format!(
+            "该账号已以「{existing_name}」提交加入名单，正在等待管理员试算并发布"
+        )));
+    }
+    if let Some(existing_id) = db
+        .query_row(
+            "SELECT id FROM roster_people WHERE display_name=?1",
+            [display_name],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        let in_active: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rating_subjects WHERE run_id=?1 AND subject_id=?2 AND is_member=1)",
+            params![current.id, existing_id],
+            |r| r.get(0),
+        )?;
+        let msg = if in_active {
+            format!(
+                "显示名「{display_name}」已被名单成员占用，请更换名称或由管理员绑定为该成员小号"
+            )
+        } else {
+            format!("显示名「{display_name}」已有待管理员发布的新增记录，请更换名称或等待发布")
+        };
+        return Err(ApiError::ConflictMsg(msg));
+    }
     let id = uuid::Uuid::new_v4().to_string();
     db.execute(
         "INSERT INTO roster_people(id,display_name,note,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
-        params![id, required(&req.display_name)?, req.note.unwrap_or_default(), now()],
+        params![id, display_name, req.note.unwrap_or_default(), now()],
     )?;
     bind(
         db,
         &id,
         BindAccountRequest {
-            puuid: req.puuid,
-            platform_id: req.platform_id,
+            puuid: puuid.to_string(),
+            platform_id,
             game_name: req.game_name,
             tag_line: req.tag_line,
             is_primary: Some(true),
@@ -92,6 +164,18 @@ fn finish_profile(
 
 pub fn update(db: &Connection, id: &str, req: UpdatePlayerRequest) -> Result<PlayerProfile> {
     let name = req.display_name.as_deref().map(required).transpose()?;
+    if let Some(target_name) = name {
+        let dup: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roster_people WHERE display_name=?1 AND id!=?2)",
+            params![target_name, id],
+            |r| r.get(0),
+        )?;
+        if dup {
+            return Err(ApiError::ConflictMsg(format!(
+                "显示名「{target_name}」已被其他成员占用"
+            )));
+        }
+    }
     changed(db.execute("UPDATE roster_people SET display_name=coalesce(?1,display_name),note=coalesce(?2,note),updated_at=?3 WHERE id=?4",
         params![name, req.note, now(), id])?)?;
     finish_profile(db, id, false, AuthRole::Admin, "更新名单资料")?.ok_or(ApiError::Missing)
@@ -138,7 +222,7 @@ pub fn bind(
     role: AuthRole,
 ) -> Result<PlayerProfile> {
     let p = lobby::platform(&account.platform_id)?;
-    let puuid = account.puuid.as_str();
+    let puuid = account.puuid.trim();
     if !valid_capture_account(puuid) {
         return Err(ApiError::Bad("账号标识无效".into()));
     }
@@ -146,6 +230,33 @@ pub fn bind(
         "UPDATE roster_people SET updated_at=?1 WHERE id=?2",
         params![now(), id],
     )?)?;
+    if let Some((existing_id, existing_name)) = db
+        .query_row(
+            "SELECT a.player_id, p.display_name FROM roster_accounts a JOIN roster_people p ON p.id=a.player_id WHERE a.puuid=?1",
+            [puuid],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        let current = active(db)?;
+        let in_active_accounts: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subject_accounts WHERE run_id=?1 AND puuid=?2)",
+            params![current.id, puuid],
+            |r| r.get(0),
+        )?;
+        let msg = if existing_id == id {
+            if in_active_accounts {
+                "该账号已绑定在当前成员名下".to_string()
+            } else {
+                "该账号已暂存绑定在当前成员名下，等待管理员试算并发布".to_string()
+            }
+        } else if in_active_accounts {
+            format!("该账号已绑定到其他名单成员「{existing_name}」")
+        } else {
+            format!("该账号已暂存绑定到「{existing_name}」，等待管理员试算并发布")
+        };
+        return Err(ApiError::ConflictMsg(msg));
+    }
     let has_primary: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM roster_accounts WHERE player_id=?1 AND is_primary=1)",
         [id],
@@ -709,6 +820,8 @@ pub struct RecordQuery {
     pub page: Option<usize>,
     #[serde(alias = "pageSize")]
     pub page_size: Option<usize>,
+    #[serde(alias = "ratedOnly")]
+    pub rated_only: bool,
 }
 
 pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRecordResponse> {
@@ -722,9 +835,12 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         .and_then(|n| i64::try_from(n).ok())
         .ok_or_else(|| ApiError::Bad("页码过大".into()))?;
     let total_matches = db.query_row(
-        "SELECT count(*) FROM (SELECT DISTINCT platform_id,game_id FROM match_participants
-        WHERE resolved_player_id=?1 AND (?2 IS NULL OR champion_id=?2))",
-        params![player.id, query.champion_id],
+        "SELECT count(*) FROM (
+           SELECT DISTINCT t.platform_id,t.game_id FROM match_participants t
+           JOIN match_decisions d ON d.run_id=?3 AND d.platform_id=t.platform_id AND d.game_id=t.game_id
+           WHERE t.resolved_player_id=?1 AND (?2 IS NULL OR t.champion_id=?2) AND (?4=0 OR d.rated=1)
+         )",
+        params![player.id, query.champion_id, current.id, query.rated_only],
         |r| read_count(r, 0),
     )?;
     // 每页只取目标槽位的能力和贡献，不为每条摘要重复读取十人的完整详情。
@@ -732,7 +848,8 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         "WITH page AS (
            SELECT t.platform_id,t.game_id,min(t.participant_id) AS participant_id,m.game_creation_ms
            FROM match_participants t JOIN matches m USING(platform_id,game_id)
-           WHERE t.resolved_player_id=?1 AND (?2 IS NULL OR t.champion_id=?2)
+           JOIN match_decisions d ON d.run_id=?5 AND d.platform_id=t.platform_id AND d.game_id=t.game_id
+           WHERE t.resolved_player_id=?1 AND (?2 IS NULL OR t.champion_id=?2) AND (?6=0 OR d.rated=1)
            GROUP BY t.platform_id,t.game_id
            ORDER BY m.game_creation_ms DESC,t.game_id DESC,t.platform_id DESC LIMIT ?3 OFFSET ?4
          )
@@ -750,7 +867,8 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         query.champion_id,
         limit,
         offset,
-        current.id
+        current.id,
+        query.rated_only,
     ])?;
     let mut matches = Vec::new();
     while let Some(row) = page_rows.next()? {
@@ -826,9 +944,21 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
             StatsSample { limit, stats }
         })
         .collect();
-    let champion_counts=rows(db,"SELECT champion_id,count(*) AS cnt FROM (SELECT DISTINCT platform_id,game_id,champion_id FROM match_participants
-        WHERE resolved_player_id=?1 AND champion_id>0) GROUP BY champion_id ORDER BY cnt DESC,champion_id",[&player.id],
-        |r|Ok(ChampionCount{champion_id:r.get(0)?,count:read_count(r,1)?}))?;
+    let champion_counts = rows(
+        db,
+        "SELECT champion_id,count(*) AS cnt FROM (
+           SELECT DISTINCT t.platform_id,t.game_id,t.champion_id FROM match_participants t
+           JOIN match_decisions d ON d.run_id=?2 AND d.platform_id=t.platform_id AND d.game_id=t.game_id
+           WHERE t.resolved_player_id=?1 AND t.champion_id>0 AND (?3=0 OR d.rated=1)
+         ) GROUP BY champion_id ORDER BY cnt DESC,champion_id",
+        params![player.id, current.id, query.rated_only],
+        |r| {
+            Ok(ChampionCount {
+                champion_id: r.get(0)?,
+                count: read_count(r, 1)?,
+            })
+        },
+    )?;
     Ok(PlayerRecordResponse {
         run_id: current.id,
         rule_version: current.rule,

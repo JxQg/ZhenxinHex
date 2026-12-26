@@ -212,6 +212,16 @@ pub fn roster(db: &Connection) -> Result<RosterResponse> {
             .then_with(|| b.rating.mu.total_cmp(&a.rating.mu))
             .then_with(|| a.id.cmp(&b.id))
     });
+    let pending_puuids = rows(
+        db,
+        "SELECT a.puuid FROM roster_accounts a
+         WHERE NOT EXISTS (
+             SELECT 1 FROM subject_accounts s WHERE s.run_id=?1 AND s.puuid=a.puuid
+         )
+         ORDER BY a.puuid",
+        [&p.id],
+        |r| r.get::<_, String>(0),
+    )?;
     let (total_matches, valid_matches) = db.query_row(
         "SELECT count(*),coalesce(sum(is_valid_custom),0) FROM matches",
         [],
@@ -220,6 +230,7 @@ pub fn roster(db: &Connection) -> Result<RosterResponse> {
     Ok(RosterResponse {
         config: rule(db, &p.rule)?,
         players,
+        pending_puuids,
         total_matches,
         valid_matches,
         updated_at: p.updated,

@@ -269,10 +269,14 @@ impl ServerClient {
         champion_id: Option<i32>,
         page: usize,
         page_size: usize,
+        rated_only: bool,
     ) -> Result<PlayerRecordResponse, ApiError> {
         let mut query = format!("?page={page}&page_size={page_size}");
         if let Some(cid) = champion_id {
             query.push_str(&format!("&champion_id={cid}"));
+        }
+        if rated_only {
+            query.push_str("&rated_only=true");
         }
         let path = format!("/api/v2/players/{}/record{query}", encode_path_segment(id));
         self.request_json::<PlayerRecordResponse, ()>(Method::GET, &path, None, true)

@@ -321,6 +321,7 @@ pub fn render_room_view(
             &members,
             can_add_member,
             enrolling_puuids,
+            &roster.pending_puuids,
             palette,
             density,
             &cb,
@@ -455,11 +456,13 @@ fn render_offline_picker(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pool_panel(
     state: &RoomViewState,
     members: &[ResolvedLobbyMember],
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
     cb: &RoomCallbacks,
@@ -509,6 +512,7 @@ fn render_pool_panel(
                     m,
                     can_add_member,
                     enrolling_puuids,
+                    pending_puuids,
                     palette,
                     density,
                     cb,
@@ -532,6 +536,7 @@ fn render_pool_row(
     m: &ResolvedLobbyMember,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
     cb: &RoomCallbacks,
@@ -746,6 +751,13 @@ fn render_pool_row(
                                     "加入中...",
                                     palette.accent_soft,
                                     palette.accent,
+                                    badge_fs,
+                                ))
+                            } else if pending_puuids.contains(m.puuid.trim()) {
+                                el.child(badge_pill_sized(
+                                    "待发布",
+                                    palette.amber_soft,
+                                    palette.amber,
                                     badge_fs,
                                 ))
                             } else {

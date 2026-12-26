@@ -1351,13 +1351,18 @@ async fn concurrent_duplicate_uploads_publish_once_and_pending_enrollment_remain
     let original = roster(&app).await;
     let enrolled = add(&app, 10).await;
     assert!(enrolled.pending_review);
+    let after_pending = roster(&app).await;
+    assert_eq!(after_pending.run_id, original.run_id);
+    assert_eq!(after_pending.players, original.players);
+    assert_eq!(after_pending.pending_puuids, vec!["p10"]);
     let (preview_id, _) = preview(&app, None).await;
     let next = [kiwi(2)];
     let (read_during, _) = tokio::join!(roster(&app), ingest(&app, &next));
     let current = roster(&app).await;
     assert_ne!(current.run_id, original.run_id);
-    assert!(read_during == original || read_during == current);
+    assert!(read_during == after_pending || read_during == current);
     assert_eq!(current.players.len(), original.players.len());
+    assert_eq!(current.pending_puuids, vec!["p10"]);
     assert_eq!(
         slot(&admin_detail(&app, 2).await, 10).subject_id,
         "guest:p10"
@@ -1368,6 +1373,7 @@ async fn concurrent_duplicate_uploads_publish_once_and_pending_enrollment_remain
     );
     let (final_id, _) = preview(&app, None).await;
     publish(&app, &final_id).await;
+    assert!(roster(&app).await.pending_puuids.is_empty());
     let record: PlayerRecordResponse =
         serde_json::from_value(read(&app, "/api/v2/players/p10/record").await).unwrap();
     assert_eq!(record.player.id, enrolled.id);
@@ -1489,4 +1495,181 @@ async fn rating_trend_includes_older_games_without_expanding_recent_samples() {
         assert_eq!(s.stats.games_count, s.limit);
         assert_eq!(s.stats.avg_kills, 1.0);
     }
+}
+
+#[tokio::test]
+async fn record_rated_only_filters_unrated_matches_and_champion_counts() {
+    let (_tmp, app) = setup();
+    seed(&app).await;
+    let mut rated1 = kiwi(2);
+    rated1.participants[0].champion_id = 103;
+    let mut rated2 = kiwi(3);
+    rated2.participants[0].champion_id = 103;
+    let mut archived_game = game(4);
+    archived_game.participants[0].champion_id = 51;
+    ingest(&app, &[rated1, rated2, archived_game]).await;
+    // 晚到上传的早先自定义对局进入待审核（Review）状态，不应被 rated_only 返回
+    let mut review_game = kiwi(1);
+    review_game.participants[0].champion_id = 222;
+    ingest(&app, &[review_game]).await;
+
+    let all: PlayerRecordResponse =
+        serde_json::from_value(read(&app, "/api/v2/players/p1/record").await).unwrap();
+    assert_eq!(all.total_matches, 4);
+    assert_eq!(all.matches.len(), 4);
+    assert_eq!(
+        serde_json::to_value(&all.champion_counts).unwrap(),
+        json!([
+            { "championId": 103, "count": 2 },
+            { "championId": 51, "count": 1 },
+            { "championId": 222, "count": 1 }
+        ])
+    );
+    assert!(all
+        .matches
+        .iter()
+        .any(|m| m.game_id == 1 && m.rating_status == RatingStatus::Review));
+    assert!(all
+        .matches
+        .iter()
+        .any(|m| m.game_id == 4 && m.rating_status == RatingStatus::Archived));
+
+    let page1: PlayerRecordResponse = serde_json::from_value(
+        read(
+            &app,
+            "/api/v2/players/p1/record?rated_only=true&page=1&pageSize=1",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(page1.total_matches, 2);
+    assert_eq!(page1.matches.len(), 1);
+    assert_eq!(page1.matches[0].game_id, 3);
+    assert_eq!(page1.matches[0].rating_status, RatingStatus::Rated);
+    assert_eq!(
+        serde_json::to_value(&page1.champion_counts).unwrap(),
+        json!([{ "championId": 103, "count": 2 }])
+    );
+
+    let page2: PlayerRecordResponse = serde_json::from_value(
+        read(
+            &app,
+            "/api/v2/players/p1/record?ratedOnly=true&page=2&pageSize=1",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(page2.total_matches, 2);
+    assert_eq!(page2.matches.len(), 1);
+    assert_eq!(page2.matches[0].game_id, 2);
+    assert_eq!(page2.matches[0].rating_status, RatingStatus::Rated);
+
+    let filtered_empty: PlayerRecordResponse = serde_json::from_value(
+        read(
+            &app,
+            "/api/v2/players/p1/record?rated_only=true&champion_id=222",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(filtered_empty.total_matches, 0);
+    assert!(filtered_empty.matches.is_empty());
+    assert_eq!(
+        serde_json::to_value(&filtered_empty.champion_counts).unwrap(),
+        json!([{ "championId": 103, "count": 2 }])
+    );
+}
+
+#[tokio::test]
+async fn pending_guest_reenrollment_is_idempotent_and_conflicts_are_specific() {
+    let (_tmp, app) = setup();
+    seed(&app).await;
+    ingest(&app, &[kiwi(1)]).await;
+
+    let mut req = account(10);
+    req["displayName"] = json!("GuestTen");
+    let first: PlayerProfile = serde_json::from_value(
+        call(
+            &app,
+            "POST",
+            "/api/v2/roster/players",
+            "member",
+            req.clone(),
+            200,
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(first.pending_review);
+
+    let pending_roster = roster(&app).await;
+    assert_eq!(pending_roster.players.len(), 6);
+    assert_eq!(pending_roster.pending_puuids, vec!["p10"]);
+
+    let second: PlayerProfile = serde_json::from_value(
+        call(
+            &app,
+            "POST",
+            "/api/v2/roster/players",
+            "member",
+            req.clone(),
+            200,
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(second.pending_review);
+    assert_eq!(second.id, first.id);
+
+    let mut diff_name = req.clone();
+    diff_name["displayName"] = json!("OtherName");
+    let conflict_pending = call(
+        &app,
+        "POST",
+        "/api/v2/roster/players",
+        "member",
+        diff_name,
+        409,
+    )
+    .await;
+    let err_msg = conflict_pending["error"].as_str().unwrap();
+    assert!(err_msg.contains("GuestTen") && err_msg.contains("等待管理员试算并发布"));
+
+    let mut dup_active_name = account(99);
+    dup_active_name["displayName"] = json!("P1");
+    let active_name_err = call(
+        &app,
+        "POST",
+        "/api/v2/roster/players",
+        "member",
+        dup_active_name,
+        409,
+    )
+    .await;
+    let err_msg = active_name_err["error"].as_str().unwrap();
+    assert!(err_msg.contains("P1") && err_msg.contains("已被名单成员占用"));
+
+    let mut dup_pending_name = account(99);
+    dup_pending_name["displayName"] = json!("GuestTen");
+    let pending_name_err = call(
+        &app,
+        "POST",
+        "/api/v2/roster/players",
+        "member",
+        dup_pending_name,
+        409,
+    )
+    .await;
+    let err_msg = pending_name_err["error"].as_str().unwrap();
+    assert!(err_msg.contains("GuestTen") && err_msg.contains("待管理员发布"));
+
+    let (run_id, _) = preview(&app, None).await;
+    publish(&app, &run_id).await;
+    let after = roster(&app).await;
+    assert!(after.pending_puuids.is_empty());
+    assert_eq!(after.players.len(), 7);
+
+    let post_publish = call(&app, "POST", "/api/v2/roster/players", "member", req, 409).await;
+    let err_msg = post_publish["error"].as_str().unwrap();
+    assert!(err_msg.contains("已绑定到名单成员") && err_msg.contains("GuestTen"));
 }

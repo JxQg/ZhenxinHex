@@ -43,6 +43,7 @@ pub fn render_dock(
     lcu_connected: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     search_keyword: &str,
     palette: Palette,
     density: DensityMetrics,
@@ -115,6 +116,7 @@ pub fn render_dock(
             lcu_connected,
             can_add_member,
             enrolling_puuids,
+            pending_puuids,
             search_keyword,
             palette,
             density,
@@ -324,6 +326,7 @@ fn render_friends_pane(
     lcu_connected: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     search_keyword: &str,
     palette: Palette,
     density: DensityMetrics,
@@ -441,6 +444,7 @@ fn render_friends_pane(
         filtered.into_iter().take(limit).enumerate().map(|(fi, f)| {
             let in_roster = roster_puuids.contains(f.puuid.as_str());
             let is_enrolling = enrolling_puuids.contains(f.puuid.as_str());
+            let is_pending = pending_puuids.contains(f.puuid.trim());
             let status_color = match f.availability.as_str() {
                 "chat" => palette.green,
                 "dnd" => palette.amber,
@@ -488,6 +492,9 @@ fn render_friends_pane(
                         .into_any_element()
                 } else if is_enrolling {
                     badge_pill_sized("加入中...", palette.accent_soft, palette.accent, sub_fs)
+                        .into_any_element()
+                } else if is_pending {
+                    badge_pill_sized("待发布", palette.amber_soft, palette.amber, sub_fs)
                         .into_any_element()
                 } else if can_add_member && !f.puuid.trim().is_empty() {
                     action_btn(

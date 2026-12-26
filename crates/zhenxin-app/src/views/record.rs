@@ -7,12 +7,13 @@ use crate::views::match_detail::{captured_stat, kda_text, status_badge};
 use crate::views::roster::{delta_display, last_rated_delta, placement_text, win_rate_text};
 use crate::views::{
     action_btn, asset_icon_slot, card, five_dim_bars, kda_average_text, percent_text, sample_value,
-    section_title, ActionCb, MatchKeyCb, OptI32Cb, UsizeCb,
+    section_title, ActionCb, BoolCb, MatchKeyCb, OptI32Cb, UsizeCb,
 };
 use gpui::component::button::Button;
 use gpui::component::chart::LineChart;
 use gpui::component::popover::Popover;
 use gpui::component::scroll::ScrollableElement as _;
+use gpui::component::tooltip::Tooltip;
 use gpui::component::{IconName, Selectable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -32,6 +33,7 @@ const TOP_CHAMPION_FILTERS: usize = 5;
 /// 战绩视图交互回调集合。
 pub struct RecordCallbacks {
     pub on_select_sample: UsizeCb,
+    pub on_toggle_rated_only: BoolCb,
     pub on_filter_champion: OptI32Cb,
     pub on_change_page: UsizeCb,
     pub on_select_match: MatchKeyCb,
@@ -49,6 +51,7 @@ pub fn render_record_view(
     lcu_summoner: Option<&SummonerSnapshot>,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
     cb: RecordCallbacks,
@@ -83,6 +86,7 @@ pub fn render_record_view(
         if let Some(me) = unenrolled_self {
             let on_add_self = cb.on_add_self.clone();
             let is_enrolling = enrolling_puuids.contains(me.puuid.as_str());
+            let is_pending = pending_puuids.contains(me.puuid.as_str());
             return root.child(
                 card(palette, density)
                     .py_10()
@@ -114,6 +118,13 @@ pub fn render_record_view(
                                         "加入中...",
                                         palette.accent_soft,
                                         palette.accent,
+                                        badge_fs,
+                                    ))
+                                } else if is_pending {
+                                    el.child(badge_pill_sized(
+                                        "已提交 · 待管理员发布",
+                                        palette.amber_soft,
+                                        palette.amber,
                                         badge_fs,
                                     ))
                                 } else {
@@ -177,6 +188,7 @@ pub fn render_record_view(
         record,
         state.sample_limit,
         state.champion_filter,
+        state.rated_only,
         icon_cache,
         catalog,
         palette,
@@ -192,6 +204,7 @@ pub fn render_record_view(
         palette,
         density,
         cb.on_select_sample,
+        cb.on_toggle_rated_only,
         cb.on_filter_champion,
         cb.on_change_page,
         cb.on_select_match,
@@ -204,6 +217,7 @@ fn render_hero_card(
     record: &PlayerRecordResponse,
     sample_limit: usize,
     champion_filter: Option<i32>,
+    rated_only: bool,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
     palette: Palette,
@@ -315,7 +329,11 @@ fn render_hero_card(
                 .text_size(px((density.fs_xs - 0.5).max(10.5)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_muted)
-                .child("常玩英雄 · 收录对局"),
+                .child(if rated_only {
+                    "常玩英雄 · 计分自定义"
+                } else {
+                    "常玩英雄 · 收录对局"
+                }),
         )
         .child(if top_three.is_empty() {
             div()
@@ -761,6 +779,7 @@ fn render_match_list(
     palette: Palette,
     density: DensityMetrics,
     on_select_sample: UsizeCb,
+    on_toggle_rated_only: BoolCb,
     on_filter_champion: OptI32Cb,
     on_change_page: UsizeCb,
     on_select_match: MatchKeyCb,
@@ -773,6 +792,12 @@ fn render_match_list(
         &[]
     };
 
+    let rated_only = state.rated_only;
+    let toggle_label = if rated_only {
+        "✓ 只看自定义"
+    } else {
+        "只看自定义"
+    };
     let header = div()
         .px(px(density.pad_card))
         .py(px(if density.is_compact { 8.0 } else { 11.0 }))
@@ -783,7 +808,51 @@ fn render_match_list(
         .justify_between()
         .flex_wrap()
         .gap_2()
-        .child(section_title("历史战绩", palette, density))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(section_title("历史战绩", palette, density))
+                .child(
+                    div()
+                        .id("rec-rated-only-toggle")
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(density.radius))
+                        .text_size(px(density.fs_xs))
+                        .font_weight(if rated_only {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if rated_only {
+                            palette.accent
+                        } else {
+                            palette.border
+                        })
+                        .bg(if rated_only {
+                            palette.accent_soft
+                        } else {
+                            palette.bg_elevated
+                        })
+                        .text_color(if rated_only {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        })
+                        .hover(|s| s.bg(palette.bg_hover))
+                        .tooltip(|w, cx| {
+                            Tooltip::new("过滤未计分与待审核对局，仅显示已计入能力分的自定义内战")
+                                .build(w, cx)
+                        })
+                        .on_click(move |_, w, cx| on_toggle_rated_only(!rated_only, w, cx))
+                        .child(toggle_label),
+                ),
+        )
         .child(
             div()
                 .flex()
@@ -1051,13 +1120,18 @@ fn render_match_list(
         });
 
     let rows = if record.matches.is_empty() {
+        let empty_tip = if state.rated_only && state.champion_filter.is_none() {
+            "暂无已计入的自定义对局，可关闭「只看自定义」查看全部收录对局"
+        } else {
+            "当前筛选条件下暂无对局"
+        };
         div()
             .py_6()
             .flex()
             .justify_center()
             .text_size(px(density.fs_sm))
             .text_color(palette.text_muted)
-            .child("当前筛选条件下暂无对局")
+            .child(empty_tip)
     } else {
         div()
             .flex()

@@ -718,16 +718,22 @@ impl WorkerState {
                 }
                 Ok(_) => (true, false, format!("已将「{name}」加入名单")),
                 Err(err) if err.is_conflict() => {
-                    // 409 也可能是其他冲突；只在名单确有相同账号时报告成功。
-                    if client.get_roster().await.is_ok_and(|roster| {
-                        roster
-                            .players
-                            .iter()
-                            .any(|p| p.accounts.iter().any(|a| a.puuid == puuid))
-                    }) {
-                        (true, false, format!("「{name}」已在名单中"))
-                    } else {
-                        (false, false, err.message)
+                    // 409 也可能是其他冲突；仅在名单或待发布列表中确有相同账号时转为对应提示。
+                    match client.get_roster().await {
+                        Ok(roster)
+                            if roster
+                                .players
+                                .iter()
+                                .any(|p| p.accounts.iter().any(|a| a.puuid == puuid)) =>
+                        {
+                            (true, false, format!("「{name}」已在名单中"))
+                        }
+                        Ok(roster) if roster.pending_puuids.iter().any(|p| p == &puuid) => (
+                            true,
+                            true,
+                            "该账号已提交加入名单，正在等待管理员试算并发布".into(),
+                        ),
+                        _ => (false, false, err.message),
                     }
                 }
                 Err(err) => (false, false, err.message),
@@ -1433,6 +1439,7 @@ impl WorkerState {
                 champion_id,
                 page,
                 page_size,
+                rated_only,
             } => {
                 if config_gen != self.config_gen {
                     return;
@@ -1442,6 +1449,7 @@ impl WorkerState {
                     champion_id,
                     page,
                     page_size,
+                    rated_only,
                 };
                 let Some(client) = self.client.clone() else {
                     self.emit(AppEvent::RecordLoaded {
@@ -1455,7 +1463,7 @@ impl WorkerState {
                 let tx = self.event_tx.clone();
                 tokio::spawn(async move {
                     let res = client
-                        .get_player_record(&id, champion_id, page, page_size)
+                        .get_player_record(&id, champion_id, page, page_size, rated_only)
                         .await
                         .map_err(|e| e.message);
                     let _ = tx.send(AppEvent::RecordLoaded {
@@ -3157,5 +3165,91 @@ mod tests {
         state.reconnect_probe_backoff_secs = 5;
         assert!(!state.should_trigger_reconnect_probe(base + Duration::from_secs(120)));
         assert_eq!(state.reconnect_probe_backoff_secs, 5);
+    }
+
+    #[tokio::test]
+    async fn get_player_record_sends_rated_only_flag() {
+        let (client, server) = json_server(vec![
+            (
+                "GET /api/v2/players/p1/record?page=1&page_size=15&rated_only=true HTTP/1.1",
+                serde_json::to_value(zhenxin_core::PlayerRecordResponse::default()).unwrap(),
+            ),
+            (
+                "GET /api/v2/players/p1/record?page=2&page_size=15&champion_id=103 HTTP/1.1",
+                serde_json::to_value(zhenxin_core::PlayerRecordResponse::default()).unwrap(),
+            ),
+        ])
+        .await;
+        let _ = client
+            .get_player_record("p1", None, 1, 15, true)
+            .await
+            .unwrap();
+        let _ = client
+            .get_player_record("p1", Some(103), 2, 15, false)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enroll_conflict_matching_pending_puuids_reports_pending_review() {
+        let roster = RosterResponse {
+            pending_puuids: vec!["pending-p1".into()],
+            ..synthetic_roster(1)
+        };
+        let (client, server) = http_server(vec![
+            (
+                "POST /api/v2/roster/players HTTP/1.1",
+                "409 Conflict",
+                serde_json::json!({"error": "该账号已提交加入名单，正在等待管理员试算并发布"}),
+            ),
+            (
+                "GET /api/v2/roster HTTP/1.1",
+                "200 OK",
+                serde_json::to_value(roster).unwrap(),
+            ),
+        ])
+        .await;
+        let (mut worker, events, mut internal) = synthetic_worker(None);
+        worker.client = Some(client);
+        worker.spawn_enroll_task(
+            FeedbackScope::RecordDetail,
+            CreatePlayerRequest {
+                display_name: "AnotherName".into(),
+                note: None,
+                puuid: "pending-p1".into(),
+                platform_id: "CN".into(),
+                game_name: "G".into(),
+                tag_line: "1".into(),
+            },
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(5), internal.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let InternalMsg::EnrollTaskFinished {
+            puuid,
+            scope,
+            ok,
+            pending_review,
+            message,
+            ..
+        } = msg
+        else {
+            panic!("expected enrollment completion");
+        };
+        worker.on_enroll_finished(puuid, scope, ok, pending_review, message);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AppEvent::EnrollFinished {
+                scope: FeedbackScope::RecordDetail,
+                ok: true,
+                pending_review: true,
+                message,
+                ..
+            } if message.contains("等待管理员试算并发布")
+        ));
+        assert_eq!(worker.roster_req_id, 0);
+        server.await.unwrap();
     }
 }

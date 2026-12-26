@@ -17,6 +17,8 @@ pub enum ApiError {
     Bad(String),
     #[error("名称或账号已存在，或数据约束冲突")]
     Conflict,
+    #[error("{0}")]
+    ConflictMsg(String),
     #[error("数据库操作失败：{0}")]
     Sql(#[from] rusqlite::Error),
     #[error("数据编解码失败：{0}")]
@@ -34,7 +36,7 @@ impl IntoResponse for ApiError {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Missing => StatusCode::NOT_FOUND,
             Self::Bad(_) => StatusCode::BAD_REQUEST,
-            Self::Conflict => StatusCode::CONFLICT,
+            Self::Conflict | Self::ConflictMsg(_) => StatusCode::CONFLICT,
             Self::Sql(e)
                 if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
             {

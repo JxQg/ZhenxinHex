@@ -904,6 +904,9 @@ impl ZhenxinApp {
                     return;
                 }
                 self.enrolling_puuids.remove(&puuid);
+                if ok && pending_review && !puuid.is_empty() {
+                    self.roster.pending_puuids.insert(puuid.clone());
+                }
                 if ok
                     && (pending_review
                         || matches!(
@@ -1417,11 +1420,13 @@ impl ZhenxinApp {
         force: bool,
     ) {
         let page = page.max(1);
+        let rated_only = self.record.rated_only;
         let query = RecordQueryKey {
             player_id: id.clone(),
             champion_id,
             page,
             page_size: self.record.page_size,
+            rated_only,
         };
         if !force
             && (self.record.pending_record_query.as_ref() == Some(&query)
@@ -1456,6 +1461,7 @@ impl ZhenxinApp {
             champion_id,
             page,
             page_size: self.record.page_size,
+            rated_only,
         });
     }
 
@@ -2394,6 +2400,7 @@ impl Render for ZhenxinApp {
             &self.search_keyword,
             can_add_member,
             &self.enrolling_puuids,
+            &self.roster.pending_puuids,
             palette,
             density,
             move |pid, _w, cx| {
@@ -2445,6 +2452,7 @@ impl Render for ZhenxinApp {
             self.lcu.connected,
             can_add_member,
             &self.enrolling_puuids,
+            &self.roster.pending_puuids,
             &self.search_keyword,
             palette,
             density,
@@ -2545,6 +2553,7 @@ impl Render for ZhenxinApp {
                 let e4 = entity.clone();
                 let e5 = entity.clone();
                 let e10 = entity.clone();
+                let e11 = entity.clone();
                 record::render_record_view(
                     &self.record,
                     &self.icon_cache,
@@ -2553,12 +2562,23 @@ impl Render for ZhenxinApp {
                     self.lcu.summoner.as_ref(),
                     can_add_member,
                     &self.enrolling_puuids,
+                    &self.roster.pending_puuids,
                     palette,
                     density,
                     record::RecordCallbacks {
                         on_select_sample: Rc::new(move |limit, _w, cx| {
                             e1.update(cx, |this, cx| {
                                 this.record.sample_limit = limit;
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_rated_only: Rc::new(move |rated_only, _w, cx| {
+                            e11.update(cx, |this, cx| {
+                                this.record.rated_only = rated_only;
+                                if let Some(id) = this.record.selected_player_id.clone() {
+                                    let champ = this.record.champion_filter;
+                                    this.request_player_record(id, champ, 1, false);
+                                }
                                 cx.notify();
                             });
                         }),
@@ -3177,6 +3197,7 @@ impl Render for ZhenxinApp {
                 is_admin,
                 can_add_member,
                 &self.enrolling_puuids,
+                &self.roster.pending_puuids,
                 palette,
                 density,
                 Rc::new(move |_w, cx| {

@@ -604,6 +604,7 @@ pub fn render_match_detail_stage(
     is_admin: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
     on_close: ActionCb,
@@ -876,6 +877,7 @@ pub fn render_match_detail_stage(
             is_admin,
             can_add_member,
             enrolling_puuids,
+            pending_puuids,
             palette,
             on_open_player.clone(),
             on_add_participant.clone(),
@@ -928,6 +930,7 @@ fn render_team_block(
     is_admin: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     palette: Palette,
     on_open_player: StrCb,
     on_add_participant: ParticipantAddCb,
@@ -1088,6 +1091,7 @@ fn render_team_block(
                 is_admin,
                 can_add_member,
                 enrolling_puuids,
+                pending_puuids,
                 palette,
                 on_open_player.clone(),
                 on_add_participant.clone(),
@@ -1133,6 +1137,7 @@ fn render_participant_row(
     is_admin: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     palette: Palette,
     on_open_player: StrCb,
     on_add_participant: ParticipantAddCb,
@@ -1218,6 +1223,7 @@ fn render_participant_row(
             .iter()
             .any(|rp| rp.accounts.iter().any(|a| a.puuid == p.puuid));
     let is_enrolling = enrolling_puuids.contains(p.puuid.as_str());
+    let is_pending = pending_puuids.contains(p.puuid.trim());
     let target_plat = if !p.platform_id.trim().is_empty() {
         p.platform_id.trim().to_string()
     } else {
@@ -1229,13 +1235,35 @@ fn render_participant_row(
                 badge_pill_sized("加入中", palette.accent_soft, palette.accent, sub_fs)
                     .into_any_element(),
             )
+        } else if is_pending {
+            Some(
+                div()
+                    .id(add_el_id)
+                    .flex_shrink_0()
+                    .tooltip(|w, cx| {
+                        Tooltip::new("该账号已提交加入名单，等待管理员试算并发布").build(w, cx)
+                    })
+                    .child(badge_pill_sized(
+                        "待发布",
+                        palette.amber_soft,
+                        palette.amber,
+                        sub_fs,
+                    ))
+                    .into_any_element(),
+            )
         } else {
+            let add_display_name = if player_label == "未知账号" && !p.puuid.trim().is_empty() {
+                let short: String = p.puuid.trim().chars().take(8).collect();
+                format!("访客-{short}")
+            } else {
+                player_label.clone()
+            };
             let target = ParticipantAddTarget {
                 puuid: p.puuid.clone(),
                 platform_id: target_plat,
                 game_name: p.game_name.clone(),
                 tag_line: p.tag_line.clone(),
-                display_name: player_label.clone(),
+                display_name: add_display_name,
             };
             Some(
                 div()

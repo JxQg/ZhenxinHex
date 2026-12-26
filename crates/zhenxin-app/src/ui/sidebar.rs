@@ -128,6 +128,7 @@ pub fn render_roster_rail(
     search_keyword: &str,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
+    pending_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
     on_select_player: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
@@ -360,6 +361,13 @@ pub fn render_roster_rail(
                                             "加入中...",
                                             palette.accent_soft,
                                             palette.accent,
+                                            sub_fs,
+                                        ))
+                                    } else if pending_puuids.contains(me.puuid.trim()) {
+                                        el.child(badge_pill_sized(
+                                            "待管理员发布",
+                                            palette.amber_soft,
+                                            palette.amber,
                                             sub_fs,
                                         ))
                                     } else {

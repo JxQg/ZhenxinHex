@@ -69,6 +69,7 @@ pub struct RecordQueryKey {
     pub champion_id: Option<i32>,
     pub page: usize,
     pub page_size: usize,
+    pub rated_only: bool,
 }
 
 /// 操作反馈的目标作用域，避免异步结果路由到无关页面。
@@ -349,6 +350,7 @@ pub struct RosterState {
     pub roster_revision: i64,
     pub config: ScoringConfig,
     pub players: Vec<PlayerProfile>,
+    pub pending_puuids: HashSet<String>,
     pub total_matches: usize,
     pub valid_matches: usize,
     #[allow(dead_code)]
@@ -387,6 +389,7 @@ impl RosterState {
         self.roster_revision = resp.roster_revision;
         self.config = resp.config;
         self.players = resp.players;
+        self.pending_puuids = resp.pending_puuids.into_iter().collect();
         self.total_matches = resp.total_matches;
         self.valid_matches = resp.valid_matches;
         self.updated_at = resp.updated_at;
@@ -407,6 +410,7 @@ pub struct RecordViewState {
     /// 统计窗口：20 / 50 / 100 / 0（全部）。
     pub sample_limit: usize,
     pub champion_filter: Option<i32>,
+    pub rated_only: bool,
     pub page: usize,
     pub page_size: usize,
     pub selected_match: Option<MatchDetailResponse>,
@@ -432,6 +436,7 @@ impl Default for RecordViewState {
             loaded_record_query: None,
             sample_limit: 20,
             champion_filter: None,
+            rated_only: true,
             page: 1,
             page_size: 15,
             selected_match: None,
@@ -980,6 +985,7 @@ pub enum AppCommand {
         champion_id: Option<i32>,
         page: usize,
         page_size: usize,
+        rated_only: bool,
     },
     LoadMatchDetail {
         config_gen: u64,
@@ -1380,5 +1386,26 @@ mod tests {
         assert!(room.registration_request("CN").is_err());
         roster.from_offline_cache = true;
         assert!(room.balance_request(&roster).is_err());
+    }
+
+    #[test]
+    fn record_rated_only_defaults_true_and_roster_syncs_pending_puuids() {
+        let record_state = RecordViewState::default();
+        assert!(record_state.rated_only);
+
+        let mut roster = RosterState::default();
+        roster.apply_response(
+            RosterResponse {
+                pending_puuids: vec!["pending-a".into(), "pending-b".into()],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(roster.pending_puuids.contains("pending-a"));
+        assert!(roster.pending_puuids.contains("pending-b"));
+        assert_eq!(roster.pending_puuids.len(), 2);
+
+        roster.apply_response(RosterResponse::default(), false);
+        assert!(roster.pending_puuids.is_empty());
     }
 }
