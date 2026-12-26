@@ -275,7 +275,7 @@ fn verify_legacy(db: &Connection) -> Result<(ScoringConfig, Value)> {
 }
 
 fn mean(sum: f64, n: usize) -> Option<f64> {
-    (n != 0).then(|| sum / n as f64)
+    (n != 0).then_some(sum / n as f64)
 }
 
 #[derive(Default)]
@@ -350,7 +350,7 @@ impl Impact {
             "wins_down":self.wins_down,"wins_down_rate":mean(self.wins_down as f64,self.wins),
             "losses_up":self.losses_up,"losses_up_rate":mean(self.losses_up as f64,self.losses),
             "abs_personal_points":self.personal,"abs_outcome_points":self.outcome,
-            "personal_share":(total>0.0).then(||self.personal/total),"outcome_share":(total>0.0).then(||self.outcome/total),
+            "personal_share":(total>0.0).then_some(self.personal/total),"outcome_share":(total>0.0).then_some(self.outcome/total),
             "clipped":self.clipped,"clipped_rate":mean(self.clipped as f64,n)})
     }
 }

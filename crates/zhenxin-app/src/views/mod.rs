@@ -134,7 +134,7 @@ pub(super) fn sample_value(
     let samples = stats
         .sample_counts
         .as_ref()
-        .map_or_else(|| stats.games_count, count);
+        .map_or(stats.games_count, count);
     (samples > 0 && value.is_finite()).then_some(value)
 }
 
