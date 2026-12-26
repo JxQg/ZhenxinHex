@@ -1,9 +1,9 @@
 //! 房间识别与房间分队视图（左-右分屏 5v5 战术沙盘）。
 //!
-//! 左侧为模式成员池（支持锁蓝/锁红、同队/拆开约束、±25 临时改分与新面孔快捷录入），
+//! 左侧为模式成员池（支持锁蓝/锁红、同队/拆开约束、±25 临时改分与访客快捷录入），
 //! 右侧为 5v5 蓝红对称阵营沙盘、预测胜率天平条、多方案切换与约束标签区。
 
-use crate::state::{RoomMode, RoomViewState};
+use crate::state::{RoomMode, RoomViewState, RosterState, MAX_SCORE_NUDGE, SCORE_NUDGE_STEP};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, confidence_badge};
 use crate::views::{
@@ -21,11 +21,13 @@ use zhenxin_core::{PlayerProfile, ResolvedLobbyMember, TeamPlan, TeamSummary};
 
 type RoomModeCb = Rc<dyn Fn(RoomMode, &mut Window, &mut App)>;
 type QuickAddCb = Rc<dyn Fn(ResolvedLobbyMember, &mut Window, &mut App)>;
+type RegistrationCb = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 
 /// 分组视图回调集合。
 pub struct RoomCallbacks {
     pub on_switch_mode: RoomModeCb,
     pub on_refresh_live: ActionCb,
+    pub on_registration: RegistrationCb,
     pub on_toggle_offline_player: StrCb,
     pub on_clear_offline: ActionCb,
     pub on_toggle_lock: StrI8Cb,           // 1=锁蓝, -1=锁红, 0=解锁
@@ -45,15 +47,17 @@ pub struct RoomCallbacks {
 #[allow(clippy::too_many_arguments)]
 pub fn render_room_view(
     state: &RoomViewState,
-    roster: &[PlayerProfile],
-    display_base: i32,
+    roster: &RosterState,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
     cb: RoomCallbacks,
 ) -> Div {
-    let members = state.active_members(roster, display_base);
+    let members = state.active_members(&roster.players);
+    let online = can_add_member && roster.publication().is_some();
+    let registration = state.active_registration(chrono::Utc::now().timestamp_millis());
+    let on_registration = cb.on_registration.clone();
     let mut root = div().w_full().flex().flex_col().gap(px(density.gap));
     let badge_fs = (density.fs_xs - 0.5).max(10.0);
 
@@ -93,12 +97,12 @@ pub fn render_room_view(
                 ))
                 .child(mode_chip(
                     "room-mode-offline",
-                    "离线选人",
-                    state.mode == RoomMode::Offline,
+                    "手动选人",
+                    state.mode == RoomMode::Manual,
                     false,
                     palette,
                     density,
-                    move |w, cx| on_off(RoomMode::Offline, w, cx),
+                    move |w, cx| on_off(RoomMode::Manual, w, cx),
                 ))
                 .child(badge_pill_sized(
                     format!("当前 {} 人", members.len()),
@@ -140,6 +144,29 @@ pub fn render_room_view(
                         move |w, cx| on_refresh(w, cx),
                     ))
                 })
+                .when(
+                    can_add_member && state.mode == RoomMode::Live && state.in_custom_lobby,
+                    |el| {
+                        let label = if state.registration_pending {
+                            "登记处理中…"
+                        } else if registration.is_some() {
+                            "取消登记"
+                        } else {
+                            "登记本局内战"
+                        };
+                        let cancel_id = registration.map(|reg| reg.id.clone());
+                        el.child(action_btn(
+                            "room-registration",
+                            label,
+                            palette.bg_elevated,
+                            palette.text_primary,
+                            palette.bg_hover,
+                            palette.border,
+                            density,
+                            move |w, cx| on_registration(cancel_id.clone(), w, cx),
+                        ))
+                    },
+                )
                 .when(has_constraints, |el| {
                     el.child(action_btn(
                         "room-clear-top",
@@ -152,17 +179,23 @@ pub fn render_room_view(
                         move |w, cx| on_clear_c(w, cx),
                     ))
                 })
-                .child(action_btn(
-                    "room-compute-btn",
-                    "计算分队方案",
-                    palette.accent,
-                    palette.accent_fg,
-                    palette.accent_hover,
-                    palette.accent,
-                    density,
-                    move |w, cx| on_compute(w, cx),
-                ))
-                .when(!state.plans.is_empty(), |el| {
+                .when(online, |el| {
+                    el.child(action_btn(
+                        "room-compute-btn",
+                        if state.balancing {
+                            "计算中…"
+                        } else {
+                            "计算分队方案"
+                        },
+                        palette.accent,
+                        palette.accent_fg,
+                        palette.accent_hover,
+                        palette.accent,
+                        density,
+                        move |w, cx| on_compute(w, cx),
+                    ))
+                })
+                .when(online && !state.plans.is_empty(), |el| {
                     el.child(action_btn(
                         "room-copy-top",
                         "复制方案",
@@ -176,8 +209,71 @@ pub fn render_room_view(
                 }),
         );
     root = root.child(mode_bar);
-
-    if let Some(err) = &state.error {
+    let mut info = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .text_size(px(density.fs_xs))
+        .text_color(palette.text_muted);
+    if !online {
+        info = info.child("名单未经在线核实 · 仅供查看和选人，联网刷新后可计算方案");
+    }
+    if !roster.run_id.is_empty() {
+        info = info.child(format!(
+            "评分批次 {} · {}",
+            roster.run_id, roster.rule_version
+        ));
+    }
+    if members.iter().any(|m| m.games_count == 0) {
+        info = info.child("有新人尚无计分记录，预测仅供参考");
+    }
+    if !state.score_overrides.is_empty() || members.len() != 10 && !members.is_empty() {
+        info = info.child(badge_pill_sized(
+            "模拟分组 · 不修改正式能力",
+            palette.amber_soft,
+            palette.amber,
+            badge_fs,
+        ));
+    }
+    if state.mode == RoomMode::Live {
+        if let Some(reg) = registration {
+            if state.matches_registration(reg) {
+                let (label, bg, fg) = if state.registration_pending {
+                    ("登记状态更新中", palette.amber_soft, palette.amber)
+                } else if !can_add_member || state.registration_status_error.is_some() {
+                    (
+                        "无法核实登记状态 · 上次确认已登记",
+                        palette.amber_soft,
+                        palette.amber,
+                    )
+                } else {
+                    ("该阵容已登记", palette.green_soft, palette.green)
+                };
+                info = info.child(badge_pill_sized(label, bg, fg, badge_fs));
+            } else if state.in_custom_lobby {
+                info = info.child(badge_pill_sized(
+                    "原登记与当前阵容不符 · 换人请取消原登记后重新登记",
+                    palette.amber_soft,
+                    palette.amber,
+                    badge_fs,
+                ));
+            }
+        } else if state.in_custom_lobby {
+            info = info.child("登记需 10 名参赛者，不会自动入册或改变评分权重");
+        }
+        if let Some(message) = &state.registration_feedback {
+            info = info.child(message.clone());
+        }
+        if let Some(error) = &state.registration_status_error {
+            info = info.child(format!("登记状态暂未核实，下次轮询将重试：{error}"));
+        }
+    }
+    root = root.child(info);
+    let live_error = (state.mode == RoomMode::Live)
+        .then_some(state.live_error.as_ref())
+        .flatten();
+    if let Some(err) = live_error.or(state.error.as_ref()) {
         root = root.child(
             card(palette, density)
                 .border_color(palette.red)
@@ -188,7 +284,11 @@ pub fn render_room_view(
                 .child(err.clone()),
         );
     }
-    if let Some(msg) = &state.notice {
+    if let Some(msg) = state
+        .notice
+        .as_ref()
+        .filter(|_| live_error.is_none() && state.error.is_none())
+    {
         root = root.child(
             card(palette, density)
                 .border_color(palette.green)
@@ -200,8 +300,14 @@ pub fn render_room_view(
         );
     }
 
-    if state.mode == RoomMode::Offline {
-        root = root.child(render_offline_picker(state, roster, palette, density, &cb));
+    if state.mode == RoomMode::Manual {
+        root = root.child(render_offline_picker(
+            state,
+            &roster.players,
+            palette,
+            density,
+            &cb,
+        ));
     }
 
     let split = div()
@@ -295,7 +401,7 @@ fn render_offline_picker(
                 .items_center()
                 .justify_between()
                 .child(section_title(
-                    "离线名单选人（勾选 2–10 名偶数人数）",
+                    "手动选人（勾选 2–10 名偶数人数）",
                     palette,
                     density,
                 ))
@@ -383,7 +489,7 @@ fn render_pool_panel(
 
     let body = if members.is_empty() {
         let tip = if state.mode == RoomMode::Live {
-            "进入 LOL 自定义房间后会自动识别成员，或切换「离线选人」。"
+            "进入 LOL 自定义房间后会自动识别成员，或切换「手动选人」。"
         } else {
             "请在上方勾选需要参与分队的名单成员。"
         };
@@ -432,7 +538,8 @@ fn render_pool_row(
 ) -> Div {
     let key = RoomViewState::member_key(m);
     let eff_score = state.effective_score(m);
-    let overridden = state.score_overrides.contains_key(&key);
+    let adjustment = state.score_adjustment(&key);
+    let overridden = adjustment != 0;
     let (conf_label, conf_color) = confidence_badge(m.confidence, palette);
     let is_blue = state.constraints.locked_blue.contains(&key);
     let is_red = state.constraints.locked_red.contains(&key);
@@ -491,7 +598,11 @@ fn render_pool_row(
                         )
                         .when(!m.is_roster_member, |el| {
                             el.child(badge_pill_sized(
-                                "新面孔",
+                                if m.games_count == 0 {
+                                    "新访客"
+                                } else {
+                                    "访客"
+                                },
                                 palette.amber_soft,
                                 palette.amber,
                                 badge_fs,
@@ -507,7 +618,7 @@ fn render_pool_row(
                         })
                         .when(overridden, |el| {
                             el.child(badge_pill_sized(
-                                "手改",
+                                "模拟",
                                 palette.accent_soft,
                                 palette.accent,
                                 badge_fs,
@@ -553,16 +664,18 @@ fn render_pool_row(
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .child(mini_btn(
-                            ("rm-sc-m", idx),
-                            "-25",
-                            false,
-                            palette.bg_elevated,
-                            palette.text_secondary,
-                            palette,
-                            density,
-                            move |w, cx| on_nudge_m(k_minus.clone(), -25, w, cx),
-                        ))
+                        .when(adjustment > -MAX_SCORE_NUDGE, |el| {
+                            el.child(mini_btn(
+                                ("rm-sc-m", idx),
+                                "-25",
+                                false,
+                                palette.bg_elevated,
+                                palette.text_secondary,
+                                palette,
+                                density,
+                                move |w, cx| on_nudge_m(k_minus.clone(), -SCORE_NUDGE_STEP, w, cx),
+                            ))
+                        })
                         .child(
                             div()
                                 .w(px(38.0))
@@ -577,16 +690,18 @@ fn render_pool_row(
                                 })
                                 .child(eff_score.to_string()),
                         )
-                        .child(mini_btn(
-                            ("rm-sc-p", idx),
-                            "+25",
-                            false,
-                            palette.bg_elevated,
-                            palette.text_secondary,
-                            palette,
-                            density,
-                            move |w, cx| on_nudge_p(k_plus.clone(), 25, w, cx),
-                        ))
+                        .when(adjustment < MAX_SCORE_NUDGE, |el| {
+                            el.child(mini_btn(
+                                ("rm-sc-p", idx),
+                                "+25",
+                                false,
+                                palette.bg_elevated,
+                                palette.text_secondary,
+                                palette,
+                                density,
+                                move |w, cx| on_nudge_p(k_plus.clone(), SCORE_NUDGE_STEP, w, cx),
+                            ))
+                        })
                         .when(overridden, |el| {
                             el.child(mini_btn(
                                 ("rm-sc-r", idx),
@@ -713,12 +828,13 @@ fn render_sandbox_panel(
         let on_prev = cb.on_cycle_plan.clone();
         let on_next = cb.on_cycle_plan.clone();
 
+        let visible_tabs = plan_tabs(&state.plans, idx);
         let plan_tabs = div()
             .flex()
             .items_center()
             .gap_1()
             .flex_wrap()
-            .children((0..total.min(5)).map(|i| {
+            .children(visible_tabs.into_iter().map(|i| {
                 let active = i == idx;
                 let on_sel = cb.on_select_plan.clone();
                 div()
@@ -750,7 +866,10 @@ fn render_sandbox_panel(
                     })
                     .cursor_pointer()
                     .on_click(move |_, w, cx| on_sel(i, w, cx))
-                    .child(format!("方案 {}", i + 1))
+                    .child(
+                        plan_title(&state.plans[i])
+                            .map_or_else(|| format!("方案 {}", i + 1), str::to_owned),
+                    )
             }))
             .when(total > 5, |el| {
                 el.child(mini_btn(
@@ -859,12 +978,12 @@ fn render_sandbox_panel(
             .text_size(px(density.fs_xs))
             .text_color(palette.text_muted)
             .child(format!(
-                "推荐方案 #{} / {} · 胜率差 {:.1}% · 蓝波动 {:.1} / 红波动 {:.1}",
+                "{} #{} / {} · 胜率差 {:.1} 个百分点 · 重复搭档成本 {}",
+                plan_label(plan),
                 idx + 1,
                 total,
                 win_prob_diff,
-                plan.blue.spread,
-                plan.red.spread
+                plan.repeat_cost
             ))
             .child(
                 div()
@@ -892,8 +1011,8 @@ fn render_sandbox_panel(
                 .gap_2()
                 .text_size(px(density.fs_sm))
                 .text_color(palette.text_muted)
-                .child("点击右上角「计算分队方案」生成 OpenSkill 胜率预测与 5v5 蓝红分队。")
-                .child("可在左侧成员池锁蓝/锁红、临时微调 ±25 分或设定同队/拆开约束。"),
+                .child("服务端按当前批次生成分队和胜率预测。")
+                .child("可锁蓝/锁红、设定同队/拆开约束。调分仅用于模拟，每步 25 分，每人最多 ±1000 分。"),
         );
     }
 
@@ -985,7 +1104,7 @@ fn render_team_card(
                         )
                         .when(!m.is_roster_member, |el| {
                             el.child(badge_pill_sized(
-                                "新面孔",
+                                "访客",
                                 palette.amber_soft,
                                 palette.amber,
                                 badge_fs,
@@ -1095,6 +1214,43 @@ fn render_constraints_card(
         .child(row)
 }
 
+/// 不重新排序服务器方案；轮换推荐、最均衡和当前方案始终可直接选取。
+fn plan_tabs(plans: &[TeamPlan], current: usize) -> Vec<usize> {
+    let mut tabs: Vec<_> = plans
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| (p.recommended || p.most_balanced || i == current).then_some(i))
+        .collect();
+    for i in 0..plans.len().min(5) {
+        if tabs.len() >= 5 {
+            break;
+        }
+        if !tabs.contains(&i) {
+            tabs.push(i);
+        }
+    }
+    tabs.sort_unstable();
+    tabs
+}
+
+fn plan_title(plan: &TeamPlan) -> Option<&'static str> {
+    match (plan.recommended, plan.most_balanced) {
+        (true, true) => Some("推荐 · 最均衡"),
+        (true, false) => Some("轮换推荐"),
+        (false, true) => Some("最均衡"),
+        _ => None,
+    }
+}
+
+fn plan_label(plan: &TeamPlan) -> String {
+    let title = plan_title(plan).unwrap_or("方案");
+    if plan.simulated {
+        format!("模拟分组 · {title}")
+    } else {
+        title.into()
+    }
+}
+
 /// 生成可复制到剪贴板的房间分队文本。
 pub fn format_plan_for_clipboard(plan: &TeamPlan, idx: usize, total: usize) -> String {
     let blue_prob = (plan.blue_win_prob * 100.0).clamp(0.0, 100.0);
@@ -1107,7 +1263,7 @@ pub fn format_plan_for_clipboard(plan: &TeamPlan, idx: usize, total: usize) -> S
                 if m.is_roster_member {
                     format!("{} ({})", m.name, m.score)
                 } else {
-                    format!("{} [新面孔] ({})", m.name, m.score)
+                    format!("{} [访客] ({})", m.name, m.score)
                 }
             })
             .collect::<Vec<_>>()
@@ -1115,7 +1271,8 @@ pub fn format_plan_for_clipboard(plan: &TeamPlan, idx: usize, total: usize) -> S
     };
 
     format!(
-        "ZhenxinHex 分队方案 #{} / {}\n均分差：{:.1} ｜ 胜率差：{:.1}%\n蓝方（总分 {} / 均分 {:.1} / 预测胜率 {:.1}%）：{}\n红方（总分 {} / 均分 {:.1} / 预测胜率 {:.1}%）：{}",
+        "ZhenxinHex {} #{} / {}\n均分差：{:.1} ｜ 胜率差：{:.1} 个百分点\n蓝方（总分 {} / 均分 {:.1} / 预测胜率 {:.1}%）：{}\n红方（总分 {} / 均分 {:.1} / 预测胜率 {:.1}%）：{}",
+        plan_label(plan),
         idx + 1,
         total,
         plan.score_gap,
@@ -1129,4 +1286,21 @@ pub fn format_plan_for_clipboard(plan: &TeamPlan, idx: usize, total: usize) -> S
         red_prob,
         format_members(&plan.red.members),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_special_plans_are_visible_even_beyond_first_page() {
+        let mut plans = vec![TeamPlan::default(); 126];
+        plans[0].recommended = true;
+        plans[0].simulated = true;
+        plans[36].most_balanced = true;
+        let visible = plan_tabs(&plans, 93);
+        assert_eq!(visible, [0, 1, 2, 36, 93]);
+        assert!(format_plan_for_clipboard(&plans[0], 0, 126).contains("模拟分组 · 轮换推荐"));
+        assert_eq!(plan_title(&plans[36]), Some("最均衡"));
+    }
 }

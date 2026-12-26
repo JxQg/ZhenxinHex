@@ -3,15 +3,16 @@ use crate::{
     config::Config,
     db::{self, Database},
     error::{ApiError, Result},
-    service,
+    lobby, rating_jobs, service,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     middleware,
-    routing::{delete, get, patch, post, put},
+    routing::{any, delete, get, patch, post, put},
     Extension, Json, Router,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
@@ -22,40 +23,95 @@ pub fn router(config: Config) -> Result<Router> {
     let db = Database::open(&config.database_path)?;
     let config = Arc::new(config);
     let admin = Router::new()
-        .route("/api/roster/players/{id}", patch(update).delete(remove))
-        .route("/api/roster/players/{id}/accounts", post(bind))
-        .route("/api/roster/accounts/{puuid}", delete(unbind))
-        .route("/api/admin/config", put(configure))
-        .route("/api/admin/recompute", post(recompute))
+        .route("/roster/players/{id}", patch(update).delete(remove))
+        .route("/roster/players/{id}/accounts", post(bind))
+        .route("/roster/accounts/{puuid}", delete(unbind))
+        .route("/admin/reviews", get(reviews))
+        .route("/admin/guests", get(guests))
+        .route("/admin/audit", get(audit_log))
+        .route("/admin/rating-rules", get(rules))
+        .route("/admin/rating-runs", get(runs).post(queue))
+        .route("/admin/rating-runs/{id}", get(run))
+        .route("/admin/rating-runs/{id}/diff", get(diff))
+        .route("/admin/rating-runs/{id}/publish", post(publish))
+        .route("/admin/rating-runs/{id}/rollback", post(rollback))
         .route(
-            "/api/admin/matches/{platform}/{game_id}/override",
+            "/admin/matches/{platform}/{game_id}/decision",
             patch(override_match),
+        )
+        .route(
+            "/admin/matches/{platform}/{game_id}/participants/{slot}/identity",
+            put(identity),
         )
         .route_layer(middleware::from_fn_with_state(
             (config.clone(), true),
             authorize,
         ));
     let member = Router::new()
-        .route("/api/auth/whoami", get(whoami))
-        .route("/api/roster", get(roster))
-        .route("/api/roster/players", post(create))
-        .route("/api/matches/known-ids", post(known))
-        .route("/api/matches/ingest", post(ingest))
-        .route("/api/players/{id}/record", get(record))
-        .route("/api/matches/{platform}/{game_id}", get(detail))
-        .route("/api/lobby/resolve", post(resolve))
-        .route_layer(middleware::from_fn_with_state((config, false), authorize));
-    Ok(Router::new()
-        .merge(admin)
-        .merge(member)
+        .route("/auth/whoami", get(whoami))
+        .route("/roster", get(roster))
+        .route("/roster/players", post(create))
+        .route("/matches/known-ids", post(known))
+        .route("/matches/ingest", post(ingest))
+        .route("/players/{id}/record", get(record))
+        .route("/matches/{platform}/{game_id}", get(detail))
+        .route("/lobby/resolve", post(resolve))
+        .route("/lobby/balance", post(balance))
+        .route("/lobby/registrations", post(register))
         .route(
-            "/api/health",
-            get(|| async { Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})) }),
+            "/lobby/registrations/{id}",
+            get(registration).delete(cancel_registration),
         )
+        .route_layer(middleware::from_fn_with_state((config, false), authorize));
+    let mut router = Router::new()
+        .nest("/api/v2", admin.merge(member))
+        .route("/api/health", get(health));
+    // Only retire known V1 routes, so mistyped V2 routes still return 404.
+    for path in [
+        "/api/auth/whoami",
+        "/api/roster",
+        "/api/roster/players",
+        "/api/roster/players/{id}",
+        "/api/roster/players/{id}/accounts",
+        "/api/roster/accounts/{puuid}",
+        "/api/matches/known-ids",
+        "/api/matches/ingest",
+        "/api/players/{id}/record",
+        "/api/matches/{platform}/{game_id}",
+        "/api/lobby/resolve",
+        "/api/admin/config",
+        "/api/admin/recompute",
+        "/api/admin/matches/{platform}/{game_id}/override",
+    ] {
+        router = router.route(path, any(upgrade));
+    }
+    Ok(router
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(db))
+}
+
+const MIN_CLIENT_VERSION: &str = "0.3.0";
+
+async fn health(State(db): State<Database>) -> Result<Json<Value>> {
+    let legacy = db
+        .read(|c| Ok(db::active(c)?.rule == crate::publication::LEGACY))
+        .await?;
+    Ok(Json(json!({
+        "ok":true, "version":env!("CARGO_PKG_VERSION"), "apiVersion":API_VERSION,
+        "minClientVersion":MIN_CLIENT_VERSION,
+        "ratingState": if legacy { "legacy_snapshot" } else { "active" },
+    })))
+}
+
+async fn upgrade() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(
+            json!({"code":"CLIENT_UPGRADE_REQUIRED","message":"服务已切换到 V2，请更新客户端","minClientVersion":MIN_CLIENT_VERSION}),
+        ),
+    )
 }
 
 async fn whoami(
@@ -65,19 +121,22 @@ async fn whoami(
     Ok(Json(WhoAmIResponse {
         role,
         version: env!("CARGO_PKG_VERSION").into(),
-        config: db.run(db::scoring).await?,
+        config: db.read(db::scoring).await?,
     }))
 }
 
 async fn roster(State(db): State<Database>) -> Result<Json<RosterResponse>> {
-    db.run(db::roster).await.map(Json)
+    db.read(db::roster).await.map(Json)
 }
 
 async fn create(
     State(db): State<Database>,
+    Extension(role): Extension<AuthRole>,
     Json(req): Json<CreatePlayerRequest>,
 ) -> Result<Json<PlayerProfile>> {
-    db.run(move |c| service::create(c, req)).await.map(Json)
+    db.run(move |c| service::create(c, req, role))
+        .await
+        .map(Json)
 }
 
 async fn update(
@@ -100,11 +159,27 @@ async fn bind(
     Path(id): Path<String>,
     Json(req): Json<BindAccountRequest>,
 ) -> Result<Json<PlayerProfile>> {
-    db.run(move |c| service::bind(c, &id, req)).await.map(Json)
+    db.run(move |c| service::bind(c, &id, req, AuthRole::Admin))
+        .await
+        .map(Json)
 }
 
-async fn unbind(State(db): State<Database>, Path(puuid): Path<String>) -> Result<StatusCode> {
-    db.run(move |c| service::unbind(c, &puuid)).await?;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UnbindQuery {
+    expected_player_id: Option<String>,
+}
+
+async fn unbind(
+    State(db): State<Database>,
+    Path(puuid): Path<String>,
+    Query(query): Query<UnbindQuery>,
+) -> Result<StatusCode> {
+    let owner = query
+        .expected_player_id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::Bad("解绑必须提供已核对的玩家 ID".into()))?;
+    db.run(move |c| service::unbind(c, &puuid, &owner)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -112,7 +187,7 @@ async fn known(
     State(db): State<Database>,
     Json(req): Json<KnownIdsRequest>,
 ) -> Result<Json<KnownIdsResponse>> {
-    db.run(move |c| service::known(c, req)).await.map(Json)
+    db.read(move |c| service::known(c, req)).await.map(Json)
 }
 
 async fn ingest(
@@ -127,16 +202,17 @@ async fn record(
     Path(id): Path<String>,
     Query(query): Query<service::RecordQuery>,
 ) -> Result<Json<PlayerRecordResponse>> {
-    db.run(move |c| service::record(c, &id, query))
+    db.read(move |c| service::record(c, &id, query))
         .await
         .map(Json)
 }
 
 async fn detail(
     State(db): State<Database>,
+    Extension(role): Extension<AuthRole>,
     Path((platform, game)): Path<(String, i64)>,
 ) -> Result<Json<MatchDetailResponse>> {
-    db.run(move |c| service::detail(c, &platform, game))
+    db.read(move |c| service::detail(c, &platform, game, role))
         .await
         .map(Json)
 }
@@ -145,29 +221,128 @@ async fn resolve(
     State(db): State<Database>,
     Json(req): Json<LobbyResolveRequest>,
 ) -> Result<Json<LobbyResolveResponse>> {
-    db.run(move |c| service::resolve(c, req)).await.map(Json)
+    db.read(move |c| lobby::resolve(c, req)).await.map(Json)
 }
 
-async fn configure(
+async fn balance(
     State(db): State<Database>,
-    Json(config): Json<ScoringConfig>,
-) -> Result<Json<ScoringConfig>> {
-    db.run(move |c| service::set_config(c, config))
+    Json(req): Json<BalanceRequest>,
+) -> Result<Json<BalanceResponse>> {
+    db.read(move |c| lobby::balance(c, req)).await.map(Json)
+}
+
+async fn register(
+    State(db): State<Database>,
+    Extension(role): Extension<AuthRole>,
+    Json(req): Json<RegistrationRequest>,
+) -> Result<Json<LobbyRegistration>> {
+    db.run(move |c| lobby::register(c, req, role))
         .await
         .map(Json)
 }
 
-async fn recompute(State(db): State<Database>) -> Result<Json<Value>> {
-    db.run(db::recompute_all).await?;
-    Ok(Json(json!({"recomputed":true})))
+async fn registration(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+) -> Result<Json<LobbyRegistration>> {
+    db.read(move |c| lobby::status(c, &id)).await.map(Json)
+}
+
+async fn cancel_registration(
+    State(db): State<Database>,
+    Extension(role): Extension<AuthRole>,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    db.run(move |c| lobby::cancel(c, &id, role)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn reviews(State(db): State<Database>) -> Result<Json<Vec<ReviewItem>>> {
+    db.read(service::reviews).await.map(Json)
+}
+
+async fn guests(State(db): State<Database>) -> Result<Json<Vec<GuestSummary>>> {
+    db.read(service::guests).await.map(Json)
+}
+
+async fn audit_log(State(db): State<Database>) -> Result<Json<Vec<AuditEntry>>> {
+    db.read(service::audit_log).await.map(Json)
+}
+
+async fn rules(State(db): State<Database>) -> Result<Json<Vec<RatingRuleVersion>>> {
+    db.read(rating_jobs::rules).await.map(Json)
+}
+
+async fn runs(State(db): State<Database>) -> Result<Json<Vec<RatingRun>>> {
+    db.read(rating_jobs::list).await.map(Json)
+}
+
+async fn run(State(db): State<Database>, Path(id): Path<String>) -> Result<Json<RatingRun>> {
+    db.read(move |c| rating_jobs::get(c, &id)).await.map(Json)
+}
+
+async fn diff(State(db): State<Database>, Path(id): Path<String>) -> Result<Json<RunDiff>> {
+    db.read(move |c| rating_jobs::diff(c, &id)).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewRequest {
+    reason: String,
+    config: Option<ScoringConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rationale {
+    reason: String,
+}
+
+async fn queue(
+    State(db): State<Database>,
+    Json(req): Json<PreviewRequest>,
+) -> Result<Json<RatingRun>> {
+    rating_jobs::queue(db, req.reason, req.config, None)
+        .await
+        .map(Json)
+}
+
+async fn rollback(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+    Json(req): Json<Rationale>,
+) -> Result<Json<RatingRun>> {
+    rating_jobs::queue(db, req.reason, None, Some(id))
+        .await
+        .map(Json)
+}
+
+async fn publish(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+    Json(req): Json<Rationale>,
+) -> Result<Json<RatingRun>> {
+    db.run(move |c| rating_jobs::publish(c, &id, &req.reason))
+        .await
+        .map(Json)
 }
 
 async fn override_match(
     State(db): State<Database>,
-    Path((platform, game)): Path<(String, i64)>,
+    Path((p, game)): Path<(String, i64)>,
     Json(req): Json<MatchOverrideRequest>,
 ) -> Result<Json<MatchDetailResponse>> {
-    db.run(move |c| service::set_override(c, &platform, game, req))
+    db.run(move |c| service::set_override(c, &p, game, req))
         .await
         .map(Json)
+}
+
+async fn identity(
+    State(db): State<Database>,
+    Path((p, game, slot)): Path<(String, i64, i32)>,
+    Json(req): Json<service::IdentityRequest>,
+) -> Result<Json<Value>> {
+    db.run(move |c| service::set_identity(c, &p, game, slot, req))
+        .await?;
+    Ok(Json(json!({"pendingReview":true})))
 }

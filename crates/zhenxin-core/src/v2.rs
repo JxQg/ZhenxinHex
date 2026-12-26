@@ -1,0 +1,235 @@
+//! V2 只传输计算结果；胜率、排名和分组没有客户端计算入口。
+use crate::{BalanceConstraints, LobbyMemberQuery, ScoringConfig, TeamPlan};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const API_VERSION: u32 = 2;
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RatingStatus {
+    Rated,
+    #[default]
+    Archived,
+    Review,
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContributionQuality {
+    Full,
+    WithoutTurrets,
+    OutcomeOnly,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchDecision {
+    pub status: RatingStatus,
+    pub reason_codes: Vec<String>,
+    pub blue_roster: usize,
+    pub red_roster: usize,
+    pub contribution_quality: ContributionQuality,
+    pub prediction: Option<MatchPrediction>,
+}
+
+impl MatchDecision {
+    pub fn explanation(&self) -> String {
+        self.reason_codes
+            .iter()
+            .map(|s| match s.as_str() {
+                "ROSTER_BOTH_TEAMS" => "双方名单人数达标",
+                "REGISTERED" => "赛前登记吻合",
+                "MANUAL_INCLUDE" => "管理员确认内战",
+                "MANUAL_EXCLUDE" => "管理员排除",
+                "INSUFFICIENT_ROSTER" => "名单不足，待确认",
+                "PENDING_HISTORY" => "历史变更待发布",
+                "INGEST_CONFLICT" => "补传存在冲突，仍使用原战报",
+                "LEGACY" => "V1 快照，等待管理员切换",
+                "UNKNOWN_QUEUE" => "待核实队列",
+                "UNSUPPORTED_MODE" => "非自定义海克斯大乱斗",
+                "NOT_5V5" => "非 5v5，仅供复盘",
+                "EARLY_SURRENDER" => "提前投降",
+                "TOO_SHORT" => "时长不足",
+                "INVALID_IDENTITY" => "参赛身份缺失或重复",
+                "INVALID_OUTCOME" => "胜负数据异常",
+                "MISSING_GAME_TYPE" => "战报缺少对局类型",
+                "CRITICAL_STATS_UNAVAILABLE" => "关键统计不足，仅按原胜负份额结算",
+                "TURRETS_UNAVAILABLE" => "塔伤数据不全，双方停用推塔项",
+                "RECENT_OVERLAP" => "90 分钟内与已确认内战至少重合 8 人",
+                "RETURNING_GUEST" => "有回访替补",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchPrediction {
+    pub blue_win_probability: f64,
+    pub history_confidence: f64,
+    pub balance_factor: f64,
+    pub repeat_factor: f64,
+    pub personal_weight: f64,
+    pub outcome_weight: f64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contribution {
+    pub score: f64,
+    pub raw: f64,
+    pub participation: f64,
+    pub output: f64,
+    pub frontline: f64,
+    pub turrets: f64,
+    pub survival: f64,
+    pub badge: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillEvent {
+    pub mu_before: f64,
+    pub sigma_before: f64,
+    pub mu_after: f64,
+    pub sigma_after: f64,
+    pub personal_residual: f64,
+    pub outcome_residual: f64,
+    pub personal_delta: f64,
+    pub outcome_delta: f64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BalanceRequest {
+    pub members: Vec<LobbyMemberQuery>,
+    #[serde(default)]
+    pub constraints: BalanceConstraints,
+    #[serde(default)]
+    pub adjustments: HashMap<String, i32>,
+    pub run_id: String,
+    pub roster_revision: i64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BalanceResponse {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
+    pub plans: Vec<TeamPlan>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegistrationRequest {
+    pub platform_id: String,
+    pub puuids: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LobbyRegistration {
+    pub id: String,
+    pub platform_id: String,
+    pub puuids: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub state: String,
+    pub game_id: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewItem {
+    pub platform_id: String,
+    pub game_id: i64,
+    pub game_creation_ms: i64,
+    pub blue_roster: usize,
+    pub red_roster: usize,
+    pub reason: String,
+    pub overlap: usize,
+    pub minutes_apart: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestSummary {
+    pub subject_id: String,
+    pub account_label: String,
+    pub games_count: usize,
+    pub display_score: i32,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntry {
+    pub action: String,
+    pub reason: String,
+    pub created_at: i64,
+    pub role: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RatingRuleVersion {
+    pub id: String,
+    pub config: ScoringConfig,
+    pub active: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RatingRun {
+    pub id: String,
+    pub status: String,
+    pub parent_id: Option<String>,
+    pub rule_version: String,
+    pub created_at: i64,
+    pub reason: String,
+    pub error: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDiff {
+    pub before_matches: usize,
+    pub after_matches: usize,
+    pub before_ranked: usize,
+    pub after_ranked: usize,
+    pub players: Vec<PlayerChange>,
+    pub matches: Vec<DecisionChange>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PlayerChange {
+    pub display_name: String,
+    pub before_rank: Option<usize>,
+    pub after_rank: Option<usize>,
+    pub before_score: i32,
+    pub after_score: i32,
+    pub before_games: usize,
+    pub after_games: usize,
+    pub before_mvp: usize,
+    pub after_mvp: usize,
+    pub before_svp: usize,
+    pub after_svp: usize,
+    pub identity_changed: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionChange {
+    pub platform_id: String,
+    pub game_id: i64,
+    pub reason: String,
+    pub was_rated: bool,
+    pub is_rated: bool,
+}

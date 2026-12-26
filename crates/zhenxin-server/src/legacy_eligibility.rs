@@ -1,6 +1,6 @@
-use crate::{MatchIngestPayload, ScoringConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use zhenxin_core::{MatchIngestPayload, ScoringConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,7 +78,7 @@ pub fn evaluate_match(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IngestParticipant;
+    use zhenxin_core::IngestParticipant;
 
     #[test]
     fn aliases_count_once_and_overrides_preserve_diagnostics() {

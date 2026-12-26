@@ -43,7 +43,6 @@ pub struct SettingsCallbacks {
     pub on_select_accent: AccentCb,
     pub on_select_density: DensityCb,
     pub on_toggle_auto_sync: BoolCb,
-    pub on_toggle_auto_enroll: BoolCb,
     pub on_toggle_min_to_tray: BoolCb,
     pub on_refresh_cache_stats: ActionCb,
     pub on_clear_cache: ActionCb,
@@ -77,7 +76,6 @@ pub fn render_settings_view(
     let on_test = cb.on_test_only.clone();
     let on_verify_admin = cb.on_verify_admin.clone();
     let on_auto = cb.on_toggle_auto_sync.clone();
-    let on_auto_enroll = cb.on_toggle_auto_enroll.clone();
     let on_tray = cb.on_toggle_min_to_tray.clone();
     let on_refresh_c = cb.on_refresh_cache_stats.clone();
     let on_clear_c = cb.on_clear_cache.clone();
@@ -572,44 +570,6 @@ pub fn render_settings_view(
                             div()
                                 .text_size(px(density.fs_base))
                                 .text_color(palette.text_primary)
-                                .child("连接客户端时自动加入名单"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(density.fs_xs))
-                                .text_color(palette.text_muted)
-                                .child("检测到当前账号不在名单中时自动录入"),
-                        ),
-                )
-                .child(
-                    Switch::new("set-auto-enroll-switch")
-                        .checked(cfg.auto_enroll_self)
-                        .label_side(Side::Left)
-                        .label(if cfg.auto_enroll_self {
-                            "开启"
-                        } else {
-                            "关闭"
-                        })
-                        .on_click(move |checked, w, cx| {
-                            on_toggle_value(checked, &on_auto_enroll, w, cx)
-                        }),
-                ),
-        )
-        .child(div().h(px(1.0)).bg(palette.border))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(density.fs_base))
-                                .text_color(palette.text_primary)
                                 .child("关闭窗口最小化到系统托盘"),
                         )
                         .child(
@@ -731,7 +691,7 @@ pub fn render_settings_view(
             div()
                 .text_size(px(density.fs_xs))
                 .text_color(palette.text_muted)
-                .child("评分模型: OpenSkill (Plackett-Luce) + 5 项队内表现微调"),
+                .child("评分模型: V2 单局贡献分 + 个人/胜负动态权重长期能力"),
         )
         .child(
             div()

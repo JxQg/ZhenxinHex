@@ -1,20 +1,73 @@
-//! 排行榜视图：拆分正式榜（满 10 场有效内战）与定级中区域，内置实时搜索框，
+//! 排行榜视图：按服务端发布的名次拆分正式榜与未入榜区域，内置实时搜索框，
 //! 支持快捷添加抽屉、一键同步全名单、展开绑定账号明细与联动右侧好友栏。
 
 use crate::state::{LookupState, RosterState, SummonerSnapshot};
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, confidence_badge};
-use crate::views::{action_btn, card, section_title, ActionCb, StrCb};
+use crate::views::{action_btn, card, kda_average_text, section_title, ActionCb, StrCb};
 use gpui::component::input::{Input, InputState};
 use gpui::component::scroll::ScrollableElement as _;
+use gpui::component::tooltip::Tooltip;
 use gpui::component::{Icon, IconName};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, Div, Entity, FontWeight, InteractiveElement as _, ParentElement as _,
+    div, px, Div, Entity, FontWeight, Hsla, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
 };
 use std::collections::HashSet;
-use zhenxin_core::{PlayerProfile, MIN_RANKED_GAMES};
+use zhenxin_core::{PlayerProfile, PlayerRating, PlayerStats};
+
+pub(crate) fn visible_standings<'a>(
+    players: &'a [PlayerProfile],
+    keyword: &str,
+) -> (Vec<&'a PlayerProfile>, Vec<&'a PlayerProfile>) {
+    let kw = keyword.trim().to_lowercase();
+    let (mut formal, placing): (Vec<_>, Vec<_>) = players
+        .iter()
+        .filter(|p| {
+            kw.is_empty()
+                || p.display_name.to_lowercase().contains(&kw)
+                || p.note.to_lowercase().contains(&kw)
+                || p.accounts.iter().any(|a| {
+                    format!("{}#{}", a.game_name, a.tag_line)
+                        .to_lowercase()
+                        .contains(&kw)
+                })
+        })
+        .partition(|p| p.rating.rank.is_some());
+    // 搜索只隐藏非匹配项，不重排名次；并列时保留服务端顺序。
+    formal.sort_by_key(|p| p.rating.rank);
+    (formal, placing)
+}
+
+pub(crate) fn last_rated_delta(rating: &PlayerRating) -> Option<i32> {
+    (rating.games_count > 0).then_some(rating.last_delta)
+}
+
+pub(crate) fn delta_display(delta: Option<i32>, palette: Palette) -> (String, Hsla) {
+    match delta {
+        Some(d) if d > 0 => (format!("+{d}"), palette.green),
+        Some(d) if d < 0 => (d.to_string(), palette.red),
+        Some(_) => ("0".into(), palette.text_muted),
+        None => ("—".into(), palette.text_muted),
+    }
+}
+
+pub(crate) fn win_rate_text(stats: &PlayerStats, decimals: usize) -> String {
+    if stats.games_count == 0 {
+        "—".into()
+    } else {
+        format!("{:.decimals$}%", stats.win_rate * 100.0)
+    }
+}
+
+pub(crate) fn placement_text(games_count: usize) -> String {
+    if games_count < 10 {
+        format!("{games_count}/10")
+    } else {
+        "未入榜".into()
+    }
+}
 
 /// 排行榜视图所需的输入控件实体。
 pub struct RosterInputs<'a> {
@@ -57,7 +110,6 @@ pub fn render_roster_view(
     cb: RosterCallbacks,
 ) -> Div {
     let badge_fs = (density.fs_xs - 0.5).max(10.0);
-    let kw = search_keyword.trim().to_lowercase();
     let roster_puuids: HashSet<&str> = roster
         .players
         .iter()
@@ -65,41 +117,7 @@ pub fn render_roster_view(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut filtered: Vec<&PlayerProfile> = roster
-        .players
-        .iter()
-        .filter(|p| {
-            if kw.is_empty() {
-                return true;
-            }
-            if p.display_name.to_lowercase().contains(&kw) || p.note.to_lowercase().contains(&kw) {
-                return true;
-            }
-            p.accounts.iter().any(|a| {
-                format!("{}#{}", a.game_name, a.tag_line)
-                    .to_lowercase()
-                    .contains(&kw)
-            })
-        })
-        .collect();
-    filtered.sort_by(|a, b| {
-        b.rating
-            .display_score
-            .cmp(&a.rating.display_score)
-            .then_with(|| b.rating.games_count.cmp(&a.rating.games_count))
-            .then_with(|| a.display_name.cmp(&b.display_name))
-    });
-
-    let formal: Vec<&PlayerProfile> = filtered
-        .iter()
-        .copied()
-        .filter(|p| p.rating.games_count >= MIN_RANKED_GAMES)
-        .collect();
-    let placing: Vec<&PlayerProfile> = filtered
-        .iter()
-        .copied()
-        .filter(|p| p.rating.games_count < MIN_RANKED_GAMES)
-        .collect();
+    let (formal, placing) = visible_standings(&roster.players, search_keyword);
 
     let on_sync = cb.on_sync_roster.clone();
     let on_refresh = cb.on_refresh.clone();
@@ -126,7 +144,7 @@ pub fn render_roster_view(
                 ))
                 .child(badge_pill_sized(
                     format!(
-                        "{} / {} 场有效内战",
+                        "计分 {} 场 / 收录 {} 场",
                         roster.valid_matches, roster.total_matches
                     ),
                     palette.bg_elevated,
@@ -139,9 +157,26 @@ pub fn render_roster_view(
                     palette.accent,
                     badge_fs,
                 ))
+                .when(!roster.run_id.is_empty(), |el| {
+                    let tip = format!(
+                        "评分规则 {}\n发布批次 {}",
+                        roster.rule_version, roster.run_id
+                    );
+                    el.child(
+                        div()
+                            .id("ros-version")
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .child(badge_pill_sized(
+                                roster.rule_version.clone(),
+                                palette.bg_elevated,
+                                palette.text_muted,
+                                badge_fs,
+                            )),
+                    )
+                })
                 .when(roster.from_offline_cache, |el| {
                     el.child(badge_pill_sized(
-                        "离线缓存",
+                        "离线快照",
                         palette.amber_soft,
                         palette.amber,
                         badge_fs,
@@ -289,17 +324,19 @@ pub fn render_roster_view(
         .text_color(palette.text_muted)
         .child(div().w(px(36.0)).child("#"))
         .child(div().flex_1().min_w(px(140.0)).child("玩家 / Riot ID"))
-        .child(div().w(px(108.0)).child("评分"))
-        .child(div().w(px(66.0)).child("置信度"))
-        .child(div().w(px(76.0)).child("战绩"))
+        .child(div().w(px(76.0)).child("能力分"))
+        .child(div().w(px(76.0)).child("定级"))
+        .child(div().w(px(62.0)).child("可信度"))
+        .child(div().w(px(62.0)).child("平均贡献"))
+        .child(div().w(px(76.0)).child("场次 / 战绩"))
         .child(div().w(px(56.0)).child("胜率"))
         .child(div().w(px(52.0)).child("KDA"))
-        .child(div().w(px(52.0)).child("上局"))
+        .child(div().w(px(64.0)).child("上次计分"))
         .child(div().w(px(116.0)).child("操作"));
 
     let mut table_inner = div()
         .w_full()
-        .min_w(px(760.0))
+        .min_w(px(940.0))
         .flex()
         .flex_col()
         .child(header);
@@ -313,13 +350,13 @@ pub fn render_roster_view(
                 .border_color(palette.border)
                 .text_size(px(density.fs_sm))
                 .text_color(palette.text_muted)
-                .child("暂无满 10 场有效内战的正式榜玩家"),
+                .child("暂无符合筛选条件的正式榜玩家"),
         );
     } else {
         table_inner = table_inner.children(formal.iter().enumerate().map(|(idx, p)| {
             let expanded = expanded_player_id == Some(p.id.as_str());
             let selected = selected_player_id == Some(p.id.as_str());
-            render_player_row(idx, true, p, expanded, selected, palette, density, &cb)
+            render_player_row(idx, p, expanded, selected, palette, density, &cb)
         }));
     }
 
@@ -337,7 +374,7 @@ pub fn render_roster_view(
             div()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.amber)
-                .child("定级中（未满 10 场有效内战 · 正常参与内部评分更新）"),
+                .child("未入榜 · 能力分仍随计分对局更新"),
         )
         .child(
             div()
@@ -355,13 +392,13 @@ pub fn render_roster_view(
                 .border_color(palette.border)
                 .text_size(px(density.fs_sm))
                 .text_color(palette.text_muted)
-                .child("暂无定级中玩家"),
+                .child("暂无符合筛选条件的未入榜玩家"),
         );
     } else {
         table_inner = table_inner.children(placing.iter().enumerate().map(|(idx, p)| {
             let expanded = expanded_player_id == Some(p.id.as_str());
             let selected = selected_player_id == Some(p.id.as_str());
-            render_player_row(idx, false, p, expanded, selected, palette, density, &cb)
+            render_player_row(idx, p, expanded, selected, palette, density, &cb)
         }));
     }
 
@@ -373,10 +410,8 @@ pub fn render_roster_view(
     root.child(table)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_player_row(
     idx: usize,
-    is_formal: bool,
     p: &PlayerProfile,
     expanded: bool,
     selected: bool,
@@ -386,14 +421,12 @@ fn render_player_row(
 ) -> Div {
     let badge_fs = (density.fs_xs - 0.5).max(10.0);
     let (conf_label, conf_color) = confidence_badge(p.rating.confidence, palette);
-    let win_rate = p.stats.win_rate * 100.0;
-    let (delta_text, delta_color) = if p.rating.last_delta > 0 {
-        (format!("+{}", p.rating.last_delta), palette.green)
-    } else if p.rating.last_delta < 0 {
-        (p.rating.last_delta.to_string(), palette.red)
-    } else {
-        ("—".to_string(), palette.text_muted)
-    };
+    let is_formal = p.rating.rank.is_some();
+    let confidence_tip = format!(
+        "历史可信度 {:.1}% · {} 场计分对局\n不同对手阵容 {} 种 · 能力不确定性 σ {:.2}\n可信度用于确定胜负权重，不影响上榜资格。",
+        p.rating.history_confidence * 100.0, p.rating.games_count, p.rating.distinct_opponents, p.rating.sigma
+    );
+    let (delta_text, delta_color) = delta_display(last_rated_delta(&p.rating), palette);
 
     let primary_acc = p
         .accounts
@@ -409,12 +442,12 @@ fn render_player_row(
         })
         .unwrap_or_else(|| "未绑定账号".to_string());
 
-    let rank_cell = if is_formal {
+    let rank_cell = if let Some(rank) = p.rating.rank {
         div()
             .w(px(if density.is_compact { 24.0 } else { 26.0 }))
             .h(px(if density.is_compact { 24.0 } else { 26.0 }))
             .rounded(px(density.radius))
-            .bg(if idx == 0 {
+            .bg(if rank == 1 {
                 palette.accent_soft
             } else {
                 palette.bg_elevated
@@ -424,12 +457,12 @@ fn render_player_row(
             .justify_center()
             .text_size(px(density.fs_xs))
             .font_weight(FontWeight::BOLD)
-            .text_color(if idx == 0 {
+            .text_color(if rank == 1 {
                 palette.accent
             } else {
                 palette.text_secondary
             })
-            .child((idx + 1).to_string())
+            .child(rank.to_string())
     } else {
         div()
             .text_size(px(density.fs_xs))
@@ -437,21 +470,16 @@ fn render_player_row(
             .child("—")
     };
 
-    let score_cell = if is_formal {
-        div()
-            .w(px(108.0))
-            .text_size(px(density.fs_base))
-            .font_weight(FontWeight::BOLD)
-            .text_color(palette.accent)
-            .child(p.rating.display_score.to_string())
-    } else {
-        div().w(px(108.0)).child(badge_pill_sized(
-            format!("定级中 {}/{MIN_RANKED_GAMES}", p.rating.games_count),
-            palette.amber_soft,
-            palette.amber,
-            badge_fs,
-        ))
-    };
+    let score_cell = div()
+        .w(px(76.0))
+        .text_size(px(density.fs_base))
+        .font_weight(FontWeight::BOLD)
+        .text_color(if is_formal {
+            palette.accent
+        } else {
+            palette.text_secondary
+        })
+        .child(p.rating.display_score.to_string());
 
     let row_key = if is_formal { "ros-f" } else { "ros-p" };
     let pid_open = p.id.clone();
@@ -512,36 +540,75 @@ fn render_player_row(
                 ),
         )
         .child(score_cell)
-        .child(div().w(px(66.0)).child(badge_pill_sized(
-            conf_label,
+        .child(div().w(px(76.0)).child(badge_pill_sized(
+            if is_formal {
+                conf_label.to_string()
+            } else {
+                format!("{conf_label} {}", placement_text(p.rating.games_count))
+            },
             palette.bg_elevated,
             conf_color,
             badge_fs,
         )))
         .child(
             div()
+                .id((
+                    if is_formal {
+                        "ros-history"
+                    } else {
+                        "ros-placement"
+                    },
+                    idx,
+                ))
+                .w(px(62.0))
+                .text_size(px(density.fs_sm))
+                .text_color(palette.text_secondary)
+                .tooltip(move |w, cx| Tooltip::new(confidence_tip.clone()).build(w, cx))
+                .child(format!("{:.0}%", p.rating.history_confidence * 100.0)),
+        )
+        .child(
+            div()
+                .w(px(62.0))
+                .text_size(px(density.fs_sm))
+                .text_color(palette.text_primary)
+                .child(
+                    p.rating
+                        .average_contribution
+                        .map_or_else(|| "—".to_string(), |v| format!("{v:.1}")),
+                ),
+        )
+        .child(
+            div()
                 .w(px(76.0))
                 .text_size(px(density.fs_sm))
                 .text_color(palette.text_primary)
-                .child(format!("{}W {}L", p.rating.wins, p.rating.losses)),
+                .flex()
+                .flex_col()
+                .child(format!("{} 场", p.rating.games_count))
+                .child(
+                    div()
+                        .text_size(px(badge_fs))
+                        .text_color(palette.text_muted)
+                        .child(format!("{}胜 {}负", p.rating.wins, p.rating.losses)),
+                ),
         )
         .child(
             div()
                 .w(px(56.0))
                 .text_size(px(density.fs_sm))
                 .text_color(palette.text_secondary)
-                .child(format!("{win_rate:.1}%")),
+                .child(win_rate_text(&p.stats, 1)),
         )
         .child(
             div()
                 .w(px(52.0))
                 .text_size(px(density.fs_sm))
                 .text_color(palette.text_secondary)
-                .child(format!("{:.2}", p.stats.kda)),
+                .child(kda_average_text(&p.stats)),
         )
         .child(
             div()
-                .w(px(52.0))
+                .w(px(64.0))
                 .text_size(px(density.fs_sm))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(delta_color)
@@ -836,4 +903,73 @@ fn render_add_member_drawer(
         );
     }
     box_div
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zhenxin_core::StatSampleCounts;
+
+    #[test]
+    fn missing_and_zero_results_have_distinct_display_values() {
+        let mut rating = PlayerRating {
+            last_delta: 42,
+            ..Default::default()
+        };
+        assert_eq!(last_rated_delta(&rating), None);
+        rating.games_count = 1;
+        assert_eq!(last_rated_delta(&rating), Some(42));
+        rating.last_delta = 0;
+        assert_eq!(last_rated_delta(&rating), Some(0));
+        let mut stats = PlayerStats::default();
+        assert_eq!(win_rate_text(&stats, 0), "—");
+        assert_eq!(kda_average_text(&stats), "—");
+        stats.games_count = 1;
+        assert_eq!(win_rate_text(&stats, 1), "0.0%");
+        assert_eq!(kda_average_text(&stats), "0.00");
+        assert_eq!(placement_text(9), "9/10");
+        assert_eq!(placement_text(10), "未入榜");
+    }
+
+    #[test]
+    fn roster_kda_uses_its_own_sample_count() {
+        let mut stats = PlayerStats {
+            games_count: 10,
+            sample_counts: Some(StatSampleCounts {
+                kda: 0,
+                participation: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(kda_average_text(&stats), "—");
+        assert_eq!(win_rate_text(&stats, 1), "0.0%");
+        stats.sample_counts.as_mut().unwrap().kda = 1;
+        assert_eq!(kda_average_text(&stats), "0.00");
+    }
+
+    #[test]
+    fn search_preserves_published_ranks_ties_and_placement() {
+        let profile = |name: &str, rank, score| PlayerProfile {
+            display_name: name.to_string(),
+            rating: PlayerRating {
+                rank,
+                display_score: score,
+                games_count: 15,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let players = [
+            profile("Team C", Some(8), 1520),
+            profile("Team B", Some(6), 1520),
+            profile("Team A", Some(6), 1520),
+            profile("Team D", None, 1700),
+            profile("Other", Some(1), 1800),
+        ];
+        let (formal, placing) = visible_standings(&players, " team ");
+        assert_eq!(formal, vec![&players[1], &players[2], &players[0]]);
+        assert_eq!(formal[0].rating.rank, Some(6));
+        assert_eq!(placing, vec![&players[3]]);
+    }
 }

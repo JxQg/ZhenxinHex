@@ -1,5 +1,6 @@
-use crate::{predict_win_prob, BalanceConstraints, BalanceMember, TeamPlan, TeamSummary};
+use crate::legacy_v1::predict_win_prob;
 use std::collections::{HashMap, HashSet};
+use zhenxin_core::{BalanceConstraints, BalanceMember, TeamPlan, TeamSummary};
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum BalanceError {
@@ -115,6 +116,7 @@ pub fn balance_teams(
             prob_gap: (blue_win_prob - 0.5).abs(),
             blue,
             red,
+            ..Default::default()
         });
     }
     if plans.is_empty() {

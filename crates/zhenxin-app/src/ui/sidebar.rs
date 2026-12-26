@@ -6,6 +6,9 @@
 use crate::state::SummonerSnapshot;
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::badge_pill_sized;
+use crate::views::roster::{
+    delta_display, last_rated_delta, placement_text, visible_standings, win_rate_text,
+};
 use gpui::component::input::{Input, InputState};
 use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::{Icon, IconName};
@@ -16,7 +19,7 @@ use gpui::{
 };
 use gpui_rsx::rsx;
 use std::collections::HashSet;
-use zhenxin_core::{PlayerProfile, MIN_RANKED_GAMES};
+use zhenxin_core::PlayerProfile;
 
 fn name_initial(name: &str) -> String {
     name.chars()
@@ -25,22 +28,13 @@ fn name_initial(name: &str) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn delta_badge(delta: i32, palette: Palette, fs: f32) -> Option<Div> {
-    if delta == 0 {
-        return None;
-    }
-    let (text, fg) = if delta > 0 {
-        (format!("+{delta}"), palette.green)
-    } else {
-        (format!("{delta}"), palette.red)
-    };
-    Some(
-        div()
-            .text_size(px(fs))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(fg)
-            .child(text),
-    )
+fn delta_badge(p: &PlayerProfile, palette: Palette, fs: f32) -> Div {
+    let (text, fg) = delta_display(last_rated_delta(&p.rating), palette);
+    div()
+        .text_size(px(fs))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(text)
 }
 
 fn rank_avatar(
@@ -104,22 +98,21 @@ fn rank_avatar(
 }
 
 fn format_player_subline(p: &PlayerProfile) -> String {
-    let is_ranked = p.rating.games_count >= MIN_RANKED_GAMES;
-    if is_ranked {
-        let total = p.rating.wins + p.rating.losses;
-        let wr = if total > 0 {
-            (p.rating.wins as f64 / total as f64) * 100.0
-        } else {
-            0.0
-        };
-        format!("胜率 {wr:.0}% · {}W {}L", p.rating.wins, p.rating.losses)
-    } else if p.rating.games_count > 0 {
+    if p.rating.rank.is_some() {
         format!(
-            "定级 {}/{MIN_RANKED_GAMES} · {}W {}L",
-            p.rating.games_count, p.rating.wins, p.rating.losses
+            "胜率 {} · {}胜 {}负",
+            win_rate_text(&p.stats, 0),
+            p.rating.wins,
+            p.rating.losses
         )
     } else {
-        format!("定级 0/{MIN_RANKED_GAMES}")
+        let progress = placement_text(p.rating.games_count);
+        let label = if p.rating.games_count < 10 {
+            format!("定级 {progress}")
+        } else {
+            progress
+        };
+        format!("{} · {}胜 {}负", label, p.rating.wins, p.rating.losses)
     }
 }
 
@@ -142,7 +135,7 @@ pub fn render_roster_rail(
     on_add_self: impl Fn(&mut Window, &mut App) + 'static,
     on_quick_add: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Div {
-    let kw = search_keyword.trim().to_lowercase();
+    let kw = search_keyword.trim();
     let self_player = lcu_summoner.filter(|s| !s.puuid.is_empty()).and_then(|s| {
         players
             .iter()
@@ -150,42 +143,15 @@ pub fn render_roster_rail(
     });
     let self_player_id = self_player.map(|p| p.id.as_str());
 
-    // 先计算全量正式榜排名映射，保证搜索过滤后仍展示真实名次
-    let mut ranked_all: Vec<&PlayerProfile> = players
-        .iter()
-        .filter(|p| p.rating.games_count >= MIN_RANKED_GAMES)
-        .collect();
-    ranked_all.sort_by(|a, b| {
-        b.rating
-            .display_score
-            .cmp(&a.rating.display_score)
-            .then_with(|| b.rating.games_count.cmp(&a.rating.games_count))
-            .then_with(|| a.display_name.cmp(&b.display_name))
-    });
-    let rank_of = |id: &str| -> Option<usize> {
-        ranked_all
-            .iter()
-            .position(|p| p.id == id)
-            .map(|idx| idx + 1)
-    };
-
-    let mut sorted: Vec<&PlayerProfile> = players
-        .iter()
+    let (formal, placing) = visible_standings(players, kw);
+    let sorted: Vec<_> = formal
+        .into_iter()
+        .chain(placing)
         .filter(|p| self_player_id != Some(p.id.as_str()))
-        .filter(|p| matches_keyword(p, &kw))
         .collect();
-    sorted.sort_by(|a, b| {
-        let a_ranked = a.rating.games_count >= MIN_RANKED_GAMES;
-        let b_ranked = b.rating.games_count >= MIN_RANKED_GAMES;
-        b_ranked
-            .cmp(&a_ranked)
-            .then_with(|| b.rating.display_score.cmp(&a.rating.display_score))
-            .then_with(|| b.rating.games_count.cmp(&a.rating.games_count))
-            .then_with(|| a.display_name.cmp(&b.display_name))
-    });
 
-    let self_matched = self_player.is_some_and(|p| matches_keyword(p, &kw));
-    let total_shown = sorted.len() + usize::from(self_matched);
+    // 本机名单成员始终置顶；搜索只筛选下方列表。
+    let total_shown = sorted.len() + usize::from(self_player.is_some());
     let pad_x = if density.is_compact { 8.0 } else { 10.0 };
     let item_py = if density.is_compact { 5.0 } else { 8.0 };
     let sub_fs = (density.fs_xs - 1.0).max(10.0);
@@ -229,21 +195,12 @@ pub fn render_roster_rail(
 
     let pinned_section = if let Some(sp) = self_player {
         let is_active = highlight_selection && selected_player_id == Some(sp.id.as_str());
-        let is_ranked = sp.rating.games_count >= MIN_RANKED_GAMES;
+        let is_ranked = sp.rating.rank.is_some();
         let pid = sp.id.clone();
         let sub_text = format_player_subline(sp);
-        let score_text = if is_ranked {
-            sp.rating.display_score.to_string()
-        } else {
-            "定级中".to_string()
-        };
-        let delta_el = if is_ranked {
-            delta_badge(sp.rating.last_delta, palette, sub_fs)
-        } else {
-            None
-        };
+        let score_text = sp.rating.display_score.to_string();
         let avatar = rank_avatar(
-            rank_of(&sp.id),
+            sp.rating.rank,
             name_initial(&sp.display_name),
             is_active,
             palette,
@@ -332,11 +289,7 @@ pub fn render_roster_rail(
                                 .gap(px(1.0))
                                 .child(
                                     div()
-                                        .text_size(px(if is_ranked {
-                                            density.fs_sm
-                                        } else {
-                                            sub_fs
-                                        }))
+                                        .text_size(px(density.fs_sm))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(if !is_ranked {
                                             palette.amber
@@ -347,7 +300,7 @@ pub fn render_roster_rail(
                                         })
                                         .child(score_text),
                                 )
-                                .when_some(delta_el, |el, d| el.child(d)),
+                                .child(delta_badge(sp, palette, sub_fs)),
                         ),
                 )
                 .child(div().mx(px(2.0)).h(px(1.0)).bg(palette.border_strong)),
@@ -459,22 +412,13 @@ pub fn render_roster_rail(
             .gap(px(if density.is_compact { 4.0 } else { 6.0 }))
             .children(sorted.into_iter().enumerate().map(|(idx, p)| {
                 let is_active = highlight_selection && selected_player_id == Some(p.id.as_str());
-                let is_ranked = p.rating.games_count >= MIN_RANKED_GAMES;
+                let is_ranked = p.rating.rank.is_some();
                 let pid = p.id.clone();
                 let cb = on_select_player.clone();
                 let sub_text = format_player_subline(p);
-                let score_text = if is_ranked {
-                    p.rating.display_score.to_string()
-                } else {
-                    "定级中".to_string()
-                };
-                let delta_el = if is_ranked {
-                    delta_badge(p.rating.last_delta, palette, sub_fs)
-                } else {
-                    None
-                };
+                let score_text = p.rating.display_score.to_string();
                 let avatar = rank_avatar(
-                    rank_of(&p.id),
+                    p.rating.rank,
                     name_initial(&p.display_name),
                     is_active,
                     palette,
@@ -548,7 +492,7 @@ pub fn render_roster_rail(
                             .gap(px(1.0))
                             .child(
                                 div()
-                                    .text_size(px(if is_ranked { density.fs_sm } else { sub_fs }))
+                                    .text_size(px(density.fs_sm))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(if !is_ranked {
                                         palette.amber
@@ -559,7 +503,7 @@ pub fn render_roster_rail(
                                     })
                                     .child(score_text),
                             )
-                            .when_some(delta_el, |el, d| el.child(d)),
+                            .child(delta_badge(p, palette, sub_fs)),
                     )
             }))
             .into_any_element()
@@ -574,7 +518,11 @@ pub fn render_roster_rail(
         .items_center()
         .justify_between()
         .text_size(px(density.fs_xs))
-        .child(div().text_color(palette.text_muted).child("满 10 场入榜"))
+        .child(
+            div()
+                .text_color(palette.text_muted)
+                .child("能力分 / 上次计分"),
+        )
         .when(can_add_member, |el| {
             el.child(
                 div()
@@ -606,18 +554,4 @@ pub fn render_roster_rail(
         .when_some(pinned_section, |el, s| el.child(s))
         .child(list)
         .child(footer)
-}
-
-fn matches_keyword(p: &PlayerProfile, kw: &str) -> bool {
-    if kw.is_empty() {
-        return true;
-    }
-    if p.display_name.to_lowercase().contains(kw) || p.note.to_lowercase().contains(kw) {
-        return true;
-    }
-    p.accounts.iter().any(|a| {
-        format!("{}#{}", a.game_name, a.tag_line)
-            .to_lowercase()
-            .contains(kw)
-    })
 }

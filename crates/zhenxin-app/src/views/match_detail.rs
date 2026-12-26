@@ -2,17 +2,18 @@
 //!
 //! 遵循胜方在上、败方在下的阵营顺序，严格对齐 7 列展示，并根据抽屉实际可用宽高
 //! 自动计算统一等比缩放系数，让常规 10 人对局在不出现横向与纵向滚动条的前提下完整呈现：
-//! 1. 英雄头像（含英雄等级角标）+ 竖排双召 + 玩家名/MVP/SVP/路人入名单
-//! 2. 单局评分
+//! 1. 英雄头像（含英雄等级角标）+ 竖排双召 + 玩家名/MVP/SVP/访客入名单
+//! 2. 服务端单局贡献与原始分项
 //! 3. KDA 与参团率
 //! 4. 海克斯强化（纯图标单行排布，按白银/黄金/棱彩边框区分 + 悬停 Tooltip；非海克斯模式自动隐藏）
 //! 5. 6+1 出装（前 6 格圆角方块 + 第 7 格圆形饰品，悬停 Tooltip 显示装备中文名）
 //! 6. 输出 / 承伤 / 治疗占比进度条
-//! 7. OpenSkill 分差与变动轨迹（before → after）
+//! 7. 能力分差、变动轨迹与结算说明
 
 use crate::state::ParticipantAddTarget;
 use crate::theme::{DensityMetrics, Palette};
 use crate::ui::{badge_pill_sized, format_duration, format_timestamp};
+use crate::views::roster::delta_display;
 use crate::views::{action_btn, asset_icon_slot, ActionCb, OverrideCb, StrCb};
 use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::tooltip::Tooltip;
@@ -26,12 +27,327 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use zhenxin_core::{
-    score_match_participants, IngestParticipant, MatchDetailResponse, MatchParticipantScore,
-    ParticipantRatingDelta, PlayerProfile,
+    Contribution, ContributionQuality, FieldQuality, IngestParticipant, MatchDecision,
+    MatchDetailResponse, ParticipantRatingDelta, PlayerProfile, RatingStatus, SkillEvent,
 };
 use zhenxin_lcu::{normalize_augment_mode, AugmentRarity, GameAssetCatalog};
 
 pub type ParticipantAddCb = Rc<dyn Fn(ParticipantAddTarget, &mut Window, &mut App)>;
+
+pub(super) fn status_badge(status: RatingStatus, palette: Palette, fs: f32) -> Div {
+    let (label, bg, fg) = match status {
+        RatingStatus::Rated => ("已计分", palette.green_soft, palette.green),
+        RatingStatus::Review => ("待审核", palette.amber_soft, palette.amber),
+        RatingStatus::Archived => ("未计分", palette.bg_elevated, palette.text_secondary),
+    };
+    badge_pill_sized(label, bg, fg, fs)
+}
+
+fn quality_label(quality: ContributionQuality) -> &'static str {
+    match quality {
+        ContributionQuality::Full => "悬停贡献或涨跌查看明细",
+        ContributionQuality::WithoutTurrets => "塔伤数据不全，双方均不计推塔项",
+        ContributionQuality::OutcomeOnly => "关键统计不全或冲突，仅计原胜负份额",
+        ContributionQuality::Unavailable => "暂无贡献评分",
+    }
+}
+
+fn prediction_text(decision: &MatchDecision) -> String {
+    let Some(p) = decision
+        .prediction
+        .as_ref()
+        .filter(|_| decision.status == RatingStatus::Rated)
+    else {
+        let reason = decision.explanation();
+        return if reason.is_empty() {
+            "暂无赛前预测".into()
+        } else {
+            reason
+        };
+    };
+    let personal = if decision.contribution_quality == ContributionQuality::OutcomeOnly {
+        format!("个人 {:.1}% 停用", p.personal_weight * 100.0)
+    } else {
+        format!("个人 {:.1}%", p.personal_weight * 100.0)
+    };
+    format!(
+        "赛前胜率 蓝 {:.1}% / 红 {:.1}% · {personal} / 胜负 {:.1}%",
+        p.blue_win_probability * 100.0,
+        (1.0 - p.blue_win_probability) * 100.0,
+        p.outcome_weight * 100.0,
+    )
+}
+
+fn decision_banner(
+    detail: &MatchDetailResponse,
+    palette: Palette,
+    fit: FitMetrics,
+) -> impl gpui::IntoElement {
+    let d = &detail.decision;
+    let summary = prediction_text(d);
+    let quality = match d.status {
+        RatingStatus::Rated => quality_label(d.contribution_quality),
+        RatingStatus::Review => "尚未计分，等待审核",
+        RatingStatus::Archived => "仅供复盘",
+    };
+    let mut tip = format!("{}\n{quality}", d.explanation());
+    if let Some(p) = d
+        .prediction
+        .as_ref()
+        .filter(|_| d.status == RatingStatus::Rated)
+    {
+        tip.push_str(&format!(
+            "\n{summary}\n均衡系数 {:.2} · 历史可信度 {:.1}% · 重复分队系数 {:.2}",
+            p.balance_factor,
+            p.history_confidence * 100.0,
+            p.repeat_factor,
+        ));
+    }
+    if !detail.run_id.is_empty() {
+        tip.push_str(&format!("\n评分批次 {}", detail.run_id));
+    }
+    div()
+        .id("mds-decision")
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        .px(px(fit.row_pl))
+        .py(px(fit.row_py))
+        .rounded(px(fit.radius))
+        .bg(palette.bg_elevated)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_size(px(fit.fs_xs))
+        .text_color(palette.text_primary)
+        .child(div().min_w_0().truncate().child(summary))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(match d.contribution_quality {
+                    ContributionQuality::WithoutTurrets | ContributionQuality::OutcomeOnly => {
+                        palette.amber
+                    }
+                    _ => palette.text_secondary,
+                })
+                .child(quality),
+        )
+}
+
+fn contribution_tip(c: Option<&Contribution>, quality: ContributionQuality) -> String {
+    let Some(c) = c else {
+        return match quality {
+            ContributionQuality::OutcomeOnly => quality_label(quality).into(),
+            _ => "服务端未提供本场个人贡献分".into(),
+        };
+    };
+    let turrets = if quality == ContributionQuality::WithoutTurrets {
+        "停用".to_string()
+    } else {
+        format!("{:+.3}", c.turrets)
+    };
+    format!(
+        "贡献 {:.1} · 综合原值 {:+.3}\n原始分项（未加权）\n参团 {:+.3} · 阵亡控制 {:+.3}\n输出 {:+.3} · 承压 {:+.3}（取较高项）\n推塔 {turrets}",
+        c.score, c.raw, c.participation, c.survival, c.output, c.frontline,
+    )
+}
+
+#[derive(Default)]
+struct AbilityDisplay<'a> {
+    delta: Option<i32>,
+    before: Option<i32>,
+    after: Option<i32>,
+    event: Option<&'a SkillEvent>,
+}
+
+fn visible_ability(
+    seat: Option<&ParticipantRatingDelta>,
+    status: RatingStatus,
+    is_admin: bool,
+) -> AbilityDisplay<'_> {
+    match seat {
+        Some(d) if status == RatingStatus::Rated && (d.is_roster_member || is_admin) => {
+            AbilityDisplay {
+                delta: d.delta,
+                before: d.score_before,
+                after: d.score_after,
+                event: d.event.as_ref(),
+            }
+        }
+        _ => AbilityDisplay::default(),
+    }
+}
+
+fn visible_contribution(
+    seat: Option<&ParticipantRatingDelta>,
+    status: RatingStatus,
+    quality: ContributionQuality,
+) -> Option<&Contribution> {
+    (status == RatingStatus::Rated
+        && matches!(
+            quality,
+            ContributionQuality::Full | ContributionQuality::WithoutTurrets
+        ))
+    .then(|| seat.and_then(|d| d.contribution.as_ref()))
+    .flatten()
+}
+
+fn medal(contribution: Option<&Contribution>) -> Option<&str> {
+    contribution
+        .and_then(|c| c.badge.as_deref())
+        .filter(|badge| matches!(*badge, "MVP" | "SVP"))
+}
+
+fn slot_ratings(detail: &MatchDetailResponse) -> HashMap<i32, &ParticipantRatingDelta> {
+    // 槽位缺失或重复时不猜测身份，也不把另一个槽位的结算挂到当前行。
+    let mut slots = HashMap::new();
+    let mut duplicates = HashSet::new();
+    for p in &detail.match_data.participants {
+        if slots.insert(p.participant_id, None).is_some() {
+            duplicates.insert(p.participant_id);
+        }
+    }
+    for d in &detail.deltas {
+        if let Some(entry) = slots.get_mut(&d.participant_id) {
+            if entry.replace(d).is_some() {
+                duplicates.insert(d.participant_id);
+            }
+        }
+    }
+    slots
+        .into_iter()
+        .filter_map(|(slot, d)| d.filter(|_| !duplicates.contains(&slot)).map(|d| (slot, d)))
+        .collect()
+}
+
+fn resolved_identity<'a>(
+    seat: Option<&'a ParticipantRatingDelta>,
+    roster: &'a [PlayerProfile],
+) -> (Option<&'a str>, Option<&'a str>) {
+    let Some(d) = seat.filter(|d| d.is_roster_member) else {
+        return (None, None);
+    };
+    let id = d.player_id.as_deref().filter(|id| !id.trim().is_empty());
+    let name = d
+        .display_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            id.and_then(|id| roster.iter().find(|p| p.id == id))
+                .map(|p| p.display_name.as_str())
+                .filter(|name| !name.trim().is_empty())
+        });
+    (id, name)
+}
+
+fn delta_tip(
+    ability: &AbilityDisplay<'_>,
+    quality: ContributionQuality,
+    win: Option<bool>,
+    missing_tip: &str,
+) -> String {
+    let Some(e) = ability.event else {
+        return missing_tip.into();
+    };
+    let (headline, personal) = if quality == ContributionQuality::OutcomeOnly {
+        (
+            quality_label(quality),
+            "个人项停用，不增加胜负权重".to_string(),
+        )
+    } else {
+        let label = match (win, ability.delta) {
+            (Some(false), Some(x)) if x > 0 => "败方加分",
+            (Some(true), Some(x)) if x < 0 => "胜方扣分",
+            _ if e.personal_residual > 0.0 => "个人表现高于赛前预期",
+            _ if e.personal_residual < 0.0 => "个人表现低于赛前预期",
+            _ => "个人表现符合赛前预期",
+        };
+        (
+            label,
+            format!(
+                "个人 {:+.2} 分 · 残差 {:+.3}",
+                e.personal_delta, e.personal_residual
+            ),
+        )
+    };
+    format!(
+        "{headline}\n{personal}\n胜负 {:+.2} 分 · 残差 {:+.3}\n以上分项未限幅、未取整，以最终涨跌为准。\nμ {:.2} → {:.2} · σ {:.2} → {:.2}",
+        e.outcome_delta, e.outcome_residual, e.mu_before, e.mu_after, e.sigma_before, e.sigma_after,
+    )
+}
+
+fn team_win(team: &[&IngestParticipant]) -> Option<bool> {
+    let first = team.first()?;
+    team.iter()
+        .all(|p| p.capture.win.available() && p.win == first.win)
+        .then_some(first.win)
+}
+
+pub(super) fn captured_stat(quality: FieldQuality, value: i32) -> Option<i32> {
+    (quality.available() && value >= 0).then_some(value)
+}
+
+// 战报的队内占比仅用于进度条，任何人缺失这一项时不展示该队对应占比。
+struct TeamTotals {
+    kills: Option<i64>,
+    deaths: Option<i64>,
+    assists: Option<i64>,
+    damage: Option<i64>,
+    taken: Option<i64>,
+    heal: Option<i64>,
+    gold: Option<i64>,
+}
+
+impl TeamTotals {
+    fn new(team: &[&IngestParticipant]) -> Self {
+        let sum = |field: fn(&IngestParticipant) -> (FieldQuality, i32)| {
+            team.iter()
+                .map(|p| {
+                    let (quality, value) = field(p);
+                    captured_stat(quality, value).map(i64::from)
+                })
+                .sum::<Option<i64>>()
+        };
+        Self {
+            kills: sum(|p| (p.capture.kills, p.kills)),
+            deaths: sum(|p| (p.capture.deaths, p.deaths)),
+            assists: sum(|p| (p.capture.assists, p.assists)),
+            damage: sum(|p| {
+                (
+                    p.capture.total_damage_to_champions,
+                    p.total_damage_to_champions,
+                )
+            }),
+            taken: sum(|p| (p.capture.total_damage_taken, p.total_damage_taken)),
+            heal: sum(|p| (p.capture.total_heal, p.total_heal)),
+            gold: sum(|p| (p.capture.gold_earned, p.gold_earned)),
+        }
+    }
+}
+
+pub(super) fn kda_text(p: &IngestParticipant) -> (String, String) {
+    let c = &p.capture;
+    let parts = [
+        (c.kills, p.kills),
+        (c.deaths, p.deaths),
+        (c.assists, p.assists),
+    ]
+    .map(|(quality, value)| captured_stat(quality, value));
+    let text = if parts.iter().all(Option::is_none) {
+        "—".into()
+    } else {
+        parts
+            .map(|v| v.map_or_else(|| "—".into(), |v| v.to_string()))
+            .join("/")
+    };
+    let ratio = match parts {
+        [Some(k), Some(d), Some(a)] => {
+            let ratio = (i64::from(k) + i64::from(a)) as f64 / f64::from(d.max(1));
+            format!("{ratio:.2}")
+        }
+        _ => "—".into(),
+    };
+    (text, ratio)
+}
 
 /// 根据抽屉宽高与对局人数推算的一屏等比缩放度量。
 #[derive(Clone, Copy, Debug)]
@@ -364,21 +680,8 @@ pub fn render_match_detail_stage(
     };
 
     let m = &detail.match_data;
-    let scores = score_match_participants(m);
-    let delta_map: HashMap<&str, &ParticipantRatingDelta> = detail
-        .deltas
-        .iter()
-        .map(|d| (d.puuid.as_str(), d))
-        .collect();
-    let mut roster_by_puuid: HashMap<&str, &PlayerProfile> = HashMap::new();
-    for player in roster_players {
-        for acc in &player.accounts {
-            if !acc.puuid.is_empty() {
-                roster_by_puuid.insert(acc.puuid.as_str(), player);
-            }
-        }
-    }
-
+    // 以本场槽位关联，不能用当前账号归属覆盖服务端纠正过的实际玩家。
+    let delta_map = slot_ratings(detail);
     let mut groups_map: BTreeMap<i32, Vec<&IngestParticipant>> = BTreeMap::new();
     for p in &m.participants {
         groups_map.entry(p.team_id).or_default().push(p);
@@ -386,8 +689,8 @@ pub fn render_match_detail_stage(
     // 胜方固定在上、败方固定在下；同胜负按 team_id 升序
     let mut groups: Vec<(i32, Vec<&IngestParticipant>)> = groups_map.into_iter().collect();
     groups.sort_by(|(tid_a, mem_a), (tid_b, mem_b)| {
-        let won_a = mem_a.first().is_some_and(|p| p.win);
-        let won_b = mem_b.first().is_some_and(|p| p.win);
+        let won_a = team_win(mem_a) == Some(true);
+        let won_b = team_win(mem_b) == Some(true);
         won_b.cmp(&won_a).then_with(|| tid_a.cmp(tid_b))
     });
 
@@ -406,7 +709,8 @@ pub fn render_match_detail_stage(
         .unwrap_or(0);
     let show_augments_col = has_augments || is_augment_mode;
     let show_backfill_tip = is_augment_mode && !has_augments;
-    let banner_count = usize::from(detail_error.is_some())
+    let banner_count = 1
+        + usize::from(detail_error.is_some())
         + usize::from(detail_feedback.is_some())
         + usize::from(show_backfill_tip);
 
@@ -434,66 +738,25 @@ pub fn render_match_detail_stage(
     );
 
     let badge_fs = fit.fs_badge;
-    let validity_badge = match (detail.is_valid_custom, detail.manual_override) {
-        (true, Some(true)) => {
-            badge_pill_sized("手动计入", palette.green_soft, palette.green, badge_fs)
-        }
-        (true, _) => badge_pill_sized("有效内战", palette.green_soft, palette.green, badge_fs),
-        (false, Some(false)) => {
-            badge_pill_sized("手动排除", palette.red_soft, palette.red, badge_fs)
-        }
-        (false, _) => badge_pill_sized("未计入", palette.amber_soft, palette.amber, badge_fs),
-    };
+    let decision = &detail.decision;
+    let validity_badge = status_badge(decision.status, palette, badge_fs);
+    let pending_publication = decision.reason_codes.iter().any(|r| r == "PENDING_HISTORY");
 
-    let admin_controls = if is_admin && !loading {
-        let plat_t = m.platform_id.clone();
-        let plat_f = m.platform_id.clone();
-        let plat_r = m.platform_id.clone();
+    // 此入口只打开管理页，在那里选择计入、排除或恢复自动并说明理由。
+    let admin_controls = (is_admin && !loading).then(|| {
+        let platform = m.platform_id.clone();
         let gid = m.game_id;
-        let cb_t = on_override.clone();
-        let cb_f = on_override.clone();
-        let cb_r = on_override;
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px((5.0 * fit.scale).clamp(3.0, 6.0)))
-                .child(action_btn(
-                    "mds-ov-include",
-                    "强制计入",
-                    palette.green_soft,
-                    palette.green,
-                    palette.bg_hover,
-                    palette.green,
-                    scaled_density,
-                    move |w, cx| cb_t(plat_t.clone(), gid, Some(true), w, cx),
-                ))
-                .child(action_btn(
-                    "mds-ov-exclude",
-                    "强制排除",
-                    palette.red_soft,
-                    palette.red,
-                    palette.bg_hover,
-                    palette.red,
-                    scaled_density,
-                    move |w, cx| cb_f(plat_f.clone(), gid, Some(false), w, cx),
-                ))
-                .when(detail.manual_override.is_some(), |el| {
-                    el.child(action_btn(
-                        "mds-ov-auto",
-                        "恢复自动",
-                        palette.bg_elevated,
-                        palette.text_secondary,
-                        palette.bg_hover,
-                        palette.border,
-                        scaled_density,
-                        move |w, cx| cb_r(plat_r.clone(), gid, None, w, cx),
-                    ))
-                }),
+        action_btn(
+            "mds-ov-propose",
+            "提议变更计分",
+            palette.accent_soft,
+            palette.accent,
+            palette.bg_hover,
+            palette.border,
+            scaled_density,
+            move |w, cx| on_override(platform.clone(), gid, None, w, cx),
         )
-    } else {
-        None
-    };
+    });
 
     let header = div()
         .px(px(fit.header_px))
@@ -532,6 +795,14 @@ pub fn render_match_detail_stage(
                             badge_fs,
                         ))
                         .child(validity_badge)
+                        .when(pending_publication, |el| {
+                            el.child(badge_pill_sized(
+                                "历史变更待发布",
+                                palette.amber_soft,
+                                palette.amber,
+                                badge_fs,
+                            ))
+                        })
                         .when(loading, |el| {
                             el.child(badge_pill_sized(
                                 "更新中",
@@ -547,10 +818,12 @@ pub fn render_match_detail_stage(
                         .text_size(px(fit.fs_xs))
                         .text_color(palette.text_muted)
                         .child(format!(
-                            "{} · 时长 {} · 命中名单 {} 人",
+                            "{} · 时长 {} · 名单 蓝 {} / 红 {} · {}",
                             format_timestamp(m.game_creation_ms),
                             format_duration(m.game_duration),
-                            detail.matched_roster_count
+                            decision.blue_roster,
+                            decision.red_roster,
+                            decision.explanation()
                         )),
                 ),
         )
@@ -571,7 +844,8 @@ pub fn render_match_detail_stage(
         .py(px(fit.body_py))
         .flex()
         .flex_col()
-        .gap(px(fit.section_gap));
+        .gap(px(fit.section_gap))
+        .child(decision_banner(detail, palette, fit));
     if let Some(err) = detail_error {
         body = body.child(error_banner(err, palette, scaled_density));
     }
@@ -580,7 +854,7 @@ pub fn render_match_detail_stage(
     }
     if show_backfill_tip {
         body = body.child(info_banner(
-            "该场为早期入库的海克斯对局，尚未采集强化数据；运行 LOL 客户端并点击「同步」后会自动回填已选海克斯。",
+            "未采集到本局海克斯强化，可在游戏客户端运行时尝试同步。",
             palette,
             scaled_density,
         ));
@@ -594,11 +868,12 @@ pub fn render_match_detail_stage(
             &m.platform_id,
             show_augments_col,
             fit,
-            &scores,
+            decision,
             &delta_map,
-            &roster_by_puuid,
+            roster_players,
             icon_cache,
             catalog,
+            is_admin,
             can_add_member,
             enrolling_puuids,
             palette,
@@ -645,18 +920,23 @@ fn render_team_block(
     match_platform_id: &str,
     has_augments: bool,
     fit: FitMetrics,
-    scores: &HashMap<i32, MatchParticipantScore>,
-    delta_map: &HashMap<&str, &ParticipantRatingDelta>,
-    roster_by_puuid: &HashMap<&str, &PlayerProfile>,
+    decision: &MatchDecision,
+    delta_map: &HashMap<i32, &ParticipantRatingDelta>,
+    roster_players: &[PlayerProfile],
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
+    is_admin: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
     palette: Palette,
     on_open_player: StrCb,
     on_add_participant: ParticipantAddCb,
 ) -> Div {
-    let won = team.first().is_some_and(|p| p.win);
+    let (result, result_bg, result_fg) = match team_win(team) {
+        Some(true) => ("胜利", palette.green_soft, palette.green),
+        Some(false) => ("失败", palette.red_soft, palette.red),
+        None => ("胜负未知", palette.amber_soft, palette.amber),
+    };
     let (title, accent, tint_bg) = match team_id {
         100 => ("蓝方 BLUE".to_string(), palette.blue, palette.blue_team_bg),
         200 => ("红方 RED".to_string(), palette.red, palette.red_team_bg),
@@ -666,14 +946,10 @@ fn render_team_block(
             palette.bg_elevated,
         ),
     };
-    let total_k: i64 = team.iter().map(|p| i64::from(p.kills)).sum();
-    let total_d: i64 = team.iter().map(|p| i64::from(p.deaths)).sum();
-    let total_a: i64 = team.iter().map(|p| i64::from(p.assists)).sum();
-    let total_dmg: i64 = team
-        .iter()
-        .map(|p| i64::from(p.total_damage_to_champions))
-        .sum();
-    let total_gold: i64 = team.iter().map(|p| i64::from(p.gold_earned)).sum();
+    let totals = TeamTotals::new(team);
+    let total_kda = [totals.kills, totals.deaths, totals.assists]
+        .map(|v| v.map_or_else(|| "—".into(), |v| v.to_string()))
+        .join("/");
 
     let team_header = div()
         .relative()
@@ -701,16 +977,7 @@ fn render_team_block(
                 .flex()
                 .items_center()
                 .gap(px((6.0 * fit.scale).clamp(4.0, 8.0)))
-                .child(badge_pill_sized(
-                    if won { "胜利" } else { "失败" },
-                    if won {
-                        palette.green_soft
-                    } else {
-                        palette.red_soft
-                    },
-                    if won { palette.green } else { palette.red },
-                    fit.fs_badge,
-                ))
+                .child(badge_pill_sized(result, result_bg, result_fg, fit.fs_badge))
                 .child(
                     div()
                         .text_size(px(fit.fs_sm))
@@ -726,9 +993,15 @@ fn render_team_block(
                 .gap(px((10.0 * fit.scale).clamp(6.0, 14.0)))
                 .text_size(px(fit.fs_xs))
                 .text_color(palette.text_secondary)
-                .child(format!("总击杀 {total_k}/{total_d}/{total_a}"))
-                .child(format!("总输出 {}", format_k(total_dmg)))
-                .child(format!("总经济 {}", format_k(total_gold))),
+                .child(format!("总计 {total_kda}"))
+                .child(format!(
+                    "总输出 {}",
+                    totals.damage.map_or_else(|| "—".into(), format_k)
+                ))
+                .child(format!(
+                    "总经济 {}",
+                    totals.gold.map_or_else(|| "—".into(), format_k)
+                )),
         );
 
     let col_header = div()
@@ -756,7 +1029,7 @@ fn render_team_block(
                 .flex_shrink_0()
                 .flex()
                 .justify_center()
-                .child("评分"),
+                .child("贡献"),
         )
         .child(
             div()
@@ -787,7 +1060,7 @@ fn render_team_block(
                 .flex_shrink_0()
                 .flex()
                 .justify_end()
-                .child("OpenSkill"),
+                .child("能力变化"),
         );
 
     let table_inner = div()
@@ -797,8 +1070,7 @@ fn render_team_block(
         .flex_col()
         .child(col_header)
         .children(team.iter().map(|p| {
-            let delta = delta_map.get(p.puuid.as_str()).copied();
-            let p_score = scores.get(&p.participant_id);
+            let delta = delta_map.get(&p.participant_id).copied();
             render_participant_row(
                 match_key,
                 game_mode,
@@ -807,11 +1079,13 @@ fn render_team_block(
                 accent,
                 has_augments,
                 fit,
-                p_score,
+                &totals,
+                decision,
                 delta,
-                roster_by_puuid,
+                roster_players,
                 icon_cache,
                 catalog,
+                is_admin,
                 can_add_member,
                 enrolling_puuids,
                 palette,
@@ -850,11 +1124,13 @@ fn render_participant_row(
     team_accent: Hsla,
     has_augments: bool,
     fit: FitMetrics,
-    p_score: Option<&MatchParticipantScore>,
+    totals: &TeamTotals,
+    decision: &MatchDecision,
     delta: Option<&ParticipantRatingDelta>,
-    roster_by_puuid: &HashMap<&str, &PlayerProfile>,
+    roster_players: &[PlayerProfile],
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
+    is_admin: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
     palette: Palette,
@@ -862,72 +1138,85 @@ fn render_participant_row(
     on_add_participant: ParticipantAddCb,
 ) -> Div {
     let champ_name = catalog.champion_name(p.champion_id);
-    let (is_roster, roster_id, live_name) = if !roster_by_puuid.is_empty() {
-        let live = (!p.puuid.is_empty())
-            .then(|| roster_by_puuid.get(p.puuid.as_str()).copied())
-            .flatten();
-        (
-            live.is_some(),
-            live.map(|rp| rp.id.clone()),
-            live.map(|rp| rp.display_name.clone()),
-        )
+    let quality = decision.contribution_quality;
+    let (roster_id, name) = resolved_identity(delta, roster_players);
+    let is_roster = delta.is_some_and(|d| d.is_roster_member);
+    let is_guest = delta.is_some_and(|d| !d.is_roster_member);
+    let account_label = match (p.game_name.trim(), p.tag_line.trim()) {
+        ("", _) => "未知账号".into(),
+        (name, "") => name.into(),
+        (name, tag) => format!("{name}#{tag}"),
+    };
+    let player_label = match (name, is_roster) {
+        (Some(name), _) => name.to_owned(),
+        (None, true) => "名单成员（名称缺失）".into(),
+        (None, false) => account_label.clone(),
+    };
+    let identity_label = if is_guest {
+        "访客 · "
+    } else if !is_roster {
+        "身份未知 · "
     } else {
-        (
-            delta.is_some_and(|d| d.is_roster_member),
-            delta.and_then(|d| d.player_id.clone()),
-            delta.and_then(|d| d.display_name.clone()),
-        )
+        ""
     };
-    let player_label = live_name
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            delta
-                .and_then(|d| d.display_name.clone())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| {
-            if !p.game_name.is_empty() && !p.tag_line.is_empty() {
-                format!("{}#{}", p.game_name, p.tag_line)
-            } else if !p.game_name.is_empty() {
-                p.game_name.clone()
-            } else {
-                champ_name.clone()
-            }
-        });
+    let mut identity_tip = format!("战报账号：{account_label}");
+    if is_admin {
+        if let Some(id) = delta
+            .map(|d| d.subject_id.as_str())
+            .filter(|id| !id.is_empty())
+        {
+            identity_tip.push_str(&format!("\n服务端参赛身份：{id}"));
+        }
+    }
 
-    let kda_ratio =
-        (i64::from(p.kills) + i64::from(p.assists)) as f64 / i64::from(p.deaths).max(1) as f64;
-    let cs = i64::from(p.total_minions_killed) + i64::from(p.neutral_minions_killed);
-    let score_val = p_score.map(|s| s.score).unwrap_or(0.0);
-    let kp_pct = p_score
-        .map(|s| s.kill_participation.clamp(0.0, 1.0) * 100.0)
-        .unwrap_or(0.0);
-    let dmg_share = p_score.map(|s| s.damage_share).unwrap_or(0.0);
-    let taken_share = p_score.map(|s| s.damage_taken_share).unwrap_or(0.0);
-    let heal_share = p_score.map(|s| s.heal_share).unwrap_or(0.0);
-    let is_mvp = p_score.is_some_and(|s| s.is_mvp);
-    let is_svp = p_score.is_some_and(|s| s.is_svp);
-
-    let (delta_text, delta_color) = match delta.and_then(|d| d.delta) {
-        Some(d) if d > 0 => (format!("+{d}"), palette.green),
-        Some(d) if d < 0 => (format!("{d}"), palette.red),
-        Some(_) => ("0".to_string(), palette.text_muted),
-        None if is_roster => ("未计".to_string(), palette.text_muted),
-        None => ("路人".to_string(), palette.text_muted),
-    };
-    let score_traj = match (
-        delta.and_then(|d| d.score_before),
-        delta.and_then(|d| d.score_after),
+    let (kda, ratio) = kda_text(p);
+    let cap = &p.capture;
+    let cs = captured_stat(cap.total_minions_killed, p.total_minions_killed)
+        .zip(captured_stat(
+            cap.neutral_minions_killed,
+            p.neutral_minions_killed,
+        ))
+        .map_or_else(
+            || "—".into(),
+            |(lane, jungle)| format!("{}刀", i64::from(lane) + i64::from(jungle)),
+        );
+    let gold = captured_stat(cap.gold_earned, p.gold_earned)
+        .map_or_else(|| "—".into(), |gold| format_k(i64::from(gold)));
+    let kp = match (
+        totals.kills,
+        captured_stat(cap.kills, p.kills),
+        captured_stat(cap.assists, p.assists),
     ) {
+        (Some(k), Some(kills), Some(assists)) if k > 0 => {
+            let ka = i64::from(kills) + i64::from(assists);
+            format!("{:.0}%", 100.0 * (ka as f64 / k as f64).clamp(0.0, 1.0))
+        }
+        (Some(0), Some(_), Some(_)) => "0%".into(),
+        _ => "—".into(),
+    };
+    let contribution = visible_contribution(delta, decision.status, quality);
+    let badge = medal(contribution);
+    let is_mvp = badge == Some("MVP");
+    let is_svp = badge == Some("SVP");
+
+    let ability = visible_ability(delta, decision.status, is_admin);
+    let (delta_text, delta_color) = delta_display(ability.delta, palette);
+    let score_traj = match (ability.before, ability.after) {
         (Some(before), Some(after)) => Some(format!("{before}→{after}")),
-        (None, Some(after)) => Some(format!("{after} 分")),
-        _ => None,
+        (None, Some(after)) => Some(format!("赛后 {after}")),
+        (Some(before), None) => Some(format!("赛前 {before}")),
+        (None, None) => None,
     };
 
     let sub_fs = fit.fs_sub;
     let player_el_id = SharedString::from(format!("mds-player-{match_key}-{}", p.participant_id));
     let add_el_id = SharedString::from(format!("mds-add-{match_key}-{}", p.participant_id));
-    let can_show_add = !is_roster && !p.puuid.is_empty() && can_add_member;
+    let can_show_add = is_guest
+        && can_add_member
+        && !p.puuid.trim().is_empty()
+        && !roster_players
+            .iter()
+            .any(|rp| rp.accounts.iter().any(|a| a.puuid == p.puuid));
     let is_enrolling = enrolling_puuids.contains(p.puuid.as_str());
     let target_plat = if !p.platform_id.trim().is_empty() {
         p.platform_id.trim().to_string()
@@ -962,6 +1251,9 @@ fn render_participant_row(
                     .text_color(palette.accent)
                     .cursor_pointer()
                     .flex_shrink_0()
+                    .tooltip(|w, cx| {
+                        Tooltip::new("录入战报原始账号，不改写本场实际身份").build(w, cx)
+                    })
                     .hover(|s| s.bg(palette.bg_hover))
                     .on_click(move |_, w, cx| on_add_participant(target.clone(), w, cx))
                     .child("+入名单")
@@ -1062,7 +1354,10 @@ fn render_participant_row(
                                 } else {
                                     palette.text_secondary
                                 })
-                                .when_some(roster_id, |el, pid| {
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(identity_tip.clone()).build(w, cx)
+                                })
+                                .when_some(roster_id.map(str::to_owned), |el, pid| {
                                     el.cursor_pointer()
                                         .hover(|s| s.text_color(palette.accent))
                                         .on_click(move |_, w, cx| {
@@ -1095,24 +1390,31 @@ fn render_participant_row(
                         .truncate()
                         .text_size(px(sub_fs))
                         .text_color(palette.text_muted)
-                        .child(format!(
-                            "{champ_name} · {} · {cs}刀",
-                            format_k(i64::from(p.gold_earned))
-                        )),
+                        .child(format!("{identity_label}{champ_name} · {gold} · {cs}")),
                 ),
         );
 
-    // 列 2：单局评分
+    // 列 2：服务端贡献分。原始分项仅展示，不在客户端重新加权。
     let score_color = if is_mvp {
         palette.amber
     } else if is_svp {
         palette.blue
-    } else if score_val >= 8.0 {
-        palette.accent
+    } else if contribution.is_none() {
+        palette.text_muted
     } else {
         palette.text_primary
     };
+    let score_tip = if decision.status == RatingStatus::Rated {
+        contribution_tip(contribution, quality)
+    } else {
+        "本场未计分，没有贡献评分或奖章".into()
+    };
     let col_score = div()
+        .id(SharedString::from(format!(
+            "mds-score-{match_key}-{}",
+            p.participant_id
+        )))
+        .tooltip(move |w, cx| Tooltip::new(score_tip.clone()).build(w, cx))
         .w(px(fit.col_score))
         .flex_shrink_0()
         .flex()
@@ -1124,18 +1426,16 @@ fn render_participant_row(
                 .text_size(px(fit.fs_base))
                 .font_weight(FontWeight::BOLD)
                 .text_color(score_color)
-                .child(format!("{score_val:.1}")),
+                .child(contribution.map_or_else(|| "—".into(), |s| format!("{:.1}", s.score))),
         )
         .child(
             div()
                 .text_size(px((sub_fs - 0.5).max(8.0)))
                 .text_color(palette.text_muted)
-                .child(if is_mvp {
-                    "MVP"
-                } else if is_svp {
-                    "SVP"
+                .child(if contribution.is_some() {
+                    "分项"
                 } else {
-                    "评分"
+                    "无评分"
                 }),
         );
 
@@ -1152,13 +1452,13 @@ fn render_participant_row(
                 .text_size(px(fit.fs_sm))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
-                .child(format!("{}/{}/{}", p.kills, p.deaths, p.assists)),
+                .child(kda),
         )
         .child(
             div()
                 .text_size(px(sub_fs))
                 .text_color(palette.text_muted)
-                .child(format!("{kda_ratio:.2} · {kp_pct:.0}%")),
+                .child(format!("{ratio} · {kp}")),
         );
 
     // 列 4：海克斯强化（纯图标单行排布，槽数与列宽由 FitMetrics 统一推导确保不溢出裁剪）
@@ -1221,31 +1521,48 @@ fn render_participant_row(
         .gap(px((2.5 * fit.scale).clamp(1.5, 3.5)))
         .child(stat_bar(
             "输出",
-            i64::from(p.total_damage_to_champions),
-            dmg_share,
+            captured_stat(cap.total_damage_to_champions, p.total_damage_to_champions),
+            totals.damage,
             team_accent,
             palette,
             fit,
         ))
         .child(stat_bar(
             "承伤",
-            i64::from(p.total_damage_taken),
-            taken_share,
+            captured_stat(cap.total_damage_taken, p.total_damage_taken),
+            totals.taken,
             palette.amber,
             palette,
             fit,
         ))
         .child(stat_bar(
             "治疗",
-            i64::from(p.total_heal),
-            heal_share,
+            captured_stat(cap.total_heal, p.total_heal),
+            totals.heal,
             palette.green,
             palette,
             fit,
         ));
 
-    // 列 7：OpenSkill 分差及变动轨迹
+    // 列 7：实际涨跌以服务端最终值为准，未限幅分项仅供解释。
+    let missing_tip = match decision.status {
+        RatingStatus::Review => "本场待审核，尚无能力结算",
+        RatingStatus::Archived => "本场未计分，没有能力结算",
+        RatingStatus::Rated if is_guest && !is_admin => "普通成员详情不显示访客能力结算",
+        RatingStatus::Rated => "服务端未提供能力变动明细",
+    };
+    let change_tip = delta_tip(
+        &ability,
+        quality,
+        cap.win.available().then_some(p.win),
+        missing_tip,
+    );
     let col_delta = div()
+        .id(SharedString::from(format!(
+            "mds-delta-{match_key}-{}",
+            p.participant_id
+        )))
+        .tooltip(move |w, cx| Tooltip::new(change_tip.clone()).build(w, cx))
         .w(px(fit.col_delta))
         .flex_shrink_0()
         .flex()
@@ -1462,23 +1779,23 @@ fn item_icon_slot(
 
 fn stat_bar(
     label: &'static str,
-    value: i64,
-    share: f64,
+    value: Option<i32>,
+    team_total: Option<i64>,
     color: Hsla,
     palette: Palette,
     fit: FitMetrics,
 ) -> Div {
-    let safe_share = if share.is_finite() {
-        share.clamp(0.0, 1.0)
-    } else {
-        0.0
+    let (ratio, text) = match (value, team_total) {
+        (Some(v), Some(total)) if total > 0 => {
+            let share = (v as f32 / total as f32).clamp(0.0, 1.0);
+            (
+                share,
+                format!("{} ({:.0}%)", format_k(i64::from(v)), share * 100.0),
+            )
+        }
+        (Some(v), _) => (0.0, format_k(i64::from(v))),
+        _ => (0.0, "—".into()),
     };
-    let ratio = if value <= 0 || safe_share <= 0.0 {
-        0.0_f32
-    } else {
-        (safe_share as f32).clamp(0.03, 1.0)
-    };
-    let share_pct = safe_share * 100.0;
     div()
         .flex()
         .items_center()
@@ -1508,7 +1825,7 @@ fn stat_bar(
                 .flex()
                 .justify_end()
                 .text_color(palette.text_secondary)
-                .child(format!("{} ({share_pct:.0}%)", format_k(value))),
+                .child(text),
         )
 }
 
@@ -1582,24 +1899,229 @@ fn format_k(val: i64) -> String {
 mod tests {
     use super::*;
     use crate::config::UiDensity;
+    use zhenxin_core::{MatchPrediction, PlayerAccount};
+
+    #[test]
+    fn outcome_only_retains_pre_game_weights_and_hides_personal_signal() {
+        let d = MatchDecision {
+            status: RatingStatus::Rated,
+            contribution_quality: ContributionQuality::OutcomeOnly,
+            prediction: Some(MatchPrediction {
+                blue_win_probability: 0.6,
+                personal_weight: 0.55,
+                outcome_weight: 0.45,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let text = prediction_text(&d);
+        assert!(text.contains("蓝 60.0% / 红 40.0%"));
+        assert!(text.contains("个人 55.0% 停用 / 胜负 45.0%"));
+        let entry = ParticipantRatingDelta {
+            event: Some(SkillEvent::default()),
+            ..Default::default()
+        };
+        let ability = visible_ability(Some(&entry), d.status, true);
+        let text = delta_tip(&ability, d.contribution_quality, Some(false), "");
+        assert!(text.contains("个人项停用"));
+        assert!(!text.contains("符合赛前预期"));
+    }
+
+    #[test]
+    fn raw_components_and_final_change_are_not_recomputed() {
+        let c = Contribution {
+            score: 8.1,
+            raw: 0.272,
+            participation: -0.123,
+            ..Default::default()
+        };
+        let tip = contribution_tip(Some(&c), ContributionQuality::WithoutTurrets);
+        assert!(tip.contains("贡献 8.1 · 综合原值 +0.272"));
+        assert!(tip.contains("参团 -0.123"));
+        assert!(tip.contains("推塔 停用"));
+        let mut entry = ParticipantRatingDelta {
+            delta: Some(8),
+            event: Some(SkillEvent {
+                personal_delta: 23.1,
+                outcome_delta: -15.2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ability = visible_ability(Some(&entry), RatingStatus::Rated, true);
+        let tip = delta_tip(&ability, ContributionQuality::Full, Some(false), "");
+        assert!(tip.contains("败方加分") && tip.contains("+23.10") && tip.contains("-15.20"));
+        entry.delta = Some(-2);
+        let ability = visible_ability(Some(&entry), RatingStatus::Rated, true);
+        assert!(
+            delta_tip(&ability, ContributionQuality::Full, Some(true), "").contains("胜方扣分")
+        );
+        assert!(!delta_tip(&ability, ContributionQuality::Full, None, "").contains("胜方扣分"));
+    }
+
+    #[test]
+    fn incomplete_team_totals_do_not_look_like_true_zeroes() {
+        let mut player = IngestParticipant::default();
+        assert_eq!(TeamTotals::new(&[&player]).damage, Some(0));
+        assert_eq!(kda_text(&player).0, "0/0/0");
+        player.capture.kills = FieldQuality::Missing;
+        player.capture.total_damage_to_champions = FieldQuality::Conflict;
+        let totals = TeamTotals::new(&[&player, &IngestParticipant::default()]);
+        assert_eq!(totals.kills, None);
+        assert_eq!(totals.damage, None);
+        assert_eq!(totals.heal, Some(0));
+        assert_eq!(kda_text(&player), ("—/0/0".into(), "—".into()));
+        assert_eq!(captured_stat(FieldQuality::LegacyReported, -1), None);
+        assert_eq!(captured_stat(FieldQuality::Verified, 0), Some(0));
+    }
+
+    #[test]
+    fn only_admin_can_see_all_ten_ability_events_but_guest_medals_are_public() {
+        let seats: Vec<_> = (0..10)
+            .map(|i| ParticipantRatingDelta {
+                is_roster_member: i < 8,
+                score_before: Some(1500),
+                score_after: Some(1500),
+                delta: Some(0),
+                event: Some(SkillEvent::default()),
+                contribution: Some(Contribution {
+                    score: 7.5,
+                    badge: (i >= 8).then(|| "SVP".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        let status = RatingStatus::Rated;
+        for (is_admin, expected) in [(false, 8), (true, 10)] {
+            let ability: Vec<_> = seats
+                .iter()
+                .map(|d| visible_ability(Some(d), status, is_admin))
+                .collect();
+            assert_eq!(
+                ability.iter().filter(|a| a.event.is_some()).count(),
+                expected
+            );
+            assert_eq!(
+                ability.iter().filter(|a| a.delta == Some(0)).count(),
+                expected
+            );
+            assert_eq!(
+                ability.iter().filter(|a| a.before.is_some()).count(),
+                expected
+            );
+            assert_eq!(
+                ability.iter().filter(|a| a.after.is_some()).count(),
+                expected
+            );
+        }
+        let badges: Vec<_> = seats
+            .iter()
+            .filter_map(|d| {
+                medal(visible_contribution(
+                    Some(d),
+                    status,
+                    ContributionQuality::Full,
+                ))
+            })
+            .collect();
+        assert_eq!(badges, ["SVP", "SVP"]);
+        let guest = seats.last();
+        for status in [RatingStatus::Review, RatingStatus::Archived] {
+            let a = visible_ability(guest, status, true);
+            assert!(
+                a.event.is_none() && a.before.is_none() && a.after.is_none() && a.delta.is_none()
+            );
+            assert!(visible_contribution(guest, status, ContributionQuality::Full).is_none());
+        }
+        assert!(visible_ability(None, status, true).event.is_none());
+        assert!(visible_contribution(guest, status, ContributionQuality::OutcomeOnly).is_none());
+        assert!(visible_contribution(guest, status, ContributionQuality::Unavailable).is_none());
+        assert!(visible_ability(guest, status, true).event.is_some());
+    }
+
+    #[test]
+    fn published_slot_identity_wins_over_current_account_binding() {
+        let roster = [PlayerProfile {
+            id: "owner".into(),
+            display_name: "当前账号主人".into(),
+            accounts: vec![PlayerAccount {
+                puuid: "account".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let mut seat = ParticipantRatingDelta {
+            participant_id: 2,
+            is_roster_member: true,
+            puuid: "account".into(),
+            subject_id: "borrower".into(),
+            player_id: Some("borrower".into()),
+            display_name: Some("实际参赛者".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolved_identity(Some(&seat), &roster),
+            (Some("borrower"), Some("实际参赛者"))
+        );
+        seat.is_roster_member = false;
+        assert_eq!(resolved_identity(Some(&seat), &roster), (None, None));
+        let mut detail = MatchDetailResponse::default();
+        detail.match_data.participants = vec![
+            IngestParticipant {
+                participant_id: 1,
+                puuid: "account".into(),
+                ..Default::default()
+            },
+            IngestParticipant {
+                participant_id: 2,
+                puuid: "account".into(),
+                ..Default::default()
+            },
+        ];
+        detail.deltas.push(seat.clone());
+        let slots = slot_ratings(&detail);
+        assert_eq!(
+            resolved_identity(slots.get(&1).copied(), &roster),
+            (None, None)
+        );
+        assert_eq!(slots.get(&2).copied(), Some(&seat));
+        detail.deltas.push(seat);
+        assert!(slot_ratings(&detail).is_empty());
+    }
+
+    #[test]
+    fn team_result_requires_consistent_available_win_fields() {
+        let mut p = IngestParticipant {
+            win: true,
+            ..Default::default()
+        };
+        let loss = IngestParticipant::default();
+        assert_eq!(team_win(&[&p, &p]), Some(true));
+        assert_eq!(team_win(&[&loss]), Some(false));
+        assert_eq!(team_win(&[&p, &loss]), None);
+        p.capture.win = FieldQuality::Conflict;
+        assert_eq!(team_win(&[&p]), None);
+        assert_eq!(team_win(&[]), None);
+    }
 
     #[test]
     fn fit_metrics_avoid_scroll_for_standard_10_player_match() {
         let comfy = DensityMetrics::for_density(UiDensity::Comfortable);
-        let fit_std = FitMetrics::compute(980.0, 720.0, true, 4, 2, 10, 0, comfy);
+        let fit_std = FitMetrics::compute(980.0, 720.0, true, 4, 2, 10, 1, comfy);
         assert!(!fit_std.needs_v_scroll);
         assert!(!fit_std.needs_h_scroll);
         assert!(fit_std.scale >= 0.95 && fit_std.scale <= 1.24);
 
         // 6 槽海克斯下图标与间距总宽不得超过列宽预算
-        let fit_six = FitMetrics::compute(940.0, 560.0, true, 6, 2, 10, 0, comfy);
+        let fit_six = FitMetrics::compute(940.0, 560.0, true, 6, 2, 10, 1, comfy);
         assert!(!fit_six.needs_v_scroll);
         assert!(!fit_six.needs_h_scroll);
         assert_eq!(fit_six.aug_slots, 6);
         assert!(fit_six.col_aug >= 6.0 * fit_six.icon_aug + 5.0 * fit_six.aug_gap);
         assert!(fit_six.col_items >= 7.0 * fit_six.icon_item + 6.0 * fit_six.item_gap);
 
-        let fit_large = FitMetrics::compute(1360.0, 980.0, true, 5, 2, 10, 0, comfy);
+        let fit_large = FitMetrics::compute(1360.0, 980.0, true, 5, 2, 10, 1, comfy);
         assert!(!fit_large.needs_v_scroll);
         assert!(!fit_large.needs_h_scroll);
         assert!(fit_large.scale > 1.15);

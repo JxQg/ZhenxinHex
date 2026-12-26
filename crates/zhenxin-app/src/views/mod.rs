@@ -8,6 +8,7 @@ pub mod roster;
 pub mod settings;
 
 use crate::theme::{DensityMetrics, Palette};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, img, px, relative, App, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
     ParentElement as _, RenderImage, Stateful, StatefulInteractiveElement as _, Styled as _,
@@ -16,7 +17,7 @@ use gpui::{
 use image::Frame;
 use std::rc::Rc;
 use std::sync::Arc;
-use zhenxin_core::PlayerStats;
+use zhenxin_core::{PlayerStats, StatSampleCounts};
 
 pub type ActionCb = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type BoolCb = Rc<dyn Fn(bool, &mut Window, &mut App)>;
@@ -125,41 +126,49 @@ pub fn asset_icon_slot(
     }
 }
 
-/// 渲染横向五维表现对比条（KDA、参团率、伤害占比、承伤占比、治疗占比）。
+pub(super) fn sample_value(
+    stats: &PlayerStats,
+    count: impl FnOnce(&StatSampleCounts) -> usize,
+    value: f64,
+) -> Option<f64> {
+    let samples = stats
+        .sample_counts
+        .as_ref()
+        .map_or_else(|| stats.games_count, count);
+    (samples > 0 && value.is_finite()).then_some(value)
+}
+
+pub(super) fn percent_text(value: Option<f64>, decimals: usize) -> String {
+    value.map_or_else(|| "—".into(), |v| format!("{:.decimals$}%", v * 100.0))
+}
+
+fn kda_text(value: Option<f64>) -> String {
+    value.map_or_else(|| "—".into(), |v| format!("{v:.2}"))
+}
+
+pub(super) fn kda_average_text(stats: &PlayerStats) -> String {
+    kda_text(sample_value(stats, |c| c.kda, stats.kda))
+}
+
+fn five_dim_values(stats: &PlayerStats) -> [Option<f64>; 5] {
+    [
+        sample_value(stats, |c| c.kda, stats.kda),
+        sample_value(stats, |c| c.participation, stats.avg_kill_participation),
+        sample_value(stats, |c| c.damage, stats.avg_damage_share),
+        sample_value(stats, |c| c.taken, stats.avg_damage_taken_share),
+        sample_value(stats, |c| c.heal, stats.avg_heal_share),
+    ]
+}
+
+/// 逐项显示服务端均值。缺样本时保留标签和「—」，不画成零值或用零补成闭合图形。
 pub fn five_dim_bars(stats: &PlayerStats, palette: Palette, density: DensityMetrics) -> Div {
     let rows = [
-        (
-            "KDA",
-            stats.kda / 5.0,
-            format!("{:.2}", stats.kda),
-            palette.accent,
-        ),
-        (
-            "参团率",
-            stats.avg_kill_participation,
-            format!("{:.1}%", stats.avg_kill_participation * 100.0),
-            palette.blue,
-        ),
-        (
-            "伤害占比",
-            stats.avg_damage_share / 0.40,
-            format!("{:.1}%", stats.avg_damage_share * 100.0),
-            palette.amber,
-        ),
-        (
-            "承伤占比",
-            stats.avg_damage_taken_share / 0.40,
-            format!("{:.1}%", stats.avg_damage_taken_share * 100.0),
-            palette.red,
-        ),
-        (
-            "治疗占比",
-            stats.avg_heal_share / 0.40,
-            format!("{:.1}%", stats.avg_heal_share * 100.0),
-            palette.green,
-        ),
+        ("KDA", 5.0, palette.accent),
+        ("参团率", 1.0, palette.blue),
+        ("伤害占比", 0.40, palette.amber),
+        ("承伤占比", 0.40, palette.red),
+        ("治疗占比", 0.40, palette.green),
     ];
-
     let bar_h = if density.is_compact { 5.5 } else { 7.0 };
     let label_w = if density.is_compact { 50.0 } else { 58.0 };
     let val_w = if density.is_compact { 44.0 } else { 50.0 };
@@ -175,44 +184,89 @@ pub fn five_dim_bars(stats: &PlayerStats, palette: Palette, density: DensityMetr
                 .text_color(palette.text_muted)
                 .child("五维表现均值"),
         )
-        .children(rows.into_iter().map(|(label, norm, value_text, color)| {
-            let ratio = if !norm.is_finite() || norm <= 0.0 {
-                0.0_f32
-            } else {
-                norm.clamp(0.04, 1.0) as f32
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(px(density.fs_xs))
-                .child(
-                    div()
-                        .w(px(label_w))
-                        .flex_shrink_0()
-                        .text_color(palette.text_secondary)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(bar_h))
-                        .rounded(px(3.0))
-                        .bg(palette.bg_elevated)
-                        .border_1()
-                        .border_color(palette.border)
-                        .overflow_hidden()
-                        .child(div().h_full().w(relative(ratio)).bg(color)),
-                )
-                .child(
-                    div()
-                        .w(px(val_w))
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(value_text),
-                )
-        }))
+        .children(rows.into_iter().zip(five_dim_values(stats)).map(
+            |((label, scale, color), value)| {
+                let value_text = if label == "KDA" {
+                    kda_text(value)
+                } else {
+                    percent_text(value, 1)
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(density.fs_xs))
+                    .child(
+                        div()
+                            .w(px(label_w))
+                            .flex_shrink_0()
+                            .text_color(palette.text_secondary)
+                            .child(label),
+                    )
+                    .child(div().flex_1().h(px(bar_h)).when_some(value, |el, value| {
+                        let ratio = (value / scale).clamp(0.0, 1.0) as f32;
+                        el.rounded(px(3.0))
+                            .bg(palette.bg_elevated)
+                            .border_1()
+                            .border_color(palette.border)
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(ratio)).bg(color))
+                    }))
+                    .child(
+                        div()
+                            .w(px(val_w))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if value.is_some() {
+                                palette.text_primary
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(value_text),
+                    )
+            },
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_dimensions_keep_missing_separate_from_real_zero() {
+        let mut stats = PlayerStats {
+            games_count: 8,
+            kda: 2.0,
+            avg_kill_participation: 0.6,
+            avg_damage_share: 0.2,
+            avg_damage_taken_share: 0.3,
+            avg_heal_share: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            five_dim_values(&stats),
+            [Some(2.0), Some(0.6), Some(0.2), Some(0.3), Some(0.0)]
+        );
+        stats.sample_counts = Some(StatSampleCounts {
+            kda: 0,
+            participation: 4,
+            damage: 0,
+            taken: 6,
+            heal: 1,
+            cs: 0,
+            gold: 0,
+            conversion: 0,
+        });
+        assert_eq!(
+            five_dim_values(&stats),
+            [None, Some(0.6), None, Some(0.3), Some(0.0)]
+        );
+        stats.sample_counts.as_mut().unwrap().heal = 0;
+        assert_eq!(five_dim_values(&stats)[4], None);
+        stats.sample_counts = None;
+        stats.games_count = 0;
+        assert_eq!(five_dim_values(&stats), [None; 5]);
+    }
 }

@@ -1,5 +1,7 @@
 use crate::error::{ApiError, Result};
-use rusqlite::{params, Connection, OptionalExtension, Params, Row};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior,
+};
 use std::{
     collections::HashMap,
     path::Path,
@@ -7,54 +9,62 @@ use std::{
 };
 use zhenxin_core::*;
 
+/// WAL 允许读请求在候选批次写入时继续读取上一份完整快照。
 #[derive(Clone)]
-pub struct Database(Arc<Mutex<Connection>>);
+pub struct Database {
+    writer: Arc<Mutex<Connection>>,
+    reader: Arc<Mutex<Connection>>,
+}
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.execute_batch(include_str!("../migrations/001_init.sql"))?;
-        db.execute(
-            "INSERT OR IGNORE INTO server_settings(key,value_json) VALUES('scoring',?1)",
-            [serde_json::to_string(&ScoringConfig::default())?],
-        )?;
-        const STATS_SCHEMA_VERSION: &str = "2";
-        let current_ver: Option<String> = db
-            .query_row(
-                "SELECT value_json FROM server_settings WHERE key='statsSchemaVersion'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if current_ver.as_deref() != Some(STATS_SCHEMA_VERSION) {
-            let has_players: bool =
-                db.query_row("SELECT EXISTS(SELECT 1 FROM players LIMIT 1)", [], |r| {
-                    r.get(0)
-                })?;
-            if has_players {
-                recompute_all(&db)?;
-            }
-            db.execute(
-                "INSERT OR REPLACE INTO server_settings(key,value_json) VALUES('statsSchemaVersion',?1)",
-                [STATS_SCHEMA_VERSION],
-            )?;
-        }
-        Ok(Self(Arc::new(Mutex::new(db))))
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(include_str!("../migrations/002_rating_v2.sql"))?;
+        crate::publication::bootstrap(&tx)?;
+        tx.execute("UPDATE rating_runs SET status='failed', error='服务重启，需重新试算', finished_at=?1 WHERE status IN ('queued','running')", [now()])?;
+        tx.commit()?;
+        let writer = Arc::new(Mutex::new(db));
+        let reader = if path == Path::new(":memory:") {
+            writer.clone()
+        } else {
+            Arc::new(Mutex::new(Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?))
+        };
+        Ok(Self { writer, reader })
     }
 
-    // A mutation and its replay either commit together or roll back together.
-    pub async fn run<T, F>(&self, operation: F) -> Result<T>
-    where
-        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let shared = Arc::clone(&self.0);
+    pub async fn read<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.transact(self.reader.clone(), TransactionBehavior::Deferred, op)
+            .await
+    }
+
+    pub async fn run<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.transact(self.writer.clone(), TransactionBehavior::Immediate, op)
+            .await
+    }
+
+    async fn transact<T: Send + 'static>(
+        &self,
+        shared: Arc<Mutex<Connection>>,
+        behavior: TransactionBehavior,
+        op: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         tokio::task::spawn_blocking(move || {
             let mut db = shared.lock().map_err(|_| ApiError::Internal)?;
-            let tx = db.transaction()?;
-            let result = operation(&tx)?;
+            let tx = db.transaction_with_behavior(behavior)?;
+            let result = op(&tx)?;
             tx.commit()?;
-            Ok::<T, ApiError>(result)
+            Ok(result)
         })
         .await
         .map_err(|_| ApiError::Internal)?
@@ -87,158 +97,137 @@ pub fn rows<T>(
     Ok(data)
 }
 
+#[derive(Clone, Debug)]
+pub struct Publication {
+    pub id: String,
+    pub rule: String,
+    pub revision: i64,
+    pub roster_revision: i64,
+    pub updated: i64,
+}
+
+pub fn active(db: &Connection) -> Result<Publication> {
+    Ok(db.query_row("SELECT active_run_id,rule_version,p.input_revision,roster_revision,updated_at FROM rating_publications p JOIN rating_runs r ON r.id=p.active_run_id",[],|r| Ok(Publication{id:r.get(0)?,rule:r.get(1)?,revision:r.get(2)?,roster_revision:r.get(3)?,updated:r.get(4)?}))?)
+}
+
 pub fn scoring(db: &Connection) -> Result<ScoringConfig> {
-    let json: String = db.query_row(
-        "SELECT value_json FROM server_settings WHERE key='scoring'",
-        [],
-        |r| r.get(0),
-    )?;
+    rule(db, &active(db)?.rule)
+}
+
+pub fn rule(db: &Connection, version: &str) -> Result<ScoringConfig> {
+    let json: String = db
+        .query_row(
+            "SELECT config_json FROM rating_rule_versions WHERE id=?1",
+            [version],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(ApiError::Missing)?;
     Ok(serde_json::from_str(&json)?)
 }
 
-pub fn mapping(db: &Connection) -> Result<HashMap<String, String>> {
-    Ok(
-        rows(db, "SELECT puuid,player_id FROM player_accounts", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .into_iter()
-        .collect(),
+pub fn audit(db: &Connection, role: &str, action: &str, reason: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO admin_audit_log(created_at,role,action,reason) VALUES(?1,?2,?3,?4)",
+        params![now(), role, action, reason],
+    )?;
+    Ok(())
+}
+
+pub fn role_name(role: AuthRole) -> &'static str {
+    match role {
+        AuthRole::Member => "member",
+        AuthRole::Admin => "admin",
+    }
+}
+
+/// 名单编辑区。未批准的身份变化不能用来解析正式对局。
+pub fn editable_profiles(db: &Connection) -> Result<Vec<PlayerProfile>> {
+    let mut owners = HashMap::<String, Vec<PlayerAccount>>::new();
+    for (id,account) in rows(db,"SELECT player_id,puuid,platform_id,game_name,tag_line,is_primary,updated_at FROM roster_accounts ORDER BY is_primary DESC,puuid", [], |r|Ok((r.get::<_,String>(0)?,PlayerAccount{puuid:r.get(1)?,platform_id:r.get(2)?,game_name:r.get(3)?,tag_line:r.get(4)?,is_primary:r.get(5)?,updated_at:r.get(6)?})))? {
+        owners.entry(id).or_default().push(account);
+    }
+    rows(
+        db,
+        "SELECT id,display_name,note,created_at,updated_at FROM roster_people ORDER BY id",
+        [],
+        |r| {
+            let id: String = r.get(0)?;
+            Ok(PlayerProfile {
+                accounts: owners.remove(&id).unwrap_or_default(),
+                id,
+                display_name: r.get(1)?,
+                note: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+                ..Default::default()
+            })
+        },
     )
 }
 
-pub fn player(db: &Connection, key: &str) -> Result<PlayerProfile> {
-    let (mut profile, stats): (PlayerProfile, String) = db.query_row(
-        "SELECT p.id,p.display_name,p.note,p.created_at,p.updated_at,r.mu,r.sigma,r.display_score,
-         r.games_count,r.wins,r.losses,r.last_delta,r.stats_json FROM players p
-         JOIN player_ratings r ON p.id=r.player_id WHERE p.id=?1 OR p.id=(SELECT player_id FROM player_accounts WHERE puuid=?1)
-         ORDER BY p.id=?1 DESC LIMIT 1", [key], |r| {
-            let games_count = read_count(r, 8)?;
-            Ok((PlayerProfile {
-                id: r.get(0)?, display_name: r.get(1)?, note: r.get(2)?, created_at: r.get(3)?, updated_at: r.get(4)?,
-                rating: PlayerRating { mu: r.get(5)?, sigma: r.get(6)?, display_score: r.get(7)?,
-                    confidence: confidence_of(games_count),
-                    games_count,
-                    wins: read_count(r, 9)?,
-                    losses: read_count(r, 10)?,
-                    last_delta: r.get(11)?,
-                },
-                ..Default::default()
-            }, r.get(12)?))
-        }).optional()?.ok_or(ApiError::Missing)?;
-    profile.stats = serde_json::from_str(&stats)?;
-    profile.accounts = rows(
+pub fn profiles(db: &Connection, run: &str) -> Result<Vec<PlayerProfile>> {
+    let mut owners = HashMap::<String, Vec<PlayerAccount>>::new();
+    for (id, json) in rows(
         db,
-        "SELECT puuid,platform_id,game_name,tag_line,is_primary,updated_at FROM player_accounts
-        WHERE player_id=?1 ORDER BY is_primary DESC,puuid",
-        [&profile.id],
-        |r| {
-            Ok(PlayerAccount {
-                puuid: r.get(0)?,
-                platform_id: r.get(1)?,
-                game_name: r.get(2)?,
-                tag_line: r.get(3)?,
-                is_primary: r.get(4)?,
-                updated_at: r.get(5)?,
-            })
-        },
-    )?;
-    Ok(profile)
+        "SELECT subject_id,account_json FROM subject_accounts WHERE run_id=?1 ORDER BY puuid",
+        [run],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )? {
+        owners
+            .entry(id)
+            .or_default()
+            .push(serde_json::from_str(&json)?);
+    }
+    let data=rows(db,"SELECT subject_id,display_name,note,created_at,updated_at,rating_json,stats_json FROM rating_subjects JOIN rating_snapshots USING(run_id,subject_id) WHERE run_id=?1 AND is_member=1 ORDER BY subject_id",[run],|r| {
+        let id:String=r.get(0)?;
+        let mut accounts=owners.remove(&id).unwrap_or_default();
+        accounts.sort_by_key(|a|!a.is_primary);
+        Ok((PlayerProfile{ accounts,id,display_name:r.get(1)?,note:r.get(2)?,created_at:r.get(3)?,updated_at:r.get(4)?,..Default::default() },r.get::<_,String>(5)?,r.get::<_,String>(6)?))
+    })?;
+    data.into_iter()
+        .map(|(mut p, r, s)| {
+            p.rating = serde_json::from_str(&r)?;
+            p.stats = serde_json::from_str(&s)?;
+            Ok(p)
+        })
+        .collect()
+}
+
+pub fn player(db: &Connection, key: &str) -> Result<PlayerProfile> {
+    profiles(db, &active(db)?.id)?
+        .into_iter()
+        .find(|p| p.id == key || p.accounts.iter().any(|a| a.puuid == key))
+        .ok_or(ApiError::Missing)
 }
 
 pub fn roster(db: &Connection) -> Result<RosterResponse> {
-    let players = rows::<String>(
-        db,
-        "SELECT id FROM players ORDER BY display_name",
+    let p = active(db)?;
+    let mut players = profiles(db, &p.id)?;
+    players.sort_by(|a, b| {
+        a.rating
+            .rank
+            .unwrap_or(usize::MAX)
+            .cmp(&b.rating.rank.unwrap_or(usize::MAX))
+            .then_with(|| b.rating.mu.total_cmp(&a.rating.mu))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let (total_matches, valid_matches) = db.query_row(
+        "SELECT count(*),coalesce(sum(is_valid_custom),0) FROM matches",
         [],
-        |r| r.get(0),
-    )?
-    .into_iter()
-    .map(|id| player(db, &id))
-    .collect::<Result<_>>()?;
-    let (total_matches, valid_matches, updated_at) = db.query_row(
-        "SELECT count(*),coalesce(sum(is_valid_custom),0),max(coalesce(max(created_at),0),
-         coalesce((SELECT max(updated_at) FROM player_ratings),0),
-         coalesce((SELECT value_json FROM server_settings WHERE key='updatedAt'),0)+0) FROM matches",
-        [], |r| Ok((read_count(r, 0)?, read_count(r, 1)?, r.get(2)?)))?;
+        |r| Ok((read_count(r, 0)?, read_count(r, 1)?)),
+    )?;
     Ok(RosterResponse {
-        config: scoring(db)?,
+        config: rule(db, &p.rule)?,
         players,
         total_matches,
         valid_matches,
-        updated_at,
+        updated_at: p.updated,
+        run_id: p.id,
+        rule_version: p.rule,
+        roster_revision: p.roster_revision,
+        api_version: API_VERSION,
     })
-}
-
-pub fn recompute_all(db: &Connection) -> Result<()> {
-    let config = scoring(db)?;
-    let accounts = mapping(db)?;
-    let ids = rows::<String>(db, "SELECT id FROM players", [], |r| r.get(0))?;
-    let games = rows(
-        db,
-        "SELECT raw_detail_json,manual_override FROM matches",
-        [],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?)),
-    )?
-    .into_iter()
-    .map(|(raw, flag)| Ok((serde_json::from_str::<MatchIngestPayload>(&raw)?, flag)))
-    .collect::<Result<Vec<_>>>()?;
-    db.execute("UPDATE match_participants SET resolved_player_id=(SELECT player_id FROM player_accounts a WHERE a.puuid=match_participants.puuid)", [])?;
-    let mut inputs = Vec::with_capacity(games.len());
-    let mut update = db.prepare_cached("UPDATE matches SET matched_roster_count=?1,is_valid_custom=?2 WHERE platform_id=?3 AND game_id=?4")?;
-    for (payload, flag) in &games {
-        let e = evaluate_match(payload, &accounts, *flag, &config);
-        update.execute(params![
-            sql_count(e.matched_roster_count)?,
-            e.is_valid_custom,
-            payload.platform_id,
-            payload.game_id
-        ])?;
-        inputs.push(ReplayMatchInput {
-            payload,
-            is_valid_custom: e.is_valid_custom,
-        });
-    }
-    let output = replay_all_matches(&ids, &accounts, &inputs, &config);
-    db.execute("DELETE FROM match_rating_deltas", [])?;
-    db.execute("DELETE FROM player_ratings", [])?;
-    let stamp = now();
-    let mut save = db.prepare_cached("INSERT INTO player_ratings(player_id,mu,sigma,display_score,confidence,games_count,wins,losses,last_delta,stats_json,updated_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")?;
-    for (id, r) in output.ratings {
-        let confidence = serde_json::to_value(r.confidence)?;
-        save.execute(params![
-            id,
-            r.mu,
-            r.sigma,
-            r.display_score,
-            confidence.as_str().ok_or(ApiError::Internal)?,
-            sql_count(r.games_count)?,
-            sql_count(r.wins)?,
-            sql_count(r.losses)?,
-            r.last_delta,
-            serde_json::to_string(&output.stats[&id])?,
-            stamp
-        ])?;
-    }
-    let mut delta = db.prepare_cached("INSERT INTO match_rating_deltas(platform_id,game_id,player_id,score_before,score_after,delta,mu_after,sigma_after)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
-    for d in output.deltas {
-        delta.execute(params![
-            d.platform_id,
-            d.game_id,
-            d.player_id,
-            d.score_before,
-            d.score_after,
-            d.delta,
-            d.mu_after,
-            d.sigma_after
-        ])?;
-    }
-    db.execute(
-        "INSERT OR REPLACE INTO server_settings(key,value_json) VALUES('updatedAt',?1)",
-        [stamp.to_string()],
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

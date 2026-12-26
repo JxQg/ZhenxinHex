@@ -1,7 +1,7 @@
 //! 客户端本地配置与离线名单快照持久化。
 //!
 //! 配置文件默认保存在 `%APPDATA%\ZhenxinHex\config.json`（非 Windows 使用 `dirs::config_dir()`），
-//! 离线名单快照保存在同目录 `roster-cache.json`，以便未联网或服务器暂不可达时仍可进行离线选人分组。
+//! 离线名单快照保存在同目录 `roster-cache.json`，以便未联网或服务器暂不可达时仍可查看名单和手动选人。
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -356,9 +356,6 @@ pub struct AppConfig {
     pub density: UiDensity,
     /// 是否在连接客户端、切号及对局结束时自动增量上传对局。
     pub auto_sync: bool,
-    /// 连接 LOL 客户端时是否自动将当前账号加入名单。
-    #[serde(default = "default_auto_enroll")]
-    pub auto_enroll_self: bool,
     /// 关闭主窗口时是否最小化到系统托盘（否则直接退出）。
     pub minimize_to_tray: bool,
     /// 上传对局时携带的上传者备注名（留空则由客户端自动填入当前召唤师名）。
@@ -378,10 +375,6 @@ pub struct AppConfig {
     /// 自定义 GitHub 加速地址（支持前缀或 `{url}` 占位符）。
     #[serde(default)]
     pub github_mirror_custom_url: String,
-}
-
-fn default_auto_enroll() -> bool {
-    true
 }
 
 fn default_auto_check_update() -> bool {
@@ -414,7 +407,6 @@ impl Default for AppConfig {
             accent: AccentPreset::Default,
             density: UiDensity::Comfortable,
             auto_sync: true,
-            auto_enroll_self: true,
             minimize_to_tray: true,
             uploader_name: String::new(),
             rail_width: DEFAULT_RAIL_WIDTH,
@@ -521,6 +513,11 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[serde(rename_all = "camelCase")]
 struct CachedRosterEnvelope {
     server_url: String,
+    api_version: u32,
+    run_id: String,
+    rule_version: String,
+    roster_revision: i64,
+    cached_at: i64,
     roster: RosterResponse,
 }
 
@@ -528,7 +525,37 @@ fn normalize_server_key(server_url: &str) -> String {
     server_url.trim().trim_end_matches('/').to_string()
 }
 
-/// 读取指定服务端对应的本地离线名单快照（不匹配时不串读其他服务端）。
+pub fn valid_roster_version(roster: &RosterResponse) -> bool {
+    roster.api_version == zhenxin_core::API_VERSION
+        && !roster.run_id.trim().is_empty()
+        && !roster.rule_version.trim().is_empty()
+}
+
+impl CachedRosterEnvelope {
+    fn new(server_url: String, roster: &RosterResponse) -> Self {
+        Self {
+            server_url,
+            api_version: roster.api_version,
+            run_id: roster.run_id.clone(),
+            rule_version: roster.rule_version.clone(),
+            roster_revision: roster.roster_revision,
+            cached_at: chrono::Utc::now().timestamp_millis(),
+            roster: roster.clone(),
+        }
+    }
+
+    fn into_roster(self, key: &str) -> Option<RosterResponse> {
+        (normalize_server_key(&self.server_url) == key
+            && valid_roster_version(&self.roster)
+            && self.api_version == self.roster.api_version
+            && self.run_id == self.roster.run_id
+            && self.rule_version == self.roster.rule_version
+            && self.roster_revision == self.roster.roster_revision)
+            .then_some(self.roster)
+    }
+}
+
+/// 只读当前服务端的完整 V2 快照，缺少版本字段的旧文件不迁移。
 pub fn load_roster_cache(server_url: &str) -> Option<RosterResponse> {
     let key = normalize_server_key(server_url);
     if key.is_empty() {
@@ -536,14 +563,10 @@ pub fn load_roster_cache(server_url: &str) -> Option<RosterResponse> {
     }
     let raw = fs::read_to_string(roster_cache_path()).ok()?;
     let env: CachedRosterEnvelope = serde_json::from_str(&raw).ok()?;
-    if normalize_server_key(&env.server_url) == key {
-        Some(env.roster)
-    } else {
-        None
-    }
+    env.into_roster(&key)
 }
 
-/// 保存绑定到服务端地址的本地离线名单快照，供离线分组选人使用。
+/// 保存绑定到服务端地址的本地离线名单快照，仅供离线浏览和手动选人。
 pub fn save_roster_cache(server_url: &str, roster: &RosterResponse) -> Result<(), String> {
     let key = normalize_server_key(server_url);
     if key.is_empty() {
@@ -553,10 +576,10 @@ pub fn save_roster_cache(server_url: &str, roster: &RosterResponse) -> Result<()
     fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let path = roster_cache_path();
     let tmp = path.with_extension("json.tmp");
-    let env = CachedRosterEnvelope {
-        server_url: key,
-        roster: roster.clone(),
-    };
+    if !valid_roster_version(roster) {
+        return Err("拒绝保存缺少 V2 批次信息的名单".into());
+    }
+    let env = CachedRosterEnvelope::new(key, roster);
     let json =
         serde_json::to_string_pretty(&env).map_err(|e| format!("序列化名单快照失败: {e}"))?;
     fs::write(&tmp, &json).map_err(|e| format!("写入名单快照临时文件失败: {e}"))?;
@@ -616,4 +639,50 @@ pub fn clear_asset_cache() -> Result<(u64, usize), String> {
     let (bytes, count) = asset_cache_stats();
     fs::remove_dir_all(&root).map_err(|e| format!("清理缓存目录失败: {e}"))?;
     Ok((bytes, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_legacy_auto_enrollment_preference_is_ignored() {
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"autoEnrollSelf":true,"autoSync":false}"#).unwrap();
+        assert!(!cfg.auto_sync);
+        assert!(serde_json::to_value(cfg)
+            .unwrap()
+            .get("autoEnrollSelf")
+            .is_none());
+    }
+
+    #[test]
+    fn v2_snapshot_requires_consistent_server_protocol_and_publication() {
+        let server = "https://server.invalid";
+        let roster = RosterResponse {
+            api_version: 2,
+            run_id: "batch-7".into(),
+            rule_version: "rules-3".into(),
+            roster_revision: 9,
+            ..Default::default()
+        };
+        let env = CachedRosterEnvelope::new(format!(" {server}/"), &roster);
+        assert_eq!(env.clone().into_roster(server), Some(roster.clone()));
+        assert!(env.clone().into_roster("https://other.invalid").is_none());
+        let mut old = env.clone();
+        old.api_version = 1;
+        old.roster.api_version = 1;
+        assert!(old.into_roster(server).is_none());
+        let mut stale = env.clone();
+        stale.roster.run_id = "batch-6".into();
+        assert!(stale.into_roster(server).is_none());
+        let mut stale = env.clone();
+        stale.roster.rule_version = "rules-1".into();
+        assert!(stale.into_roster(server).is_none());
+        let mut stale = env;
+        stale.roster.roster_revision -= 1;
+        assert!(stale.into_roster(server).is_none());
+        let legacy = serde_json::json!({"serverUrl":server, "roster":roster});
+        assert!(serde_json::from_value::<CachedRosterEnvelope>(legacy).is_err());
+    }
 }

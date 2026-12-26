@@ -1,3 +1,4 @@
+use crate::{CaptureInfo, Contribution, MatchDecision, RatingStatus, SkillEvent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,36 +33,52 @@ pub struct ScoringConfig {
     pub display_base: i32,
     pub display_scale: f64,
     pub tau: f64,
+    pub outcome_min: f64,
+    pub outcome_max: f64,
+    pub sigma_min: f64,
+    pub max_delta_mu: f64,
+    pub personal_scale: f64,
 }
 
 impl Default for ScoringConfig {
     fn default() -> Self {
         Self {
             min_roster_matches: 6,
-            min_duration_secs: 300,
+            min_duration_secs: 420,
             perf_weight: 0.15,
             display_base: 1500,
             display_scale: 40.0,
             tau: 0.083,
+            outcome_min: 0.30,
+            outcome_max: 0.50,
+            sigma_min: 2.0,
+            max_delta_mu: 1.5,
+            personal_scale: 0.15,
         }
     }
 }
 
 impl ScoringConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if !(1..=10).contains(&self.min_roster_matches) || self.min_duration_secs < 0 {
-            return Err("名单人数须为 1 到 10，最短时长不能为负".into());
+        if self.min_roster_matches != 6 || !(420..=86400).contains(&self.min_duration_secs) {
+            return Err("V2 要求两边各至少 3 人直接命中，最短时长须为 420 至 86400 秒".into());
+        }
+        if !(0.30..=0.50).contains(&self.outcome_min)
+            || !(self.outcome_min..=0.50).contains(&self.outcome_max)
+            || !(0.1..=25.0 / 3.0).contains(&self.sigma_min)
+            || !(0.01..=10.0).contains(&self.max_delta_mu)
+            || !(0.001..=10.0).contains(&self.personal_scale)
+        {
+            return Err("胜负权重应在 30%～50% 之间，且下限不能超过上限；请核对能力参数".into());
         }
         if !(0.0..=0.3).contains(&self.perf_weight) {
             return Err("表现权重须为 0 到 0.30".into());
         }
-        if !self.display_scale.is_finite()
-            || self.display_scale <= 0.0
-            || !self.tau.is_finite()
-            || self.tau < 0.0
-            || !self.tau.powi(2).is_finite()
+        if !(0.01..=1000.0).contains(&self.display_scale)
+            || !(-1_000_000..=1_000_000).contains(&self.display_base)
+            || !(0.0..=10.0).contains(&self.tau)
         {
-            return Err("显示比例须为有限正数，漂移参数须为可平方的非负数".into());
+            return Err("显示基准、比例或漂移参数超出允许范围".into());
         }
         Ok(())
     }
@@ -79,7 +96,7 @@ pub struct PlayerAccount {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PlayerRating {
     pub mu: f64,
     pub sigma: f64,
@@ -89,11 +106,36 @@ pub struct PlayerRating {
     pub wins: usize,
     pub losses: usize,
     pub last_delta: i32,
+    pub rank: Option<usize>,
+    pub distinct_opponents: usize,
+    pub history_confidence: f64,
+    pub average_contribution: Option<f64>,
+    pub mvp_count: usize,
+    pub svp_count: usize,
+    pub wins_with_loss: usize,
+    pub losses_with_gain: usize,
+    pub above_expected: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StatSampleCounts {
+    pub kda: usize,
+    pub participation: usize,
+    pub damage: usize,
+    pub taken: usize,
+    pub heal: usize,
+    pub cs: usize,
+    pub gold: usize,
+    pub conversion: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerStats {
+    /// V1 聚合没有分项样本数。V2 中分项样本数为 0 表示未知，而非表现为零。
+    #[serde(default)]
+    pub sample_counts: Option<StatSampleCounts>,
     pub games_count: usize,
     pub wins: usize,
     pub losses: usize,
@@ -121,6 +163,8 @@ pub struct PlayerStats {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerProfile {
+    #[serde(default)]
+    pub pending_review: bool,
     pub id: String,
     pub display_name: String,
     pub note: String,
@@ -134,6 +178,8 @@ pub struct PlayerProfile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestParticipant {
+    #[serde(default)]
+    pub capture: CaptureInfo,
     pub participant_id: i32,
     pub team_id: i32,
     pub puuid: String,
@@ -167,6 +213,8 @@ pub struct IngestParticipant {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchIngestPayload {
+    #[serde(default)]
+    pub collector_version: u32,
     pub platform_id: String,
     pub game_id: i64,
     pub game_creation_ms: i64,
@@ -201,6 +249,8 @@ pub struct IngestRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestResponse {
+    pub pending_review: usize,
+    pub conflicts: usize,
     pub received: usize,
     pub inserted: usize,
     pub skipped_existing: usize,
@@ -213,6 +263,10 @@ pub struct IngestResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RosterResponse {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
+    pub api_version: u32,
     pub config: ScoringConfig,
     pub players: Vec<PlayerProfile>,
     pub total_matches: usize,
@@ -260,11 +314,13 @@ pub struct BindAccountRequest {
 #[serde(rename_all = "camelCase")]
 pub struct MatchOverrideRequest {
     pub manual_override: Option<bool>,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RatingEntry {
+    pub contribution_score: Option<f64>,
     pub platform_id: String,
     pub game_id: i64,
     pub game_creation_ms: i64,
@@ -289,6 +345,12 @@ pub struct StatsSample {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerMatchSummary {
+    pub rating_status: RatingStatus,
+    pub contribution_score: Option<f64>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub pending_publication: bool,
     pub platform_id: String,
     pub game_id: i64,
     pub game_creation_ms: i64,
@@ -314,6 +376,9 @@ pub struct ChampionCount {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerRecordResponse {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
     pub player: PlayerProfile,
     pub entries: Vec<RatingEntry>,
     pub samples: Vec<StatsSample>,
@@ -328,6 +393,10 @@ pub struct PlayerRecordResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ParticipantRatingDelta {
+    pub participant_id: i32,
+    pub subject_id: String,
+    pub contribution: Option<Contribution>,
+    pub event: Option<SkillEvent>,
     pub puuid: String,
     pub player_id: Option<String>,
     pub display_name: Option<String>,
@@ -340,6 +409,10 @@ pub struct ParticipantRatingDelta {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchDetailResponse {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
+    pub decision: MatchDecision,
     pub match_data: MatchIngestPayload,
     pub matched_roster_count: usize,
     pub is_valid_custom: bool,
@@ -379,6 +452,9 @@ pub struct ResolvedLobbyMember {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LobbyResolveResponse {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
     pub members: Vec<ResolvedLobbyMember>,
     pub display_base: i32,
 }
@@ -395,7 +471,7 @@ pub struct BalanceMember {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct BalanceConstraints {
     pub same_team: Vec<(String, String)>,
     pub split_pairs: Vec<(String, String)>,
@@ -415,6 +491,10 @@ pub struct TeamSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamPlan {
+    pub repeat_cost: u64,
+    pub most_balanced: bool,
+    pub recommended: bool,
+    pub simulated: bool,
     pub blue: TeamSummary,
     pub red: TeamSummary,
     pub score_gap: f64,

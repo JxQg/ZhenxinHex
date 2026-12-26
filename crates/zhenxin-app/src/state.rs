@@ -6,8 +6,10 @@
 use crate::config::GithubMirrorPreset;
 use std::collections::{HashMap, HashSet};
 use zhenxin_core::{
-    AuthRole, BalanceConstraints, MatchDetailResponse, PlayerProfile, PlayerRecordResponse,
-    ResolvedLobbyMember, RosterResponse, ScoringConfig, TeamPlan,
+    AuthRole, BalanceConstraints, BalanceRequest, BalanceResponse, LobbyMemberQuery,
+    LobbyRegistration, LobbyResolveResponse, MatchDetailResponse, PlayerProfile,
+    PlayerRecordResponse, RegistrationRequest, ResolvedLobbyMember, RosterResponse, ScoringConfig,
+    TeamPlan,
 };
 
 /// 融合顶栏主导航页面。
@@ -313,9 +315,38 @@ pub struct UpdateState {
     pub last_checked_at: Option<i64>,
 }
 
+/// 当前正式名单的版本；同一 run 内也可能修改名单资料和账号归属。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RosterPublication {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
+}
+
+impl RosterPublication {
+    pub fn matches(&self, run_id: &str, rule_version: &str, roster_revision: i64) -> bool {
+        self.run_id == run_id
+            && self.rule_version == rule_version
+            && self.roster_revision == roster_revision
+    }
+}
+
+impl From<&RosterResponse> for RosterPublication {
+    fn from(roster: &RosterResponse) -> Self {
+        Self {
+            run_id: roster.run_id.clone(),
+            rule_version: roster.rule_version.clone(),
+            roster_revision: roster.roster_revision,
+        }
+    }
+}
+
 /// 名单排行榜快照（支持离线本地缓存）。
 #[derive(Clone, Debug, Default)]
 pub struct RosterState {
+    pub run_id: String,
+    pub rule_version: String,
+    pub roster_revision: i64,
     pub config: ScoringConfig,
     pub players: Vec<PlayerProfile>,
     pub total_matches: usize,
@@ -328,7 +359,32 @@ pub struct RosterState {
 }
 
 impl RosterState {
+    pub fn matches_publication(
+        &self,
+        run_id: &str,
+        rule_version: &str,
+        roster_revision: i64,
+    ) -> bool {
+        !self.from_offline_cache
+            && !run_id.is_empty()
+            && !rule_version.is_empty()
+            && self.run_id == run_id
+            && self.rule_version == rule_version
+            && self.roster_revision == roster_revision
+    }
+
+    pub fn publication(&self) -> Option<RosterPublication> {
+        (!self.from_offline_cache && !self.run_id.is_empty()).then(|| RosterPublication {
+            run_id: self.run_id.clone(),
+            rule_version: self.rule_version.clone(),
+            roster_revision: self.roster_revision,
+        })
+    }
+
     pub fn apply_response(&mut self, resp: RosterResponse, from_cache: bool) {
+        self.run_id = resp.run_id;
+        self.rule_version = resp.rule_version;
+        self.roster_revision = resp.roster_revision;
         self.config = resp.config;
         self.players = resp.players;
         self.total_matches = resp.total_matches;
@@ -398,8 +454,27 @@ impl Default for RecordViewState {
 pub enum RoomMode {
     #[default]
     Live,
-    Offline,
+    Manual,
 }
+
+pub const SCORE_NUDGE_STEP: i32 = 25;
+pub const MAX_SCORE_NUDGE: i32 = 1000;
+
+#[derive(Clone, Debug)]
+pub enum RegistrationUpdate {
+    Registered {
+        registration: LobbyRegistration,
+        lineup_verified: bool,
+    },
+    Cancelled,
+    NoLongerOpen(String),
+    Status {
+        id: String,
+        registration: Option<LobbyRegistration>,
+    },
+}
+
+const REGISTRATION_EXPIRED: &str = "登记的开局有效期已结束，尚未开局请重新登记。";
 
 /// 房间识别与房间分队状态。
 #[derive(Clone, Debug, Default)]
@@ -407,17 +482,28 @@ pub struct RoomViewState {
     pub mode: RoomMode,
     /// 实时 LCU 自定义房间内识别到的玩家列表。
     pub live_members: Vec<ResolvedLobbyMember>,
-    /// 离线选人模式勾选的名单 `player.id` 列表。
+    /// 手动选人模式勾选的名单 `player.id` 列表。
     pub selected_offline_ids: Vec<String>,
-    /// 临时手改分数覆写（键为成员 ID：名单取 `player_id`，新面孔取 `puuid`）。
+    /// 仅用于模拟的相对调分；名单取 `player_id`，访客取 `puuid`。
     pub score_overrides: HashMap<String, i32>,
     pub constraints: BalanceConstraints,
     /// 待配对同队/拆开约束时的当前选中成员 ID。
     pub pending_pair_member: Option<String>,
+    pub balance_req_id: u64,
+    pub balancing: bool,
+    pub registration_req_id: u64,
+    pub registration_pending: bool,
+    pub registration: Option<LobbyRegistration>,
+    pub registration_status_error: Option<String>,
+    pub registration_feedback: Option<String>,
     pub plans: Vec<TeamPlan>,
     pub current_plan_idx: usize,
     pub resolve_req_id: u64,
     pub resolving: bool,
+    pub live_publication: Option<RosterPublication>,
+    /// LCU 已核对的阵容；登记不依赖服务端的能力解析。
+    pub live_puuids: Vec<String>,
+    pub live_error: Option<String>,
     pub in_custom_lobby: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -425,14 +511,10 @@ pub struct RoomViewState {
 
 impl RoomViewState {
     /// 返回当前生效的分组成员池。
-    pub fn active_members(
-        &self,
-        roster: &[PlayerProfile],
-        _base_score: i32,
-    ) -> Vec<ResolvedLobbyMember> {
+    pub fn active_members(&self, roster: &[PlayerProfile]) -> Vec<ResolvedLobbyMember> {
         match self.mode {
             RoomMode::Live => self.live_members.clone(),
-            RoomMode::Offline => {
+            RoomMode::Manual => {
                 let selected: HashSet<&str> = self
                     .selected_offline_ids
                     .iter()
@@ -445,8 +527,8 @@ impl RoomViewState {
                         let acc = p
                             .accounts
                             .iter()
-                            .find(|a| a.is_primary)
-                            .or_else(|| p.accounts.first());
+                            .find(|a| a.is_primary && !a.puuid.is_empty())
+                            .or_else(|| p.accounts.iter().find(|a| !a.puuid.is_empty()));
                         let (puuid, label) = acc
                             .map(|a| (a.puuid.clone(), format!("{}#{}", a.game_name, a.tag_line)))
                             .unwrap_or_else(|| (p.id.clone(), p.display_name.clone()));
@@ -479,10 +561,271 @@ impl RoomViewState {
     /// 应用临时改分后的展示分数。
     pub fn effective_score(&self, member: &ResolvedLobbyMember) -> i32 {
         let key = Self::member_key(member);
-        self.score_overrides
-            .get(&key)
-            .copied()
-            .unwrap_or(member.score)
+        member.score.saturating_add(self.score_adjustment(&key))
+    }
+
+    pub fn score_adjustment(&self, key: &str) -> i32 {
+        self.score_overrides.get(key).copied().unwrap_or_default()
+    }
+
+    pub fn nudge(&mut self, key: String, delta: i32) -> bool {
+        if delta != SCORE_NUDGE_STEP && delta != -SCORE_NUDGE_STEP {
+            return false;
+        }
+        let current = self.score_adjustment(&key);
+        let next = current
+            .saturating_add(delta)
+            .clamp(-MAX_SCORE_NUDGE, MAX_SCORE_NUDGE);
+        if next == current {
+            return false;
+        }
+        if next == 0 {
+            self.score_overrides.remove(&key);
+        } else {
+            self.score_overrides.insert(key, next);
+        }
+        true
+    }
+
+    pub fn invalidate_plans(&mut self) {
+        self.balance_req_id = self.balance_req_id.wrapping_add(1);
+        self.balancing = false;
+        self.plans.clear();
+        self.current_plan_idx = 0;
+        self.notice = None;
+    }
+
+    pub fn accepts_balance(&self, req_id: u64) -> bool {
+        self.balancing && self.balance_req_id == req_id
+    }
+
+    pub fn clear_live_scores(&mut self) {
+        self.live_members.clear();
+        self.live_publication = None;
+        if self.mode == RoomMode::Live {
+            self.invalidate_plans();
+        }
+    }
+
+    pub fn matches_registration(&self, registration: &LobbyRegistration) -> bool {
+        let mut ids = registration.puuids.clone();
+        ids.sort_unstable();
+        self.in_custom_lobby && self.live_puuids == ids
+    }
+
+    pub fn active_registration(&self, now_ms: i64) -> Option<&LobbyRegistration> {
+        self.registration
+            .as_ref()
+            .filter(|reg| reg.state == "open" && reg.expires_at > now_ms)
+    }
+
+    pub fn expire_registration(&mut self, now_ms: i64) -> bool {
+        let Some(reg) = self.registration.as_mut() else {
+            return false;
+        };
+        if reg.state != "open" || reg.expires_at > now_ms {
+            return false;
+        }
+        // 保留 ID，下一次进房仍可查到有效期内开局、随后才被服务端匹配的对局。
+        reg.state = "expired".into();
+        self.registration_feedback = Some(REGISTRATION_EXPIRED.into());
+        true
+    }
+
+    pub fn registration_to_poll(&self) -> Option<&str> {
+        self.registration.as_ref().and_then(|reg| {
+            matches!(reg.state.as_str(), "open" | "expired" | "unavailable")
+                .then_some(reg.id.as_str())
+        })
+    }
+
+    pub fn accepts_registration_status(&self, generation: u64, id: &str) -> bool {
+        !self.registration_pending
+            && self.registration_req_id == generation
+            && self.registration_to_poll() == Some(id)
+    }
+
+    pub fn reset_registration(&mut self) {
+        self.registration_req_id = self.registration_req_id.wrapping_add(1);
+        self.registration_pending = false;
+        self.registration = None;
+        self.registration_status_error = None;
+        self.registration_feedback = None;
+    }
+
+    pub fn apply_registration_status(
+        &mut self,
+        id: &str,
+        result: Result<Option<LobbyRegistration>, String>,
+        now_ms: i64,
+    ) {
+        let Some(current) = self.registration.as_ref().filter(|reg| reg.id == id) else {
+            return;
+        };
+        match result {
+            Ok(Some(reg)) => {
+                let mut known_ids = current.puuids.clone();
+                let mut reported_ids = reg.puuids.clone();
+                known_ids.sort_unstable();
+                reported_ids.sort_unstable();
+                if reg.id != current.id
+                    || !reg.platform_id.eq_ignore_ascii_case(&current.platform_id)
+                    || known_ids != reported_ids
+                    || !matches!(
+                        reg.state.as_str(),
+                        "open" | "expired" | "cancelled" | "matched" | "ambiguous"
+                    )
+                {
+                    self.registration_status_error =
+                        Some("服务端返回的登记身份或状态不符，未更新登记。".into());
+                    return;
+                }
+                self.apply_registration_snapshot(reg, now_ms);
+            }
+            Ok(None) => {
+                self.registration = None;
+                self.registration_status_error = None;
+                self.registration_feedback =
+                    Some("服务端已找不到该登记，可重新登记当前阵容。".into());
+            }
+            Err(error) => self.registration_status_error = Some(error),
+        }
+    }
+
+    fn apply_registration_snapshot(&mut self, reg: LobbyRegistration, now_ms: i64) {
+        self.registration_status_error = None;
+        let message = match reg.state.as_str() {
+            "open" => None,
+            "expired" => Some(REGISTRATION_EXPIRED.to_owned()),
+            "cancelled" => Some("该登记已取消，可重新登记当前阵容。".into()),
+            "matched" => Some(reg.game_id.map_or_else(
+                || "该登记已关联对局。".into(),
+                |id| format!("该登记已关联对局 #{id}。"),
+            )),
+            "ambiguous" => Some("该登记匹配不唯一，待管理员核实。".into()),
+            _ => Some("服务端返回未知登记状态，未确认登记。".into()),
+        };
+        self.registration = Some(reg);
+        self.registration_feedback = message;
+        self.expire_registration(now_ms);
+    }
+
+    pub fn apply_registration(
+        &mut self,
+        update: RegistrationUpdate,
+        platform_id: &str,
+        now_ms: i64,
+    ) {
+        let message = match update {
+            RegistrationUpdate::Registered {
+                registration: reg,
+                lineup_verified,
+            } if reg.platform_id.eq_ignore_ascii_case(platform_id) && !reg.id.is_empty() => {
+                let matches = lineup_verified && self.matches_registration(&reg);
+                self.apply_registration_snapshot(reg, now_ms);
+                if self.active_registration(now_ms).is_some() && !matches {
+                    self.registration_feedback = Some(
+                        "登记已提交，但未能确认仍是原阵容；若已换人，请取消原登记后重新登记。"
+                            .into(),
+                    );
+                }
+                return;
+            }
+            RegistrationUpdate::Registered { .. } => {
+                "服务端返回的登记不属于当前大区或缺少登记 ID。"
+            }
+            RegistrationUpdate::Cancelled => {
+                self.registration = None;
+                self.registration_status_error = None;
+                "已取消本局登记。"
+            }
+            RegistrationUpdate::NoLongerOpen(error) => {
+                if let Some(reg) = self.registration.as_mut() {
+                    // DELETE 已确认它不能取消，但需继续查询以区分已匹配、过期等状态。
+                    reg.state = "unavailable".into();
+                }
+                self.registration_status_error = Some(error);
+                "原登记已不存在或不再开放，未执行取消。"
+            }
+            RegistrationUpdate::Status { id, registration } => {
+                self.apply_registration_status(&id, Ok(registration), now_ms);
+                return;
+            }
+        };
+        self.registration_feedback = Some(message.into());
+    }
+
+    pub fn registration_request(&self, platform_id: &str) -> Result<RegistrationRequest, String> {
+        if self.mode != RoomMode::Live || !self.in_custom_lobby {
+            return Err("只能登记实时自定义房间，请重新识别房间".into());
+        }
+        if platform_id.trim().is_empty() {
+            return Err("未检测到游戏大区，请稍后重试".into());
+        }
+        let mut puuids = self.live_puuids.clone();
+        puuids.sort_unstable();
+        puuids.dedup();
+        if self.live_puuids.len() != 10
+            || puuids.len() != 10
+            || puuids.iter().any(|id| id.trim().is_empty())
+        {
+            return Err("登记需要 10 个不同的有效参赛账号，不含观战者和机器人".into());
+        }
+        Ok(RegistrationRequest {
+            platform_id: platform_id.trim().to_ascii_uppercase(),
+            puuids,
+        })
+    }
+
+    pub fn balance_request(&self, roster: &RosterState) -> Result<BalanceRequest, String> {
+        let publication = roster
+            .publication()
+            .ok_or("离线快照只供查看，请联网刷新名单后再分队")?;
+        if self.mode == RoomMode::Live
+            && (!self.in_custom_lobby
+                || self.live_error.is_some()
+                || self.live_publication.as_ref() != Some(&publication))
+        {
+            return Err("请重新识别当前自定义房间后再分队".into());
+        }
+        let active = self.active_members(&roster.players);
+        if !(2..=10).contains(&active.len()) || !active.len().is_multiple_of(2) {
+            return Err("请选择 2 至 10 名偶数参赛者".into());
+        }
+        let mut keys = HashSet::new();
+        let mut accounts = HashSet::new();
+        let mut members = Vec::with_capacity(active.len());
+        for m in active {
+            if m.puuid.trim().is_empty()
+                || !accounts.insert(m.puuid.clone())
+                || !keys.insert(Self::member_key(&m))
+            {
+                return Err("参赛账号不完整或实际玩家重复，请检查房间成员".into());
+            }
+            let (game_name, tag_line) = m
+                .account_label
+                .rsplit_once('#')
+                .unwrap_or((&m.account_label, ""));
+            members.push(LobbyMemberQuery {
+                puuid: m.puuid,
+                game_name: game_name.to_owned(),
+                tag_line: tag_line.to_owned(),
+            });
+        }
+        if self.score_overrides.iter().any(|(key, delta)| {
+            !keys.contains(key)
+                || !(-MAX_SCORE_NUDGE..=MAX_SCORE_NUDGE).contains(delta)
+                || delta % SCORE_NUDGE_STEP != 0
+        }) {
+            return Err("临时调分只能用于当前成员，且须为 ±1000 内的 25 分倍数".into());
+        }
+        Ok(BalanceRequest {
+            members,
+            constraints: self.constraints.clone(),
+            adjustments: self.score_overrides.clone(),
+            run_id: publication.run_id,
+            roster_revision: publication.roster_revision,
+        })
     }
 }
 
@@ -497,7 +840,14 @@ pub enum AppEvent {
     },
     AdminStatusUpdated {
         config_gen: u64,
+        verify_seq: u64,
         status: AdminAuthStatus,
+    },
+    AdminActionFeedback {
+        config_gen: u64,
+        verify_seq: u64,
+        ok: bool,
+        message: String,
     },
     SyncUpdated {
         config_gen: u64,
@@ -526,20 +876,34 @@ pub enum AppEvent {
         game_id: i64,
         result: Box<Result<MatchDetailResponse, String>>,
     },
-    MatchOverridden {
+    AdminV2(crate::admin_v2::Response),
+    LobbyObserved {
         config_gen: u64,
         req_id: u64,
-        platform_id: String,
-        game_id: i64,
-        result: Box<Result<MatchDetailResponse, String>>,
+        puuids: Vec<String>,
     },
     LobbyResolved {
         config_gen: u64,
         req_id: u64,
-        in_custom_lobby: bool,
-        members: Vec<ResolvedLobbyMember>,
-        display_base: i32,
-        error: Option<String>,
+        publication: Option<RosterPublication>,
+        result: Result<Option<LobbyResolveResponse>, String>,
+    },
+    BalanceFinished {
+        config_gen: u64,
+        req_id: u64,
+        publication: RosterPublication,
+        result: Result<BalanceResponse, String>,
+    },
+    RegistrationFinished {
+        config_gen: u64,
+        req_id: u64,
+        result: Result<RegistrationUpdate, String>,
+    },
+    RegistrationStatusLoaded {
+        config_gen: u64,
+        generation: u64,
+        id: String,
+        result: Result<Option<LobbyRegistration>, String>,
     },
     ActionFeedback {
         config_gen: u64,
@@ -552,6 +916,7 @@ pub enum AppEvent {
         puuid: String,
         scope: FeedbackScope,
         ok: bool,
+        pending_review: bool,
         message: String,
     },
     /// 新增/绑定账号时通过 LCU 查找到的召唤师信息。
@@ -595,13 +960,11 @@ pub enum AppCommand {
         token: String,
         admin_token: String,
         auto_sync: bool,
-        auto_enroll_self: bool,
         uploader_name: String,
     },
     /// 更新不涉及端点/令牌切换的同步与上传偏好（不递增 `config_gen`）。
     UpdateSyncPreferences {
         auto_sync: bool,
-        auto_enroll_self: bool,
         uploader_name: String,
     },
     TestServerConnection,
@@ -610,14 +973,6 @@ pub enum AppCommand {
     SyncSelfMatches,
     SyncRosterMatches,
     LoadFriends,
-    AutoEnrollSelf {
-        scope: FeedbackScope,
-        display_name: String,
-        puuid: String,
-        platform_id: String,
-        game_name: String,
-        tag_line: String,
-    },
     LoadPlayerRecord {
         config_gen: u64,
         req_id: u64,
@@ -633,6 +988,25 @@ pub enum AppCommand {
         game_id: i64,
     },
     ResolveLiveLobby,
+    WatchRegistration {
+        config_gen: u64,
+        generation: u64,
+        id: Option<String>,
+    },
+    BalanceLobby {
+        req_id: u64,
+        live: bool,
+        publication: RosterPublication,
+        request: BalanceRequest,
+    },
+    RegisterLobby {
+        req_id: u64,
+        request: RegistrationRequest,
+    },
+    CancelRegistration {
+        req_id: u64,
+        id: String,
+    },
     CreatePlayer {
         scope: FeedbackScope,
         display_name: String,
@@ -662,7 +1036,6 @@ pub enum AppCommand {
     },
     UnbindAccount {
         puuid: String,
-        #[allow(dead_code)]
         player_id: String,
     },
     LookupSummonerByName {
@@ -670,17 +1043,7 @@ pub enum AppCommand {
         seq: u64,
         query: String,
     },
-    UpdateScoringConfig {
-        config: ScoringConfig,
-    },
-    RecomputeRatings,
-    OverrideMatch {
-        config_gen: u64,
-        req_id: u64,
-        platform_id: String,
-        game_id: i64,
-        manual_override: Option<bool>,
-    },
+    AdminV2(crate::admin_v2::Request),
     RequestIcon {
         icon_gen: u64,
         key: String,
@@ -710,4 +1073,312 @@ pub enum AppCommand {
     ReleaseUpdateLock {
         task_id: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live_room() -> RoomViewState {
+        RoomViewState {
+            in_custom_lobby: true,
+            live_puuids: (0..10).map(|i| format!("account-{i}")).collect(),
+            live_publication: live_roster().publication(),
+            live_members: (0..10)
+                .map(|i| ResolvedLobbyMember {
+                    puuid: format!("account-{i}"),
+                    player_id: (i != 0).then(|| format!("player-{i}")),
+                    score: 1703,
+                    account_label: format!("Person{i}#xx"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn live_roster() -> RosterState {
+        RosterState {
+            run_id: "run-7".into(),
+            rule_version: "rules-2".into(),
+            roster_revision: 5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn v2_registration_matches_accounts_across_swaps_but_not_substitutions() {
+        let mut room = live_room();
+        assert!(room.registration_request("").is_err());
+        let req = room.registration_request("CN").unwrap();
+        let reg = LobbyRegistration {
+            puuids: req.puuids,
+            ..Default::default()
+        };
+        room.live_members.reverse();
+        assert!(room.matches_registration(&reg));
+        room.live_puuids[0] = "replacement".into();
+        assert!(!room.matches_registration(&reg));
+        room.live_puuids[0] = room.live_puuids[1].clone();
+        assert!(room.registration_request("CN").is_err());
+        room.live_puuids[0].clear();
+        assert!(room.registration_request("CN").is_err());
+        room.live_puuids.pop();
+        assert!(room.registration_request("CN").is_err());
+    }
+
+    #[test]
+    fn v2_balance_request_only_sends_relative_offsets_and_constraints() {
+        let mut room = live_room();
+        let roster = live_roster();
+        room.nudge("account-0".into(), -25);
+        room.nudge("player-1".into(), 25);
+        room.constraints.locked_blue.push("player-1".into());
+        let request = room.balance_request(&roster).unwrap();
+        assert_eq!(request.run_id, "run-7");
+        assert_eq!(request.roster_revision, roster.roster_revision);
+        assert_eq!(request.members[1].puuid, "account-1");
+        assert_eq!(request.members[1].tag_line, "xx");
+        assert_eq!(request.constraints, room.constraints);
+        assert_eq!(request.adjustments["account-0"], -25);
+        assert_eq!(request.adjustments["player-1"], 25);
+        assert_eq!(room.effective_score(&room.live_members[1]), 1728);
+        assert_eq!(room.live_members[1].score, 1703);
+        let payload = serde_json::to_value(request).unwrap();
+        assert_eq!(payload["rosterRevision"], 5);
+        let member = &payload["members"][1];
+        assert!(member.get("score").is_none() && member.get("mu").is_none());
+        room.nudge("player-1".into(), -25);
+        assert!(!room.score_overrides.contains_key("player-1"));
+    }
+
+    #[test]
+    fn v2_mismatched_runs_offline_snapshots_and_superseded_requests_are_rejected() {
+        let mut room = live_room();
+        let mut roster = live_roster();
+        roster.run_id = "run-8".into();
+        assert!(!roster.matches_publication("", "rules-2", 5));
+        assert!(!roster.matches_publication("run-7", "rules-2", 5));
+        assert!(room.balance_request(&roster).is_err());
+        roster.run_id = "run-7".into();
+        roster.roster_revision += 1;
+        assert!(room.balance_request(&roster).is_err());
+        roster = live_roster();
+        roster.from_offline_cache = true;
+        assert!(!roster.matches_publication("run-7", "rules-2", 5));
+        assert!(room.balance_request(&roster).is_err());
+        room.balancing = true;
+        let id = room.balance_req_id;
+        assert!(room.accepts_balance(id));
+        room.invalidate_plans();
+        room.balancing = true;
+        assert!(!room.accepts_balance(id));
+    }
+
+    #[test]
+    fn score_nudges_stop_at_both_limits_and_never_change_official_score() {
+        let mut room = live_room();
+        for (key, step) in [("account-0", -25), ("player-1", 25)] {
+            for _ in 0..40 {
+                assert!(room.nudge(key.into(), step));
+            }
+            assert!(!room.nudge(key.into(), step));
+            assert!(!room.nudge(key.into(), 5));
+            assert_eq!(room.score_adjustment(key), step * 40);
+        }
+        let req = room.balance_request(&live_roster()).unwrap();
+        assert_eq!(req.adjustments["account-0"], -1000);
+        assert_eq!(req.adjustments["player-1"], 1000);
+        assert_eq!(room.effective_score(&room.live_members[1]), 2703);
+        assert_eq!(room.live_members[1].score, 1703);
+        assert!(room.nudge("player-1".into(), -25));
+        assert_eq!(room.score_adjustment("player-1"), 975);
+        for invalid in [1001, 7] {
+            room.score_overrides.insert("player-1".into(), invalid);
+            assert!(room.balance_request(&live_roster()).is_err());
+        }
+    }
+
+    #[test]
+    fn registration_acknowledgement_respects_state_expiry_and_latest_lineup() {
+        let mut room = live_room();
+        let req = room.registration_request(" cn ").unwrap();
+        assert_eq!(req.platform_id, "CN");
+        let reg = LobbyRegistration {
+            id: "registration-1".into(),
+            platform_id: req.platform_id,
+            puuids: req.puuids,
+            expires_at: 100,
+            state: "open".into(),
+            ..Default::default()
+        };
+        let acknowledged = |registration| RegistrationUpdate::Registered {
+            registration,
+            lineup_verified: true,
+        };
+        room.apply_registration(acknowledged(reg.clone()), "cn", 99);
+        assert!(room.matches_registration(room.active_registration(99).unwrap()));
+        assert!(room.registration_feedback.is_none());
+        // 切换批次只清理评分数据，阵容仍可登记。
+        room.clear_live_scores();
+        assert!(room.registration_request("CN").is_ok());
+        room.live_puuids[0] = "replacement".into();
+        assert!(!room.matches_registration(room.active_registration(99).unwrap()));
+        assert!(room.active_registration(100).is_none());
+        assert!(room.expire_registration(100));
+        assert!(room
+            .registration_feedback
+            .as_deref()
+            .unwrap()
+            .contains("有效期"));
+        room.apply_registration(acknowledged(reg.clone()), "CN", 101);
+        assert!(
+            room.active_registration(101).is_none(),
+            "迟到的成功响应也已过期"
+        );
+        room.apply_registration(
+            acknowledged(LobbyRegistration {
+                state: "matched".into(),
+                ..reg.clone()
+            }),
+            "CN",
+            99,
+        );
+        assert!(room.active_registration(99).is_none());
+        room.apply_registration(acknowledged(reg), "CN", 99);
+        assert!(room
+            .registration_feedback
+            .as_deref()
+            .unwrap()
+            .contains("未能确认"));
+        room.apply_registration(RegistrationUpdate::NoLongerOpen("network".into()), "CN", 99);
+        assert!(room.active_registration(99).is_none());
+        assert_eq!(room.registration_to_poll(), Some("registration-1"));
+        assert!(room
+            .registration_feedback
+            .as_deref()
+            .unwrap()
+            .contains("未执行取消"));
+    }
+
+    #[test]
+    fn registration_status_tracks_expiry_and_terminal_states_without_reusing_old_updates() {
+        let mut room = live_room();
+        let reg = LobbyRegistration {
+            id: "reg-current".into(),
+            platform_id: "CN".into(),
+            puuids: room.live_puuids.clone(),
+            state: "open".into(),
+            expires_at: 100,
+            ..Default::default()
+        };
+        room.registration = Some(reg.clone());
+        room.registration_req_id = 7;
+        assert!(room.accepts_registration_status(7, "reg-current"));
+        assert!(!room.accepts_registration_status(6, "reg-current"));
+        assert!(!room.accepts_registration_status(7, "reg-old"));
+        room.registration_pending = true;
+        assert!(!room.accepts_registration_status(7, "reg-current"));
+        room.registration_pending = false;
+
+        room.apply_registration_status("reg-current", Err("network".into()), 99);
+        assert_eq!(room.registration_status_error.as_deref(), Some("network"));
+        assert!(room.active_registration(99).is_some());
+        room.apply_registration_status(
+            "reg-current",
+            Ok(Some(LobbyRegistration {
+                id: "reg-old".into(),
+                ..reg.clone()
+            })),
+            99,
+        );
+        assert!(room.registration_status_error.is_some());
+        assert_eq!(room.registration_to_poll(), Some("reg-current"));
+        assert!(room.expire_registration(100));
+        assert!(room.accepts_registration_status(7, "reg-current"));
+        room.apply_registration_status("reg-current", Ok(Some(reg.clone())), 100);
+        assert!(room.active_registration(100).is_none());
+        assert!(room.registration_status_error.is_none());
+
+        for (status, hint) in [
+            ("cancelled", "已取消"),
+            ("ambiguous", "匹配不唯一"),
+            ("matched", "#42"),
+        ] {
+            room.registration = Some(reg.clone());
+            room.apply_registration_status(
+                "reg-current",
+                Ok(Some(LobbyRegistration {
+                    state: status.into(),
+                    game_id: Some(42),
+                    ..reg.clone()
+                })),
+                101,
+            );
+            assert!(room.active_registration(101).is_none());
+            assert!(room.registration_to_poll().is_none());
+            assert!(room
+                .registration_feedback
+                .as_deref()
+                .unwrap()
+                .contains(hint));
+        }
+        room.registration = Some(reg);
+        room.apply_registration_status("reg-current", Ok(None), 101);
+        assert!(room.registration.is_none());
+        assert!(room
+            .registration_feedback
+            .as_deref()
+            .unwrap()
+            .contains("找不到"));
+        room.reset_registration();
+        assert!(!room.accepts_registration_status(7, "reg-current"));
+    }
+
+    #[test]
+    fn publication_requires_matching_run_rule_and_roster_revision() {
+        let roster = live_roster();
+        assert!(roster.matches_publication("run-7", "rules-2", 5));
+        assert!(!roster.matches_publication("run-8", "rules-2", 5));
+        assert!(!roster.matches_publication("run-7", "rules-1", 5));
+        assert!(!roster.matches_publication("run-7", "rules-2", 6));
+    }
+
+    #[test]
+    fn v2_manual_mode_uses_primary_account_or_unbound_player_id_and_cannot_register() {
+        let mut room = live_room();
+        room.mode = RoomMode::Manual;
+        room.selected_offline_ids = vec!["first".into(), "second".into()];
+        let mut roster = RosterState {
+            run_id: "run-7".into(),
+            players: vec![
+                PlayerProfile {
+                    id: "first".into(),
+                    accounts: vec![
+                        zhenxin_core::PlayerAccount {
+                            puuid: "alt".into(),
+                            ..Default::default()
+                        },
+                        zhenxin_core::PlayerAccount {
+                            puuid: "main".into(),
+                            is_primary: true,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                PlayerProfile {
+                    id: "second".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let request = room.balance_request(&roster).unwrap();
+        assert_eq!(request.members[0].puuid, "main");
+        assert_eq!(request.members[1].puuid, "second");
+        assert!(room.registration_request("CN").is_err());
+        roster.from_offline_cache = true;
+        assert!(room.balance_request(&roster).is_err());
+    }
 }

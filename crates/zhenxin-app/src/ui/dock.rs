@@ -14,7 +14,7 @@ use gpui::{
 };
 use std::collections::HashSet;
 use std::rc::Rc;
-use zhenxin_core::PlayerProfile;
+use zhenxin_core::{PlayerProfile, ResolvedLobbyMember};
 
 pub type DockTabCb = Rc<dyn Fn(DockTab, &mut Window, &mut App)>;
 pub type DockFriendCb = Rc<dyn Fn(FriendSnapshot, &mut Window, &mut App)>;
@@ -59,7 +59,7 @@ pub fn render_dock(
         .border_color(palette.border)
         .children(tabs.into_iter().map(|tab| {
             let is_active = tab == active_tab;
-            let show_dot = tab == DockTab::Room && room.in_custom_lobby;
+            let show_dot = tab == DockTab::Room && !resolved_room_members(room).is_empty();
             let on_tab = cb.on_select_tab.clone();
             div()
                 .id(("dock-tab", tab as usize))
@@ -144,6 +144,18 @@ pub fn render_dock(
         )
 }
 
+fn resolved_room_members(room: &RoomViewState) -> &[ResolvedLobbyMember] {
+    if room.in_custom_lobby
+        && !room.resolving
+        && room.live_error.is_none()
+        && room.live_publication.is_some()
+    {
+        &room.live_members
+    } else {
+        &[]
+    }
+}
+
 fn render_room_pane(
     room: &RoomViewState,
     palette: Palette,
@@ -151,14 +163,21 @@ fn render_room_pane(
     on_refresh: ActionCb,
     on_go_room: ActionCb,
 ) -> Div {
-    let status_text = if room.in_custom_lobby {
-        "自定义房间已连接"
+    let members = resolved_room_members(room);
+    let status_text = if room.live_error.is_some() {
+        "房间识别失败"
     } else if room.resolving {
-        "正在检测房间..."
+        "正在识别房间…"
+    } else if room.in_custom_lobby && members.is_empty() {
+        "房间成员尚未确认"
+    } else if room.in_custom_lobby {
+        "自定义房间已连接"
     } else {
         "未检测到自定义房间"
     };
-    let status_color = if room.in_custom_lobby {
+    let status_color = if room.live_error.is_some() {
+        palette.amber
+    } else if !members.is_empty() {
         palette.green
     } else {
         palette.text_muted
@@ -182,11 +201,11 @@ fn render_room_pane(
                         .text_color(status_color)
                         .child(status_text),
                 )
-                .when(room.in_custom_lobby, |el| {
+                .when(!members.is_empty(), |el| {
                     el.child(
                         div()
                             .text_color(palette.text_secondary)
-                            .child(format!("{}/10", room.live_members.len())),
+                            .child(format!("{}/10", members.len())),
                     )
                 }),
         )
@@ -205,7 +224,7 @@ fn render_room_pane(
             move |w, cx| on_refresh(w, cx),
         ));
 
-    let list = if room.live_members.is_empty() {
+    let list = if members.is_empty() {
         div()
             .p(px(density.pad_card))
             .rounded(px(density.radius))
@@ -214,7 +233,18 @@ fn render_room_pane(
             .bg(palette.bg_card)
             .text_size(px(density.fs_sm))
             .text_color(palette.text_muted)
-            .child("进入 LOL 自定义房间后会自动识别成员，也可前往房间分队使用离线选人。")
+            .child(
+                room.live_error
+                    .as_deref()
+                    .unwrap_or(if room.resolving {
+                        "正在等待服务端确认成员与能力分。"
+                    } else if room.in_custom_lobby {
+                        "服务端暂无已识别的参赛成员。"
+                    } else {
+                        "进入 LOL 自定义房间后会自动识别成员，也可前往房间分队手动选人。"
+                    })
+                    .to_owned(),
+            )
     } else {
         div()
             .rounded(px(density.radius))
@@ -222,7 +252,7 @@ fn render_room_pane(
             .border_color(palette.border)
             .bg(palette.bg_card)
             .overflow_hidden()
-            .children(room.live_members.iter().enumerate().map(|(i, m)| {
+            .children(members.iter().enumerate().map(|(i, m)| {
                 div()
                     .px(px(10.0))
                     .py(px(if density.is_compact { 6.0 } else { 8.0 }))
@@ -247,7 +277,7 @@ fn render_room_pane(
                             )
                             .when(!m.is_roster_member, |el| {
                                 el.child(badge_pill_sized(
-                                    "新",
+                                    "访客",
                                     palette.amber_soft,
                                     palette.amber,
                                     sub_fs,
@@ -259,7 +289,7 @@ fn render_room_pane(
                             .flex_shrink_0()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_secondary)
-                            .child(m.score.to_string()),
+                            .child(format!("{} 分", m.score)),
                     )
             }))
     };
@@ -459,7 +489,7 @@ fn render_friends_pane(
                 } else if is_enrolling {
                     badge_pill_sized("加入中...", palette.accent_soft, palette.accent, sub_fs)
                         .into_any_element()
-                } else if can_add_member {
+                } else if can_add_member && !f.puuid.trim().is_empty() {
                     action_btn(
                         ("dock-friend-add", fi),
                         "+ 添加",
@@ -469,6 +499,14 @@ fn render_friends_pane(
                         palette.accent,
                         density,
                         move |w, cx| on_add(friend_clone.clone(), w, cx),
+                    )
+                    .into_any_element()
+                } else if f.puuid.trim().is_empty() {
+                    badge_pill_sized(
+                        "缺少账号标识",
+                        palette.bg_elevated,
+                        palette.text_muted,
+                        sub_fs,
                     )
                     .into_any_element()
                 } else {
@@ -497,4 +535,38 @@ fn render_friends_pane(
         ));
     }
     container
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::RosterPublication;
+
+    #[test]
+    fn only_current_resolved_lobby_members_are_displayed() {
+        let guest = ResolvedLobbyMember {
+            score: 1498,
+            ..Default::default()
+        };
+        let mut room = RoomViewState {
+            in_custom_lobby: true,
+            live_members: vec![guest.clone()],
+            ..Default::default()
+        };
+        assert!(resolved_room_members(&room).is_empty());
+        room.live_publication = Some(RosterPublication {
+            run_id: "r1".into(),
+            rule_version: "rating-v2".into(),
+            roster_revision: 1,
+        });
+        assert_eq!(resolved_room_members(&room), &[guest]);
+        room.resolving = true;
+        assert!(resolved_room_members(&room).is_empty());
+        room.resolving = false;
+        room.live_error = Some("未确认房间".into());
+        assert!(resolved_room_members(&room).is_empty());
+        room.live_error = None;
+        room.in_custom_lobby = false;
+        assert!(resolved_room_members(&room).is_empty());
+    }
 }

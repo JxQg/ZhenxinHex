@@ -9,10 +9,10 @@ use serde::Serialize;
 use std::fmt;
 use std::time::Duration;
 use zhenxin_core::{
-    BindAccountRequest, CreatePlayerRequest, IngestRequest, IngestResponse, KnownIdsRequest,
-    KnownIdsResponse, LobbyResolveRequest, LobbyResolveResponse, MatchDetailResponse,
-    MatchOverrideRequest, PlayerProfile, PlayerRecordResponse, RosterResponse, ScoringConfig,
-    UpdatePlayerRequest, WhoAmIResponse,
+    BalanceRequest, BalanceResponse, BindAccountRequest, CreatePlayerRequest, IngestRequest,
+    IngestResponse, KnownIdsRequest, KnownIdsResponse, LobbyRegistration, LobbyResolveRequest,
+    LobbyResolveResponse, MatchDetailResponse, PlayerProfile, PlayerRecordResponse,
+    RegistrationRequest, RosterResponse, UpdatePlayerRequest, WhoAmIResponse,
 };
 
 /// 结构化服务端 API 错误（保留 HTTP 状态码供鉴权吊销与冲突核实使用）。
@@ -84,6 +84,20 @@ impl ServerClient {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn loopback(addr: std::net::SocketAddr) -> Self {
+        assert!(addr.ip().is_loopback());
+        Self {
+            http: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            base_url: format!("http://{addr}"),
+            token: "synthetic-test-token".into(),
+        }
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
@@ -95,7 +109,7 @@ impl ServerClient {
         Ok(())
     }
 
-    async fn send_raw<B: Serialize>(
+    pub(crate) async fn send_raw<B: Serialize>(
         &self,
         method: Method,
         path: &str,
@@ -138,7 +152,7 @@ impl ServerClient {
         Ok(resp)
     }
 
-    async fn request_json<T: DeserializeOwned, B: Serialize>(
+    pub(crate) async fn request_json<T: DeserializeOwned, B: Serialize>(
         &self,
         method: Method,
         path: &str,
@@ -160,14 +174,21 @@ impl ServerClient {
 
     /// 校验当前令牌并返回角色、版本与评分配置。
     pub async fn whoami(&self) -> Result<WhoAmIResponse, ApiError> {
-        self.request_json::<WhoAmIResponse, ()>(Method::GET, "/api/auth/whoami", None, true)
+        self.request_json::<WhoAmIResponse, ()>(Method::GET, "/api/v2/auth/whoami", None, true)
             .await
     }
 
     /// 拉取名单排行榜及当前配置。
     pub async fn get_roster(&self) -> Result<RosterResponse, ApiError> {
-        self.request_json::<RosterResponse, ()>(Method::GET, "/api/roster", None, true)
-            .await
+        let roster = self
+            .request_json::<RosterResponse, ()>(Method::GET, "/api/v2/roster", None, true)
+            .await?;
+        if !crate::config::valid_roster_version(&roster) {
+            return Err(ApiError::other(
+                "服务端未返回有效 V2 名单批次，请检查客户端和服务端版本",
+            ));
+        }
+        Ok(roster)
     }
 
     /// 新增名单玩家及其主账号（普通成员与管理员均可调用）。
@@ -175,7 +196,7 @@ impl ServerClient {
         &self,
         req: &CreatePlayerRequest,
     ) -> Result<PlayerProfile, ApiError> {
-        self.request_json(Method::POST, "/api/roster/players", Some(req), true)
+        self.request_json(Method::POST, "/api/v2/roster/players", Some(req), true)
             .await
     }
 
@@ -185,14 +206,14 @@ impl ServerClient {
         player_id: &str,
         req: &UpdatePlayerRequest,
     ) -> Result<PlayerProfile, ApiError> {
-        let path = format!("/api/roster/players/{}", encode_path_segment(player_id));
+        let path = format!("/api/v2/roster/players/{}", encode_path_segment(player_id));
         self.request_json(Method::PATCH, &path, Some(req), true)
             .await
     }
 
     /// 管理员：删除名单玩家。
     pub async fn delete_player(&self, player_id: &str) -> Result<(), ApiError> {
-        let path = format!("/api/roster/players/{}", encode_path_segment(player_id));
+        let path = format!("/api/v2/roster/players/{}", encode_path_segment(player_id));
         let _ = self
             .send_raw::<()>(Method::DELETE, &path, None, true)
             .await?;
@@ -206,16 +227,23 @@ impl ServerClient {
         req: &BindAccountRequest,
     ) -> Result<PlayerProfile, ApiError> {
         let path = format!(
-            "/api/roster/players/{}/accounts",
+            "/api/v2/roster/players/{}/accounts",
             encode_path_segment(player_id)
         );
         self.request_json(Method::POST, &path, Some(req), true)
             .await
     }
 
-    /// 管理员：解绑指定 PUUID 账号。
-    pub async fn unbind_account(&self, puuid: &str) -> Result<(), ApiError> {
-        let path = format!("/api/roster/accounts/{}", encode_path_segment(puuid));
+    /// 管理员：仅当账号仍属于预期玩家时解绑。
+    pub async fn unbind_account(&self, puuid: &str, player_id: &str) -> Result<(), ApiError> {
+        if player_id.trim().is_empty() {
+            return Err(ApiError::other("解绑需要预期玩家 ID"));
+        }
+        let path = format!(
+            "/api/v2/roster/accounts/{}?expectedPlayerId={}",
+            encode_path_segment(puuid),
+            encode_path_segment(player_id),
+        );
         let _ = self
             .send_raw::<()>(Method::DELETE, &path, None, true)
             .await?;
@@ -224,13 +252,13 @@ impl ServerClient {
 
     /// 查询服务端已入库的对局 ID，用于上传去重。
     pub async fn known_ids(&self, req: &KnownIdsRequest) -> Result<KnownIdsResponse, ApiError> {
-        self.request_json(Method::POST, "/api/matches/known-ids", Some(req), true)
+        self.request_json(Method::POST, "/api/v2/matches/known-ids", Some(req), true)
             .await
     }
 
     /// 批量上传对局详情。
     pub async fn ingest_matches(&self, req: &IngestRequest) -> Result<IngestResponse, ApiError> {
-        self.request_json(Method::POST, "/api/matches/ingest", Some(req), true)
+        self.request_json(Method::POST, "/api/v2/matches/ingest", Some(req), true)
             .await
     }
 
@@ -246,7 +274,7 @@ impl ServerClient {
         if let Some(cid) = champion_id {
             query.push_str(&format!("&champion_id={cid}"));
         }
-        let path = format!("/api/players/{}/record{query}", encode_path_segment(id));
+        let path = format!("/api/v2/players/{}/record{query}", encode_path_segment(id));
         self.request_json::<PlayerRecordResponse, ()>(Method::GET, &path, None, true)
             .await
     }
@@ -258,53 +286,72 @@ impl ServerClient {
         game_id: i64,
     ) -> Result<MatchDetailResponse, ApiError> {
         let path = format!(
-            "/api/matches/{}/{game_id}",
+            "/api/v2/matches/{}/{game_id}",
             encode_path_segment(platform_id)
         );
         self.request_json::<MatchDetailResponse, ()>(Method::GET, &path, None, true)
             .await
     }
 
-    /// 批量解析房间成员（识别名单成员与默认 1500 新面孔）。
+    /// 按当前发布批次解析名单玩家及访客。
     pub async fn resolve_lobby(
         &self,
         req: &LobbyResolveRequest,
     ) -> Result<LobbyResolveResponse, ApiError> {
-        self.request_json(Method::POST, "/api/lobby/resolve", Some(req), true)
+        self.request_json(Method::POST, "/api/v2/lobby/resolve", Some(req), true)
             .await
     }
 
-    /// 管理员：更新服务端评分配置并触发重算。
-    pub async fn update_config(&self, config: &ScoringConfig) -> Result<ScoringConfig, ApiError> {
-        self.request_json(Method::PUT, "/api/admin/config", Some(config), true)
+    pub async fn balance(&self, req: &BalanceRequest) -> Result<BalanceResponse, ApiError> {
+        self.request_json(Method::POST, "/api/v2/lobby/balance", Some(req), true)
             .await
     }
 
-    /// 管理员：手动触发全量历史对局重算。
-    pub async fn recompute(&self) -> Result<serde_json::Value, ApiError> {
-        self.request_json::<serde_json::Value, ()>(Method::POST, "/api/admin/recompute", None, true)
-            .await
-    }
-
-    /// 管理员：手工覆写某局有效内战判定。
-    pub async fn override_match(
+    pub async fn register_lobby(
         &self,
-        platform_id: &str,
-        game_id: i64,
-        req: &MatchOverrideRequest,
-    ) -> Result<MatchDetailResponse, ApiError> {
-        let path = format!(
-            "/api/admin/matches/{}/{game_id}/override",
-            encode_path_segment(platform_id)
-        );
-        self.request_json(Method::PATCH, &path, Some(req), true)
+        req: &RegistrationRequest,
+    ) -> Result<LobbyRegistration, ApiError> {
+        self.request_json(Method::POST, "/api/v2/lobby/registrations", Some(req), true)
             .await
+    }
+
+    pub async fn registration_status(
+        &self,
+        id: &str,
+    ) -> Result<Option<LobbyRegistration>, ApiError> {
+        let path = format!("/api/v2/lobby/registrations/{}", encode_path_segment(id));
+        match self
+            .request_json::<LobbyRegistration, ()>(Method::GET, &path, None, true)
+            .await
+        {
+            Ok(reg) => Ok(Some(reg)),
+            Err(err) if err.status == Some(404) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn cancel_registration(&self, id: &str) -> Result<(), ApiError> {
+        let path = format!("/api/v2/lobby/registrations/{}", encode_path_segment(id));
+        self.send_raw::<()>(Method::DELETE, &path, None, true)
+            .await?;
+        Ok(())
     }
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
     let msg = extract_error_message(body);
     match status {
+        StatusCode::UPGRADE_REQUIRED => {
+            let min = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|json| json["minClientVersion"].as_str().map(str::to_owned));
+            match min {
+                Some(version) => {
+                    format!("客户端版本过低 (426)，请升级 ZhenxinHex 至 {version} 或更高版本。")
+                }
+                None => "评分协议已升级 (426)，请更新 ZhenxinHex 后重试。".to_owned(),
+            }
+        }
         StatusCode::UNAUTHORIZED => {
             if msg.is_empty() {
                 "认证失败 (401)：请检查访问令牌是否正确".to_string()
@@ -373,5 +420,20 @@ fn hex_upper(n: u8) -> char {
         0..=9 => (b'0' + n) as char,
         10..=15 => (b'A' + (n - 10)) as char,
         _ => '0',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_upgrade_required_reports_minimum_version() {
+        let msg = format_http_error(
+            StatusCode::UPGRADE_REQUIRED,
+            r#"{"code":"CLIENT_UPGRADE_REQUIRED","minClientVersion":"0.3.0"}"#,
+        );
+        assert!(msg.contains("0.3.0") && msg.contains("426"));
+        assert!(format_http_error(StatusCode::UPGRADE_REQUIRED, "").contains("更新"));
     }
 }

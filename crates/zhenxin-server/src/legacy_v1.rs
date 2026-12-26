@@ -1,8 +1,10 @@
-use crate::{
-    complete_teams, ConfidenceLevel, IngestParticipant, MatchIngestPayload, PlayerRating,
-    PlayerStats, ScoringConfig,
-};
+//! 只供 V1 快照复核和离线对照；不参与 V2 在线评分。
+use crate::legacy_eligibility::complete_teams;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use zhenxin_core::{
+    ConfidenceLevel, IngestParticipant, MatchIngestPayload, PlayerRating, PlayerStats,
+    ScoringConfig,
+};
 
 pub const DEFAULT_MU: f64 = 25.0;
 pub const DEFAULT_SIGMA: f64 = 25.0 / 3.0;
@@ -316,6 +318,25 @@ pub fn replay_all_matches(
     matches: &[ReplayMatchInput<'_>],
     config: &ScoringConfig,
 ) -> ReplayOutput {
+    replay(player_ids, account_to_player, matches, config, false)
+}
+
+pub fn replay_with_residual_fix(
+    player_ids: &[String],
+    account_to_player: &HashMap<String, String>,
+    matches: &[ReplayMatchInput<'_>],
+    config: &ScoringConfig,
+) -> ReplayOutput {
+    replay(player_ids, account_to_player, matches, config, true)
+}
+
+fn replay(
+    player_ids: &[String],
+    account_to_player: &HashMap<String, String>,
+    matches: &[ReplayMatchInput<'_>],
+    config: &ScoringConfig,
+    fixed: bool,
+) -> ReplayOutput {
     let mut out = ReplayOutput::default();
     let mut samples = HashMap::<String, Vec<_>>::new();
     for id in player_ids {
@@ -372,7 +393,14 @@ pub fn replay_all_matches(
         let pw = sigmoid((winner_mu - loser_mu) / c);
         for ((_, variance), members, skills) in sides {
             let win = members[0].win;
-            let omega = variance / c * if win { 1.0 - pw } else { -pw };
+            let omega = variance / c
+                * if win {
+                    1.0 - pw
+                } else if fixed {
+                    pw - 1.0
+                } else {
+                    -pw
+                };
             let delta = variance.sqrt() / c * (variance / c.powi(2)) * pw * (1.0 - pw);
             let perf = if weight > 0.0 && members.len() >= 2 {
                 let t = totals(game, members[0].team_id);

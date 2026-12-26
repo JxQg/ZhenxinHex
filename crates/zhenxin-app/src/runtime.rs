@@ -8,10 +8,11 @@ use crate::api::{ApiError, ServerClient};
 use crate::config::{load_roster_cache, save_roster_cache, AppConfig, GithubMirrorPreset};
 use crate::state::{
     AdminAuthStatus, AppCommand, AppEvent, FeedbackScope, FriendSnapshot, LcuStatus,
-    RecordQueryKey, ReleaseInfo, ServerStatus, SummonerSnapshot, SyncStatus, UpdatePhase,
-    UpdateState,
+    RecordQueryKey, RegistrationUpdate, ReleaseInfo, RosterPublication, ServerStatus,
+    SummonerSnapshot, SyncStatus, UpdatePhase, UpdateState,
 };
 use crate::updater::{self, UpdateCheckOutcome};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,10 +22,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::{interval, MissedTickBehavior};
 use zhenxin_core::{
-    AuthRole, BindAccountRequest, ConfidenceLevel, CreatePlayerRequest, IngestRequest,
-    KnownIdsRequest, LobbyMemberQuery, LobbyResolveRequest, MatchIngestPayload,
-    MatchOverrideRequest, ResolvedLobbyMember, RosterResponse, UpdatePlayerRequest, DEFAULT_MU,
-    DEFAULT_SIGMA,
+    AuthRole, BindAccountRequest, CreatePlayerRequest, IngestRequest, IngestResponse,
+    KnownIdsRequest, LobbyMemberQuery, LobbyRegistration, LobbyResolveRequest,
+    LobbyResolveResponse, MatchIngestPayload, RosterResponse, UpdatePlayerRequest,
 };
 use zhenxin_lcu::{
     get_current_platform_id, get_current_summoner, get_custom_lobby_members, get_friends,
@@ -32,17 +32,18 @@ use zhenxin_lcu::{
     Friend, GameAssetCatalog, Summoner,
 };
 
+const PENDING_HISTORY_NOTICE: &str = "已提交历史变更，待管理员试算并发布";
 const POLL_INTERVAL_SECS: u64 = 5;
 const INGEST_BATCH_SIZE: usize = 20;
 const SELF_SYNC_PAGES: usize = 2;
 const ROSTER_SYNC_PAGES: usize = 2;
 const ICON_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
-const AUTO_ENROLL_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// 后台运行时句柄，由主视图持有。
 pub struct RuntimeHandle {
     cmd_tx: tokio_mpsc::UnboundedSender<AppCommand>,
     event_rx: Receiver<AppEvent>,
+    admin_verify_seq: Cell<u64>,
 }
 
 impl RuntimeHandle {
@@ -76,17 +77,39 @@ impl RuntimeHandle {
             })
             .expect("启动 ZhenxinHex 后台线程失败");
 
-        Self { cmd_tx, event_rx }
+        Self {
+            cmd_tx,
+            event_rx,
+            // 后台启动时先执行一次管理员校验，再消费 UI 命令。
+            admin_verify_seq: Cell::new(1),
+        }
     }
 
     /// 发送命令给后台运行时（非阻塞）。
     pub fn send(&self, cmd: AppCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        let reverifies_admin = matches!(
+            &cmd,
+            AppCommand::ReloadConfig { .. }
+                | AppCommand::TestServerConnection
+                | AppCommand::VerifyAdminKey
+        );
+        if self.cmd_tx.send(cmd).is_ok() && reverifies_admin {
+            self.admin_verify_seq
+                .set(self.admin_verify_seq.get().wrapping_add(1).max(1));
+        }
     }
 
     /// 尝试接收一条待处理的后台事件。
     pub fn try_recv(&self) -> Option<AppEvent> {
-        self.event_rx.try_recv().ok()
+        while let Ok(event) = self.event_rx.try_recv() {
+            match &event {
+                AppEvent::AdminStatusUpdated { verify_seq, .. }
+                | AppEvent::AdminActionFeedback { verify_seq, .. }
+                    if *verify_seq != self.admin_verify_seq.get() => {}
+                _ => return Some(event),
+            }
+        }
+        None
     }
 }
 
@@ -106,11 +129,34 @@ enum SyncKind {
 enum InternalMsg {
     RosterFetched {
         config_gen: u64,
+        req_id: u64,
         server_url: String,
         result: Result<RosterResponse, ApiError>,
     },
     RefreshRosterOnly {
         config_gen: u64,
+    },
+    InvalidatePublication {
+        config_gen: u64,
+        publication: RosterPublication,
+        error: String,
+    },
+    LobbyChecked {
+        config_gen: u64,
+        req_id: u64,
+        result: Result<Option<Vec<LobbyMemberQuery>>, String>,
+    },
+    LobbyScored {
+        config_gen: u64,
+        req_id: u64,
+        publication: RosterPublication,
+        result: Result<LobbyResolveResponse, String>,
+    },
+    RegistrationStatusFetched {
+        config_gen: u64,
+        generation: u64,
+        id: String,
+        result: Result<Option<LobbyRegistration>, String>,
     },
     ServerProbeFinished {
         config_gen: u64,
@@ -154,14 +200,11 @@ enum InternalMsg {
     },
     EnrollTaskFinished {
         config_gen: u64,
-        server_url: String,
         puuid: String,
         scope: FeedbackScope,
-        is_auto: bool,
         ok: bool,
-        confirmed_exists: bool,
+        pending_review: bool,
         message: String,
-        refreshed_roster: Option<RosterResponse>,
     },
 }
 
@@ -178,7 +221,6 @@ struct WorkerState {
     token: String,
     admin_token: String,
     auto_sync: bool,
-    auto_enroll_self: bool,
     uploader_name: String,
     client: Option<ServerClient>,
     admin_client: Option<ServerClient>,
@@ -187,13 +229,18 @@ struct WorkerState {
     event_tx: Sender<AppEvent>,
     internal_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
     cached_roster: Option<RosterResponse>,
-    auto_enrolled_puuids: HashSet<String>,
+    online_publication: Option<RosterPublication>,
     enroll_in_flight: HashSet<String>,
-    auto_enroll_failed_at: HashMap<String, Instant>,
     lcu: LcuStatus,
     last_puuid: Option<String>,
     last_phase: String,
+    roster_req_id: u64,
     lobby_req_id: u64,
+    last_lobby_check_id: u64,
+    custom_lobby_observed: bool,
+    lobby_scoring: Option<(u64, RosterPublication, Vec<LobbyMemberQuery>)>,
+    registration_watch: Option<(u64, String)>,
+    registration_poll_in_flight: bool,
     sync_busy: bool,
     pending_self_sync: bool,
     sync_retry_budget: u8,
@@ -240,7 +287,6 @@ impl WorkerState {
             token,
             admin_token,
             auto_sync: cfg.auto_sync,
-            auto_enroll_self: cfg.auto_enroll_self,
             uploader_name: cfg.uploader_name.trim().to_string(),
             client,
             admin_client,
@@ -249,13 +295,18 @@ impl WorkerState {
             event_tx,
             internal_tx,
             cached_roster,
-            auto_enrolled_puuids: HashSet::new(),
+            online_publication: None,
             enroll_in_flight: HashSet::new(),
-            auto_enroll_failed_at: HashMap::new(),
             lcu: LcuStatus::default(),
             last_puuid: None,
             last_phase: String::new(),
+            roster_req_id: 0,
             lobby_req_id: 0,
+            last_lobby_check_id: 0,
+            custom_lobby_observed: false,
+            lobby_scoring: None,
+            registration_watch: None,
+            registration_poll_in_flight: false,
             sync_busy: false,
             pending_self_sync: false,
             sync_retry_budget: 0,
@@ -289,6 +340,18 @@ impl WorkerState {
 
     fn is_configured(&self) -> bool {
         !self.server_url.is_empty() && (!self.token.is_empty() || !self.admin_token.is_empty())
+    }
+
+    fn can_balance(
+        &self,
+        publication: &RosterPublication,
+        run_id: &str,
+        roster_revision: i64,
+    ) -> bool {
+        self.server_connected
+            && self.online_publication.as_ref() == Some(publication)
+            && publication.run_id == run_id
+            && publication.roster_revision == roster_revision
     }
 
     fn require_verified_admin(&self, scope: FeedbackScope) -> Option<ServerClient> {
@@ -426,6 +489,7 @@ impl WorkerState {
         if self.admin_token.is_empty() {
             self.emit(AppEvent::AdminStatusUpdated {
                 config_gen,
+                verify_seq,
                 status: AdminAuthStatus {
                     configured: false,
                     verified: false,
@@ -438,6 +502,7 @@ impl WorkerState {
         let Some(client) = self.admin_client.clone() else {
             self.emit(AppEvent::AdminStatusUpdated {
                 config_gen,
+                verify_seq,
                 status: AdminAuthStatus {
                     configured: true,
                     verified: false,
@@ -449,6 +514,7 @@ impl WorkerState {
         };
         self.emit(AppEvent::AdminStatusUpdated {
             config_gen,
+            verify_seq,
             status: AdminAuthStatus {
                 configured: true,
                 verified: false,
@@ -486,10 +552,13 @@ impl WorkerState {
         });
     }
 
-    fn spawn_refresh_roster(&self) {
+    fn spawn_refresh_roster(&mut self) {
+        self.roster_req_id = self.roster_req_id.wrapping_add(1);
+        let req_id = self.roster_req_id;
         let config_gen = self.config_gen;
         let server_url = self.server_url.clone();
         let Some(client) = self.client.clone() else {
+            self.online_publication = None;
             if let Some(cache) = self.cached_roster.clone() {
                 self.emit(AppEvent::RosterUpdated {
                     config_gen,
@@ -509,6 +578,7 @@ impl WorkerState {
             let result = client.get_roster().await;
             let _ = itx.send(InternalMsg::RosterFetched {
                 config_gen,
+                req_id,
                 server_url,
                 result,
             });
@@ -528,6 +598,9 @@ impl WorkerState {
             };
             self.last_puuid = None;
             self.last_phase = String::new();
+            if prev_puuid.is_some() {
+                self.clear_live_lobby();
+            }
             self.emit(AppEvent::LcuUpdated(self.lcu.clone()));
             return;
         };
@@ -555,25 +628,12 @@ impl WorkerState {
         };
         self.last_puuid = Some(puuid.clone());
         self.last_phase = phase.clone();
+        if switched_account || (prev_phase == "Lobby" && phase != "Lobby") {
+            self.clear_live_lobby();
+        }
         self.emit(AppEvent::LcuUpdated(self.lcu.clone()));
-
         if phase == "Lobby" {
             self.spawn_resolve_lobby();
-        } else if prev_phase == "Lobby" {
-            self.lobby_req_id = self.lobby_req_id.wrapping_add(1).max(1);
-            let display_base = self
-                .cached_roster
-                .as_ref()
-                .map(|r| r.config.display_base)
-                .unwrap_or(1500);
-            self.emit(AppEvent::LobbyResolved {
-                config_gen: self.config_gen,
-                req_id: self.lobby_req_id,
-                in_custom_lobby: false,
-                members: Vec::new(),
-                display_base,
-                error: None,
-            });
         }
 
         if connected_changed || switched_account {
@@ -582,7 +642,6 @@ impl WorkerState {
         if connected_changed {
             self.spawn_load_asset_catalog();
         }
-        self.maybe_auto_enroll_self();
 
         if self.auto_sync
             && self.is_configured()
@@ -628,249 +687,287 @@ impl WorkerState {
         });
     }
 
-    fn spawn_enroll_task(&mut self, scope: FeedbackScope, is_auto: bool, req: CreatePlayerRequest) {
+    fn spawn_enroll_task(&mut self, scope: FeedbackScope, req: CreatePlayerRequest) {
         let puuid = req.puuid.trim().to_string();
-        let display_name = req.display_name.trim().to_string();
-        if puuid.is_empty() {
+        let config_gen = self.config_gen;
+        let fail = |message: &str| {
             self.emit(AppEvent::EnrollFinished {
-                config_gen: self.config_gen,
-                puuid,
+                config_gen,
+                puuid: puuid.clone(),
                 scope,
                 ok: false,
-                message: "缺少有效 PUUID，无法加入名单".to_string(),
-            });
-            return;
-        }
-        if req.platform_id.trim().is_empty() {
-            if !is_auto {
-                self.emit(AppEvent::EnrollFinished {
-                    config_gen: self.config_gen,
-                    puuid,
-                    scope,
-                    ok: false,
-                    message: "尚未探测到所属大区，请稍后重试".to_string(),
-                });
-            }
-            return;
+                pending_review: false,
+                message: message.to_owned(),
+            })
+        };
+        if puuid.is_empty() || req.platform_id.trim().is_empty() {
+            return fail("缺少有效 PUUID 或大区，无法加入名单");
         }
         let Some(client) = self.client.clone() else {
-            if !is_auto {
-                self.emit(AppEvent::EnrollFinished {
-                    config_gen: self.config_gen,
-                    puuid,
-                    scope,
-                    ok: false,
-                    message: "请先配置服务端地址与访问令牌".to_string(),
-                });
-            }
-            return;
+            return fail("请先配置服务端地址与访问令牌");
         };
         if !self.enroll_in_flight.insert(puuid.clone()) {
             return;
         }
-        let config_gen = self.config_gen;
-        let server_url = self.server_url.clone();
         let itx = self.internal_tx.clone();
         tokio::spawn(async move {
-            match client.create_player(&req).await {
-                Ok(_) => {
-                    let message = if is_auto {
-                        format!("已自动将当前账号「{display_name}」加入名单")
-                    } else {
-                        format!("已将「{display_name}」加入名单并完成评分重算")
-                    };
-                    let _ = itx.send(InternalMsg::EnrollTaskFinished {
-                        config_gen,
-                        server_url,
-                        puuid,
-                        scope,
-                        is_auto,
-                        ok: true,
-                        confirmed_exists: true,
-                        message,
-                        refreshed_roster: None,
-                    });
+            let name = &req.display_name;
+            let (ok, pending_review, message) = match client.create_player(&req).await {
+                Ok(profile) if profile.pending_review => {
+                    (true, true, PENDING_HISTORY_NOTICE.into())
                 }
+                Ok(_) => (true, false, format!("已将「{name}」加入名单")),
                 Err(err) if err.is_conflict() => {
-                    // 仅当刷新名单确认该 PUUID 已存在时，才把 409 冲突视作“已在名单”。
-                    match client.get_roster().await {
-                        Ok(roster) => {
-                            let exists = roster
-                                .players
-                                .iter()
-                                .any(|p| p.accounts.iter().any(|a| a.puuid == puuid));
-                            let (ok, message) = if exists {
-                                (
-                                    true,
-                                    format!("「{display_name}」已在名单中，已同步最新数据"),
-                                )
-                            } else {
-                                (
-                                    false,
-                                    format!("加入「{display_name}」失败：{}", err.message),
-                                )
-                            };
-                            let _ = itx.send(InternalMsg::EnrollTaskFinished {
-                                config_gen,
-                                server_url,
-                                puuid,
-                                scope,
-                                is_auto,
-                                ok,
-                                confirmed_exists: exists,
-                                message,
-                                refreshed_roster: Some(roster),
-                            });
-                        }
-                        Err(_) => {
-                            let _ = itx.send(InternalMsg::EnrollTaskFinished {
-                                config_gen,
-                                server_url,
-                                puuid,
-                                scope,
-                                is_auto,
-                                ok: false,
-                                confirmed_exists: false,
-                                message: err.message,
-                                refreshed_roster: None,
-                            });
-                        }
+                    // 409 也可能是其他冲突；只在名单确有相同账号时报告成功。
+                    if client.get_roster().await.is_ok_and(|roster| {
+                        roster
+                            .players
+                            .iter()
+                            .any(|p| p.accounts.iter().any(|a| a.puuid == puuid))
+                    }) {
+                        (true, false, format!("「{name}」已在名单中"))
+                    } else {
+                        (false, false, err.message)
                     }
                 }
-                Err(err) => {
-                    let _ = itx.send(InternalMsg::EnrollTaskFinished {
-                        config_gen,
-                        server_url,
-                        puuid,
-                        scope,
-                        is_auto,
-                        ok: false,
-                        confirmed_exists: false,
-                        message: err.message,
-                        refreshed_roster: None,
-                    });
-                }
-            }
+                Err(err) => (false, false, err.message),
+            };
+            let _ = itx.send(InternalMsg::EnrollTaskFinished {
+                config_gen,
+                puuid,
+                scope,
+                ok,
+                pending_review,
+                message,
+            });
         });
     }
 
-    fn maybe_auto_enroll_self(&mut self) {
-        if !self.auto_enroll_self || !self.is_configured() {
-            return;
+    fn on_enroll_finished(
+        &mut self,
+        puuid: String,
+        scope: FeedbackScope,
+        ok: bool,
+        pending_review: bool,
+        message: String,
+    ) {
+        self.enroll_in_flight.remove(&puuid);
+        self.emit(AppEvent::EnrollFinished {
+            config_gen: self.config_gen,
+            puuid,
+            scope,
+            ok,
+            pending_review,
+            message,
+        });
+        if ok && !pending_review {
+            self.spawn_refresh_roster();
         }
-        let Some(me) = self.lcu.summoner.clone() else {
-            return;
-        };
-        let Some(roster) = self.cached_roster.as_ref() else {
-            return;
-        };
-        if me.puuid.is_empty() || self.lcu.platform_id.trim().is_empty() {
-            return;
-        }
-        let already_in_roster = roster
-            .players
-            .iter()
-            .any(|p| p.accounts.iter().any(|a| a.puuid == me.puuid));
-        if already_in_roster {
-            self.auto_enrolled_puuids.insert(me.puuid.clone());
-            self.auto_enroll_failed_at.remove(&me.puuid);
-            return;
-        }
-        if self.auto_enrolled_puuids.contains(&me.puuid)
-            || self.enroll_in_flight.contains(&me.puuid)
-        {
-            return;
-        }
-        if let Some(failed_at) = self.auto_enroll_failed_at.get(&me.puuid) {
-            if failed_at.elapsed() < AUTO_ENROLL_RETRY_COOLDOWN {
-                return;
-            }
-        }
-        let req = CreatePlayerRequest {
-            display_name: me.full_name(),
-            note: None,
-            puuid: me.puuid,
-            platform_id: self.lcu.platform_id.clone(),
-            game_name: me.game_name,
-            tag_line: me.tag_line,
-        };
-        self.spawn_enroll_task(FeedbackScope::Global, true, req);
+    }
+
+    fn clear_live_lobby(&mut self) {
+        self.lobby_req_id = self.lobby_req_id.wrapping_add(1).max(1);
+        self.last_lobby_check_id = self.lobby_req_id;
+        self.custom_lobby_observed = false;
+        self.lobby_scoring = None;
+        self.emit(AppEvent::LobbyResolved {
+            config_gen: self.config_gen,
+            req_id: self.lobby_req_id,
+            publication: None,
+            result: Ok(None),
+        });
     }
 
     fn spawn_resolve_lobby(&mut self) {
+        if !self.lcu.connected || self.lcu.phase != "Lobby" {
+            self.clear_live_lobby();
+            return;
+        }
         self.lobby_req_id = self.lobby_req_id.wrapping_add(1).max(1);
         let config_gen = self.config_gen;
         let req_id = self.lobby_req_id;
-        let client = self.client.clone();
-        let cached = self.cached_roster.clone();
-        let tx = self.event_tx.clone();
+        let itx = self.internal_tx.clone();
         tokio::spawn(async move {
-            match get_custom_lobby_members().await {
-                Ok(Some(members)) => {
-                    let (resolved, display_base, error) = if let Some(client) = client {
-                        match client
-                            .resolve_lobby(&LobbyResolveRequest {
-                                members: members.clone(),
-                            })
-                            .await
-                        {
-                            Ok(resp) => (resp.members, resp.display_base, None),
-                            Err(err) => {
-                                let (list, base) = resolve_with_cache(members, cached.as_ref());
-                                (
-                                    list,
-                                    base,
-                                    Some(format!("服务端不可达，已用本地缓存解析房间: {err}")),
-                                )
-                            }
-                        }
-                    } else {
-                        let (list, base) = resolve_with_cache(members, cached.as_ref());
-                        (
-                            list,
-                            base,
-                            Some("未配置服务端，已用本地缓存解析房间".to_string()),
-                        )
-                    };
-                    let _ = tx.send(AppEvent::LobbyResolved {
-                        config_gen,
-                        req_id,
-                        in_custom_lobby: true,
-                        members: resolved,
-                        display_base,
-                        error,
-                    });
-                }
-                Ok(None) => {
-                    let display_base = cached
-                        .as_ref()
-                        .map(|r| r.config.display_base)
-                        .unwrap_or(1500);
-                    let _ = tx.send(AppEvent::LobbyResolved {
-                        config_gen,
-                        req_id,
-                        in_custom_lobby: false,
-                        members: Vec::new(),
-                        display_base,
-                        error: None,
-                    });
-                }
-                Err(err) => {
-                    let display_base = cached
-                        .as_ref()
-                        .map(|r| r.config.display_base)
-                        .unwrap_or(1500);
-                    let _ = tx.send(AppEvent::LobbyResolved {
-                        config_gen,
-                        req_id,
-                        in_custom_lobby: false,
-                        members: Vec::new(),
-                        display_base,
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
+            let result = get_custom_lobby_members().await;
+            let _ = itx.send(InternalMsg::LobbyChecked {
+                config_gen,
+                req_id,
+                result: result.map_err(|e| e.to_string()),
+            });
         });
+    }
+
+    fn watch_registration(&mut self, generation: u64, id: Option<String>) {
+        let next = id.map(|id| (generation, id));
+        if next != self.registration_watch {
+            self.registration_watch = next;
+            self.registration_poll_in_flight = false;
+            self.poll_registration_status();
+        }
+    }
+
+    fn poll_registration_status(&mut self) {
+        if self.registration_poll_in_flight
+            || !self.custom_lobby_observed
+            || !self.lcu.connected
+            || self.lcu.phase != "Lobby"
+        {
+            return;
+        }
+        let (Some(client), Some((generation, id))) =
+            (self.client.clone(), self.registration_watch.clone())
+        else {
+            return;
+        };
+        self.registration_poll_in_flight = true;
+        let config_gen = self.config_gen;
+        let itx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .registration_status(&id)
+                .await
+                .map_err(|err| err.message);
+            let _ = itx.send(InternalMsg::RegistrationStatusFetched {
+                config_gen,
+                generation,
+                id,
+                result,
+            });
+        });
+    }
+
+    fn on_registration_status_fetched(
+        &mut self,
+        generation: u64,
+        id: String,
+        result: Result<Option<LobbyRegistration>, String>,
+    ) {
+        if !self
+            .registration_watch
+            .as_ref()
+            .is_some_and(|(seq, target)| *seq == generation && *target == id)
+        {
+            return;
+        }
+        self.registration_poll_in_flight = false;
+        // 已离开房间时不更新 UI，回到自定义房间后重新查询。
+        if !self.custom_lobby_observed || !self.lcu.connected || self.lcu.phase != "Lobby" {
+            return;
+        }
+        self.emit(AppEvent::RegistrationStatusLoaded {
+            config_gen: self.config_gen,
+            generation,
+            id,
+            result,
+        });
+    }
+
+    fn on_lobby_checked(
+        &mut self,
+        req_id: u64,
+        result: Result<Option<Vec<LobbyMemberQuery>>, String>,
+    ) {
+        if req_id <= self.last_lobby_check_id {
+            return;
+        }
+        self.last_lobby_check_id = req_id;
+        let config_gen = self.config_gen;
+        let mut members = match result {
+            Ok(Some(members)) => members,
+            other => {
+                self.custom_lobby_observed = false;
+                self.lobby_scoring = None;
+                self.emit(AppEvent::LobbyResolved {
+                    config_gen,
+                    req_id,
+                    publication: None,
+                    result: other.map(|_| None),
+                });
+                return;
+            }
+        };
+        self.custom_lobby_observed = true;
+        self.poll_registration_status();
+        members.sort_by(|a, b| a.puuid.cmp(&b.puuid));
+        let publication = self.online_publication.clone();
+        // 同阵容、同批次只保留一条在飞请求；否则旧回包即使迟到也不能覆盖新观察。
+        if self
+            .lobby_scoring
+            .as_ref()
+            .is_some_and(|(_, stamp, pending)| {
+                Some(stamp) == publication.as_ref() && *pending == members
+            })
+        {
+            return;
+        }
+        let puuids = sorted_puuids(&members);
+        self.emit(AppEvent::LobbyObserved {
+            config_gen,
+            req_id,
+            puuids: puuids.clone(),
+        });
+        self.lobby_scoring = None;
+        let (Some(client), Some(publication)) = (self.client.clone(), publication) else {
+            return;
+        };
+        self.lobby_scoring = Some((req_id, publication.clone(), members.clone()));
+        let itx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .resolve_lobby(&LobbyResolveRequest { members })
+                .await
+                .map_err(|err| err.message)
+                .and_then(|resolved| {
+                    let mut ids: Vec<_> =
+                        resolved.members.iter().map(|m| m.puuid.clone()).collect();
+                    ids.sort_unstable();
+                    (ids == puuids)
+                        .then_some(resolved)
+                        .ok_or_else(|| "服务端返回的成员与当前房间不符，请重新识别".into())
+                });
+            let _ = itx.send(InternalMsg::LobbyScored {
+                config_gen,
+                req_id,
+                publication,
+                result,
+            });
+        });
+    }
+
+    fn on_lobby_scored(
+        &mut self,
+        req_id: u64,
+        publication: RosterPublication,
+        result: Result<LobbyResolveResponse, String>,
+    ) {
+        if !self
+            .lobby_scoring
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == req_id)
+        {
+            return;
+        }
+        self.lobby_scoring = None;
+        if self.online_publication.as_ref() == Some(&publication) {
+            self.emit(AppEvent::LobbyResolved {
+                config_gen: self.config_gen,
+                req_id,
+                publication: Some(publication),
+                result: result.map(Some),
+            });
+        }
+    }
+
+    fn invalidate_publication(&mut self, expected: &RosterPublication, error: String) {
+        if self.online_publication.as_ref() == Some(expected) {
+            self.online_publication = None;
+            self.lobby_scoring = None;
+            self.emit(AppEvent::RosterError {
+                config_gen: self.config_gen,
+                error,
+            });
+            self.spawn_refresh_roster();
+        }
     }
 
     fn spawn_sync_self(&mut self) {
@@ -1268,7 +1365,6 @@ impl WorkerState {
                 token,
                 admin_token,
                 auto_sync,
-                auto_enroll_self,
                 uploader_name,
             } => {
                 let next_url = server_url.trim().trim_end_matches('/').to_string();
@@ -1276,18 +1372,20 @@ impl WorkerState {
                 let next_admin = admin_token.trim().to_string();
                 let endpoint_changed = self.server_url != next_url
                     || self.token != next_token
-                    || (next_token.is_empty() && self.admin_token != next_admin);
+                    || self.admin_token != next_admin;
                 self.config_gen = config_gen;
-                self.admin_verify_seq = self.admin_verify_seq.wrapping_add(1).max(1);
                 self.admin_verified = false;
                 self.server_url = next_url;
                 self.token = next_token;
                 self.admin_token = next_admin;
                 self.auto_sync = auto_sync;
-                self.auto_enroll_self = auto_enroll_self;
                 self.uploader_name = uploader_name.trim().to_string();
                 if endpoint_changed {
                     self.cached_roster = load_roster_cache(&self.server_url);
+                    self.online_publication = None;
+                    self.lobby_scoring = None;
+                    self.registration_watch = None;
+                    self.registration_poll_in_flight = false;
                     self.server_connected = false;
                     self.server_probe_in_flight = false;
                     self.next_reconnect_probe_at = None;
@@ -1295,9 +1393,7 @@ impl WorkerState {
                     self.pending_self_sync =
                         self.auto_sync && self.lcu.connected && self.is_configured();
                     self.sync_retry_budget = 1;
-                    self.auto_enrolled_puuids.clear();
                     self.enroll_in_flight.clear();
-                    self.auto_enroll_failed_at.clear();
                 }
                 let effective_token = if self.token.is_empty() {
                     self.admin_token.as_str()
@@ -1312,18 +1408,13 @@ impl WorkerState {
             }
             AppCommand::UpdateSyncPreferences {
                 auto_sync,
-                auto_enroll_self,
                 uploader_name,
             } => {
                 let turned_on = !self.auto_sync && auto_sync;
                 self.auto_sync = auto_sync;
-                self.auto_enroll_self = auto_enroll_self;
                 self.uploader_name = uploader_name.trim().to_string();
                 if turned_on {
                     self.maybe_trigger_pending_self_sync();
-                }
-                if self.auto_enroll_self {
-                    self.maybe_auto_enroll_self();
                 }
             }
             AppCommand::TestServerConnection => {
@@ -1335,27 +1426,6 @@ impl WorkerState {
             AppCommand::SyncSelfMatches => self.spawn_sync_self(),
             AppCommand::SyncRosterMatches => self.spawn_sync_roster(),
             AppCommand::LoadFriends => self.spawn_load_friends(),
-            AppCommand::AutoEnrollSelf {
-                scope,
-                display_name,
-                puuid,
-                platform_id,
-                game_name,
-                tag_line,
-            } => {
-                self.spawn_enroll_task(
-                    scope,
-                    false,
-                    CreatePlayerRequest {
-                        display_name,
-                        note: None,
-                        puuid,
-                        platform_id,
-                        game_name,
-                        tag_line,
-                    },
-                );
-            }
             AppCommand::LoadPlayerRecord {
                 config_gen,
                 req_id,
@@ -1431,6 +1501,135 @@ impl WorkerState {
                 });
             }
             AppCommand::ResolveLiveLobby => self.spawn_resolve_lobby(),
+            AppCommand::WatchRegistration {
+                config_gen,
+                generation,
+                id,
+            } => {
+                if config_gen == self.config_gen {
+                    self.watch_registration(generation, id);
+                }
+            }
+            AppCommand::BalanceLobby {
+                req_id,
+                live,
+                publication,
+                request,
+            } => {
+                let config_gen = self.config_gen;
+                if !self.can_balance(&publication, &request.run_id, request.roster_revision) {
+                    self.emit(AppEvent::BalanceFinished {
+                        config_gen,
+                        req_id,
+                        publication,
+                        result: Err("名单批次未核实，请联网刷新名单后重新分组".into()),
+                    });
+                    return;
+                }
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                let itx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = client.ok_or("离线时无法计算分队")?;
+                        let expected = live.then(|| sorted_puuids(&request.members));
+                        if let Some(ids) = &expected {
+                            check_live_members(ids).await?;
+                        }
+                        let invalidate = |err: &ApiError| {
+                            let _ = itx.send(InternalMsg::InvalidatePublication {
+                                config_gen,
+                                publication: publication.clone(),
+                                error: err.message.clone(),
+                            });
+                        };
+                        let response = request_balance(&client, &request, &publication)
+                            .await
+                            .map_err(|err| {
+                                if err.is_conflict() {
+                                    invalidate(&err);
+                                }
+                                err.message
+                            })?;
+                        if let Some(ids) = &expected {
+                            check_live_members(ids).await?;
+                        }
+                        Ok(response)
+                    }
+                    .await;
+                    let _ = tx.send(AppEvent::BalanceFinished {
+                        config_gen,
+                        req_id,
+                        publication,
+                        result,
+                    });
+                });
+            }
+            AppCommand::RegisterLobby { req_id, request } => {
+                let config_gen = self.config_gen;
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = client.ok_or("请先连接服务端")?;
+                        if !get_current_platform_id()
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .eq_ignore_ascii_case(&request.platform_id)
+                        {
+                            return Err("大区已变更，请刷新房间后重新登记".into());
+                        }
+                        check_live_members(&request.puuids).await?;
+                        let registration = client
+                            .register_lobby(&request)
+                            .await
+                            .map_err(|e| e.message)?;
+                        // 保留已提交的登记 ID；若期间换人或退出，不把它显示为当前阵容的登记。
+                        let lineup_verified = check_live_members(&request.puuids).await.is_ok();
+                        Ok(RegistrationUpdate::Registered {
+                            registration,
+                            lineup_verified,
+                        })
+                    }
+                    .await;
+                    let _ = tx.send(AppEvent::RegistrationFinished {
+                        config_gen,
+                        req_id,
+                        result,
+                    });
+                });
+            }
+            AppCommand::CancelRegistration { req_id, id } => {
+                let config_gen = self.config_gen;
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = match client {
+                        Some(client) => match client.cancel_registration(&id).await {
+                            Ok(()) => Ok(RegistrationUpdate::Cancelled),
+                            Err(err) if err.status == Some(404) => Ok(RegistrationUpdate::Status {
+                                id,
+                                registration: None,
+                            }),
+                            Err(err) if err.is_conflict() => {
+                                match client.registration_status(&id).await {
+                                    Ok(registration) => {
+                                        Ok(RegistrationUpdate::Status { id, registration })
+                                    }
+                                    Err(err) => Ok(RegistrationUpdate::NoLongerOpen(err.message)),
+                                }
+                            }
+                            Err(err) => Err(err.message),
+                        },
+                        None => Err("请先连接服务端".into()),
+                    };
+                    let _ = tx.send(AppEvent::RegistrationFinished {
+                        config_gen,
+                        req_id,
+                        result,
+                    });
+                });
+            }
             AppCommand::CreatePlayer {
                 scope,
                 display_name,
@@ -1442,7 +1641,6 @@ impl WorkerState {
             } => {
                 self.spawn_enroll_task(
                     scope,
-                    false,
                     CreatePlayerRequest {
                         display_name,
                         note,
@@ -1470,16 +1668,16 @@ impl WorkerState {
                 tokio::spawn(async move {
                     match client.update_player(&player_id, &req).await {
                         Ok(_) => {
-                            let _ = tx.send(AppEvent::ActionFeedback {
+                            let _ = tx.send(AppEvent::AdminActionFeedback {
                                 config_gen,
-                                scope,
+                                verify_seq,
                                 ok: true,
                                 message: "已更新玩家信息".to_string(),
                             });
                             let _ = itx.send(InternalMsg::RefreshRosterOnly { config_gen });
                         }
                         Err(err) => {
-                            notify_admin_err(&tx, &itx, config_gen, verify_seq, scope, err);
+                            notify_admin_err(&tx, &itx, config_gen, verify_seq, err);
                         }
                     }
                 });
@@ -1499,16 +1697,18 @@ impl WorkerState {
                 tokio::spawn(async move {
                     match client.delete_player(&player_id).await {
                         Ok(()) => {
-                            let _ = tx.send(AppEvent::ActionFeedback {
+                            let _ = tx.send(AppEvent::AdminActionFeedback {
                                 config_gen,
-                                scope,
+                                verify_seq,
                                 ok: true,
-                                message: format!("已删除玩家「{display_name}」并重算榜单"),
+                                message: format!(
+                                    "已提交删除「{display_name}」的请求，历史变动需审核发布"
+                                ),
                             });
                             let _ = itx.send(InternalMsg::RefreshRosterOnly { config_gen });
                         }
                         Err(err) => {
-                            notify_admin_err(&tx, &itx, config_gen, verify_seq, scope, err);
+                            notify_admin_err(&tx, &itx, config_gen, verify_seq, err);
                         }
                     }
                 });
@@ -1538,22 +1738,27 @@ impl WorkerState {
                 };
                 tokio::spawn(async move {
                     match client.bind_account(&player_id, &req).await {
-                        Ok(_) => {
-                            let _ = tx.send(AppEvent::ActionFeedback {
+                        Ok(profile) => {
+                            let _ = tx.send(AppEvent::AdminActionFeedback {
                                 config_gen,
-                                scope,
+                                verify_seq,
                                 ok: true,
-                                message: "已绑定账号并重算历史评分".to_string(),
+                                message: if profile.pending_review {
+                                    PENDING_HISTORY_NOTICE
+                                } else {
+                                    "账号已绑定"
+                                }
+                                .into(),
                             });
                             let _ = itx.send(InternalMsg::RefreshRosterOnly { config_gen });
                         }
                         Err(err) => {
-                            notify_admin_err(&tx, &itx, config_gen, verify_seq, scope, err);
+                            notify_admin_err(&tx, &itx, config_gen, verify_seq, err);
                         }
                     }
                 });
             }
-            AppCommand::UnbindAccount { puuid, .. } => {
+            AppCommand::UnbindAccount { puuid, player_id } => {
                 let scope = FeedbackScope::Admin;
                 let Some(client) = self.require_verified_admin(scope) else {
                     return;
@@ -1563,18 +1768,18 @@ impl WorkerState {
                 let tx = self.event_tx.clone();
                 let itx = self.internal_tx.clone();
                 tokio::spawn(async move {
-                    match client.unbind_account(&puuid).await {
+                    match client.unbind_account(&puuid, &player_id).await {
                         Ok(()) => {
-                            let _ = tx.send(AppEvent::ActionFeedback {
+                            let _ = tx.send(AppEvent::AdminActionFeedback {
                                 config_gen,
-                                scope,
+                                verify_seq,
                                 ok: true,
-                                message: "已解绑账号并重算历史评分".to_string(),
+                                message: "已提交解绑，历史变动需审核发布".to_string(),
                             });
                             let _ = itx.send(InternalMsg::RefreshRosterOnly { config_gen });
                         }
                         Err(err) => {
-                            notify_admin_err(&tx, &itx, config_gen, verify_seq, scope, err);
+                            notify_admin_err(&tx, &itx, config_gen, verify_seq, err);
                         }
                     }
                 });
@@ -1595,118 +1800,13 @@ impl WorkerState {
                     });
                 });
             }
-            AppCommand::UpdateScoringConfig { config } => {
-                let scope = FeedbackScope::Admin;
-                let Some(client) = self.require_verified_admin(scope) else {
-                    return;
-                };
+            AppCommand::AdminV2(req) => {
+                let client = self.require_verified_admin(FeedbackScope::Admin);
+                let tx = self.event_tx.clone();
                 let config_gen = self.config_gen;
-                let verify_seq = self.admin_verify_seq;
-                let tx = self.event_tx.clone();
-                let itx = self.internal_tx.clone();
                 tokio::spawn(async move {
-                    match client.update_config(&config).await {
-                        Ok(_) => {
-                            let _ = tx.send(AppEvent::ActionFeedback {
-                                config_gen,
-                                scope,
-                                ok: true,
-                                message: "评分规则已保存并完成全量重算".to_string(),
-                            });
-                            let _ = itx.send(InternalMsg::RefreshRosterOnly { config_gen });
-                        }
-                        Err(err) => {
-                            notify_admin_err(&tx, &itx, config_gen, verify_seq, scope, err);
-                        }
-                    }
-                });
-            }
-            AppCommand::RecomputeRatings => {
-                let scope = FeedbackScope::Admin;
-                let Some(client) = self.require_verified_admin(scope) else {
-                    return;
-                };
-                let config_gen = self.config_gen;
-                let verify_seq = self.admin_verify_seq;
-                let tx = self.event_tx.clone();
-                let itx = self.internal_tx.clone();
-                tokio::spawn(async move {
-                    match client.recompute().await {
-                        Ok(_) => {
-                            let _ = tx.send(AppEvent::ActionFeedback {
-                                config_gen,
-                                scope,
-                                ok: true,
-                                message: "已完成全量历史对局重算".to_string(),
-                            });
-                            let _ = itx.send(InternalMsg::RefreshRosterOnly { config_gen });
-                        }
-                        Err(err) => {
-                            notify_admin_err(&tx, &itx, config_gen, verify_seq, scope, err);
-                        }
-                    }
-                });
-            }
-            AppCommand::OverrideMatch {
-                config_gen,
-                req_id,
-                platform_id,
-                game_id,
-                manual_override,
-            } => {
-                if config_gen != self.config_gen {
-                    return;
-                }
-                let scope = if req_id != 0 {
-                    FeedbackScope::RecordDetail
-                } else {
-                    FeedbackScope::Admin
-                };
-                let Some(client) = self.require_verified_admin(scope) else {
-                    self.emit(AppEvent::MatchOverridden {
-                        config_gen,
-                        req_id,
-                        platform_id,
-                        game_id,
-                        result: Box::new(Err(
-                            "管理员密钥未通过服务端校验或已失效，请在设置中重新校验".to_string(),
-                        )),
-                    });
-                    return;
-                };
-                let verify_seq = self.admin_verify_seq;
-                let tx = self.event_tx.clone();
-                let itx = self.internal_tx.clone();
-                let req = MatchOverrideRequest { manual_override };
-                tokio::spawn(async move {
-                    match client.override_match(&platform_id, game_id, &req).await {
-                        Ok(detail) => {
-                            let _ = tx.send(AppEvent::MatchOverridden {
-                                config_gen,
-                                req_id,
-                                platform_id,
-                                game_id,
-                                result: Box::new(Ok(detail)),
-                            });
-                            let _ = tx.send(AppEvent::ActionFeedback {
-                                config_gen,
-                                scope,
-                                ok: true,
-                                message: format!("已更新对局 #{game_id} 计入状态并重算评分"),
-                            });
-                            let _ = itx.send(InternalMsg::RefreshRosterOnly { config_gen });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(AppEvent::MatchOverridden {
-                                config_gen,
-                                req_id,
-                                platform_id,
-                                game_id,
-                                result: Box::new(Err(err.message.clone())),
-                            });
-                            notify_admin_err(&tx, &itx, config_gen, verify_seq, scope, err);
-                        }
-                    }
+                    let resp = crate::admin_v2::execute(client, config_gen, req).await;
+                    let _ = tx.send(AppEvent::AdminV2(resp));
                 });
             }
             AppCommand::RequestIcon { icon_gen, key } => self.spawn_icon(icon_gen, key),
@@ -1809,26 +1909,34 @@ async fn run_loop(
                 match msg {
                     InternalMsg::RosterFetched {
                         config_gen,
+                        req_id,
                         server_url,
                         result,
                     } => {
-                        if config_gen != state.config_gen {
+                        if config_gen != state.config_gen || req_id != state.roster_req_id {
                             continue;
                         }
                         match result {
                             Ok(roster) => {
+                                if state.online_publication.as_ref().is_some_and(|p| p.roster_revision > roster.roster_revision) {
+                                    state.emit(AppEvent::RosterError {config_gen, error: "服务端名单版本落后于当前发布，请刷新后重试".into()});
+                                    state.online_publication = None;
+                                    continue;
+                                }
                                 if let Err(err) = save_roster_cache(&server_url, &roster) {
                                     tracing::warn!("写入离线名单快照失败: {err}");
                                 }
                                 state.cached_roster = Some(roster.clone());
+                                state.online_publication = Some(RosterPublication::from(&roster));
                                 state.emit(AppEvent::RosterUpdated {
                                     config_gen,
                                     roster,
                                     from_offline_cache: false,
                                 });
-                                state.maybe_auto_enroll_self();
                             }
                             Err(err) => {
+                                state.online_publication = None;
+                                state.lobby_scoring = None;
                                 if let Some(cache) = state.cached_roster.clone() {
                                     state.emit(AppEvent::RosterUpdated {
                                         config_gen,
@@ -1848,6 +1956,26 @@ async fn run_loop(
                             state.spawn_refresh_roster();
                         }
                     }
+                    InternalMsg::InvalidatePublication { config_gen, publication, error } => {
+                        if config_gen == state.config_gen {
+                            state.invalidate_publication(&publication, error);
+                        }
+                    }
+                    InternalMsg::LobbyChecked { config_gen, req_id, result } => {
+                        if config_gen == state.config_gen {
+                            state.on_lobby_checked(req_id, result);
+                        }
+                    }
+                    InternalMsg::LobbyScored { config_gen, req_id, publication, result } => {
+                        if config_gen == state.config_gen {
+                            state.on_lobby_scored(req_id, publication, result);
+                        }
+                    }
+                    InternalMsg::RegistrationStatusFetched { config_gen, generation, id, result } => {
+                        if config_gen == state.config_gen {
+                            state.on_registration_status_fetched(generation, id, result);
+                        }
+                    }
                     InternalMsg::ServerProbeFinished {
                         config_gen,
                         probe_seq,
@@ -1859,6 +1987,10 @@ async fn run_loop(
                         state.server_probe_in_flight = false;
                         let connected = status.connected;
                         state.server_connected = connected;
+                        if !connected {
+                            state.online_publication = None;
+                            state.lobby_scoring = None;
+                        }
                         state.emit(AppEvent::ServerStatusUpdated {
                             config_gen,
                             probe_seq,
@@ -2046,7 +2178,7 @@ async fn run_loop(
                     } => {
                         if config_gen == state.config_gen && verify_seq == state.admin_verify_seq {
                             state.admin_verified = status.verified;
-                            state.emit(AppEvent::AdminStatusUpdated { config_gen, status });
+                            state.emit(AppEvent::AdminStatusUpdated { config_gen, verify_seq, status });
                         }
                     }
                     InternalMsg::AdminAuthRevoked {
@@ -2061,6 +2193,7 @@ async fn run_loop(
                             state.admin_verified = false;
                             state.emit(AppEvent::AdminStatusUpdated {
                                 config_gen,
+                                verify_seq,
                                 status: AdminAuthStatus {
                                     configured: !state.admin_token.is_empty(),
                                     verified: false,
@@ -2072,47 +2205,16 @@ async fn run_loop(
                     }
                     InternalMsg::EnrollTaskFinished {
                         config_gen,
-                        server_url,
                         puuid,
                         scope,
-                        is_auto,
                         ok,
-                        confirmed_exists,
+                        pending_review,
                         message,
-                        refreshed_roster,
                     } => {
                         if config_gen != state.config_gen {
                             continue;
                         }
-                        state.enroll_in_flight.remove(&puuid);
-                        if confirmed_exists {
-                            state.auto_enrolled_puuids.insert(puuid.clone());
-                            state.auto_enroll_failed_at.remove(&puuid);
-                        } else if !ok && is_auto {
-                            state.auto_enroll_failed_at.insert(puuid.clone(), Instant::now());
-                        }
-                        let had_refreshed_roster = refreshed_roster.is_some();
-                        if let Some(roster) = refreshed_roster {
-                            if let Err(err) = save_roster_cache(&server_url, &roster) {
-                                tracing::warn!("写入离线名单快照失败: {err}");
-                            }
-                            state.cached_roster = Some(roster.clone());
-                            state.emit(AppEvent::RosterUpdated {
-                                config_gen,
-                                roster,
-                                from_offline_cache: false,
-                            });
-                        }
-                        state.emit(AppEvent::EnrollFinished {
-                            config_gen,
-                            puuid,
-                            scope,
-                            ok,
-                            message,
-                        });
-                        if ok && !had_refreshed_roster {
-                            state.spawn_refresh_roster();
-                        }
+                        state.on_enroll_finished(puuid, scope, ok, pending_review, message);
                     }
                 }
             }
@@ -2226,6 +2328,8 @@ async fn sync_accounts(
     let mut total_updated = 0_usize;
     let mut total_valid = 0_usize;
     let mut total_skipped = 0_usize;
+    let mut pending_review = 0;
+    let mut conflicts = 0;
     let mut failed_accounts = 0_usize;
     let mut last_err: Option<String> = None;
     let mut has_retryable_server_err = false;
@@ -2295,11 +2399,13 @@ async fn sync_accounts(
                 batch.push(payload);
                 if batch.len() >= INGEST_BATCH_SIZE {
                     match flush_ingest(client, &mut batch, uploader.clone()).await {
-                        Ok((ins, upd, val, skp)) => {
-                            total_inserted += ins;
-                            total_updated += upd;
-                            total_valid += val;
-                            total_skipped += skp;
+                        Ok(resp) => {
+                            total_inserted += resp.inserted;
+                            total_updated += resp.updated_existing;
+                            total_valid += resp.valid_custom;
+                            total_skipped += resp.skipped_existing;
+                            pending_review += resp.pending_review;
+                            conflicts += resp.conflicts;
                         }
                         Err(err) => {
                             account_outcome.record_server_error(&account_label, &err);
@@ -2310,11 +2416,13 @@ async fn sync_accounts(
         }
         if !batch.is_empty() {
             match flush_ingest(client, &mut batch, uploader.clone()).await {
-                Ok((ins, upd, val, skp)) => {
-                    total_inserted += ins;
-                    total_updated += upd;
-                    total_valid += val;
-                    total_skipped += skp;
+                Ok(resp) => {
+                    total_inserted += resp.inserted;
+                    total_updated += resp.updated_existing;
+                    total_valid += resp.valid_custom;
+                    total_skipped += resp.skipped_existing;
+                    pending_review += resp.pending_review;
+                    conflicts += resp.conflicts;
                 }
                 Err(err) => {
                     account_outcome.record_server_error(&account_label, &err);
@@ -2328,7 +2436,7 @@ async fn sync_accounts(
         );
     }
 
-    finalize_sync_report(
+    let mut report = finalize_sync_report(
         total,
         total_inserted,
         total_updated,
@@ -2337,79 +2445,64 @@ async fn sync_accounts(
         failed_accounts,
         last_err,
         has_retryable_server_err,
-    )
+    );
+    if pending_review > 0 || conflicts > 0 {
+        report
+            .summary
+            .push_str(&format!("，待审核 {pending_review}，冲突 {conflicts}"));
+    }
+    report
 }
 
 async fn flush_ingest(
     client: &ServerClient,
     batch: &mut Vec<MatchIngestPayload>,
     uploaded_by: Option<String>,
-) -> Result<(usize, usize, usize, usize), ApiError> {
-    let resp = client
+) -> Result<IngestResponse, ApiError> {
+    client
         .ingest_matches(&IngestRequest {
             matches: std::mem::take(batch),
             uploaded_by,
         })
-        .await?;
-    Ok((
-        resp.inserted,
-        resp.updated_existing,
-        resp.valid_custom,
-        resp.skipped_existing,
-    ))
+        .await
 }
 
-fn resolve_with_cache(
-    members: Vec<LobbyMemberQuery>,
-    cached: Option<&RosterResponse>,
-) -> (Vec<ResolvedLobbyMember>, i32) {
-    let display_base = cached.map(|r| r.config.display_base).unwrap_or(1500);
-    let mut by_puuid = HashMap::new();
-    if let Some(roster) = cached {
-        for player in &roster.players {
-            for acc in &player.accounts {
-                by_puuid.insert(acc.puuid.as_str(), player);
-            }
-        }
+fn sorted_puuids(members: &[LobbyMemberQuery]) -> Vec<String> {
+    let mut puuids: Vec<_> = members.iter().map(|m| m.puuid.clone()).collect();
+    puuids.sort_unstable();
+    puuids
+}
+
+async fn request_balance(
+    client: &ServerClient,
+    request: &zhenxin_core::BalanceRequest,
+    expected: &RosterPublication,
+) -> Result<zhenxin_core::BalanceResponse, ApiError> {
+    let result = client.balance(request).await?;
+    if !expected.matches(&result.run_id, &result.rule_version, result.roster_revision) {
+        return Err(ApiError {
+            status: Some(409),
+            ..ApiError::other("评分或名单批次已变化，请刷新后重新分组")
+        });
     }
-    let list = members
-        .into_iter()
-        .map(|m| {
-            let account_label = if m.tag_line.is_empty() {
-                m.game_name.clone()
-            } else {
-                format!("{}#{}", m.game_name, m.tag_line)
-            };
-            if let Some(p) = by_puuid.get(m.puuid.as_str()) {
-                ResolvedLobbyMember {
-                    puuid: m.puuid,
-                    player_id: Some(p.id.clone()),
-                    display_name: p.display_name.clone(),
-                    account_label,
-                    is_roster_member: true,
-                    score: p.rating.display_score,
-                    mu: p.rating.mu,
-                    sigma: p.rating.sigma,
-                    confidence: p.rating.confidence,
-                    games_count: p.rating.games_count,
-                }
-            } else {
-                ResolvedLobbyMember {
-                    puuid: m.puuid,
-                    player_id: None,
-                    display_name: account_label.clone(),
-                    account_label,
-                    is_roster_member: false,
-                    score: display_base,
-                    mu: DEFAULT_MU,
-                    sigma: DEFAULT_SIGMA,
-                    confidence: ConfidenceLevel::Provisional,
-                    games_count: 0,
-                }
-            }
-        })
-        .collect();
-    (list, display_base)
+    Ok(result)
+}
+
+async fn check_live_members(expected: &[String]) -> Result<(), String> {
+    if get_phase().await.map_err(|e| e.to_string())? != "Lobby" {
+        return Err("已离开实时房间，请重新识别".into());
+    }
+    let members = get_custom_lobby_members()
+        .await
+        .map_err(|e| e.to_string())?;
+    if members
+        .as_deref()
+        .is_some_and(|current| sorted_puuids(current) == expected)
+    {
+        Ok(())
+    } else {
+        Err("实时房间成员已变更，请重新识别".into())
+    }
 }
 
 fn notify_admin_err(
@@ -2417,7 +2510,6 @@ fn notify_admin_err(
     itx: &tokio_mpsc::UnboundedSender<InternalMsg>,
     config_gen: u64,
     verify_seq: u64,
-    scope: FeedbackScope,
     err: ApiError,
 ) {
     if err.is_auth_failure() {
@@ -2427,9 +2519,9 @@ fn notify_admin_err(
             reason: err.message.clone(),
         });
     }
-    let _ = tx.send(AppEvent::ActionFeedback {
+    let _ = tx.send(AppEvent::AdminActionFeedback {
         config_gen,
-        scope,
+        verify_seq,
         ok: false,
         message: err.message,
     });
@@ -2487,6 +2579,476 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    fn synthetic_worker(
+        cache: Option<RosterResponse>,
+    ) -> (
+        WorkerState,
+        Receiver<AppEvent>,
+        tokio_mpsc::UnboundedReceiver<InternalMsg>,
+    ) {
+        let (event_tx, event_rx) = mpsc::channel();
+        let (internal_tx, internal_rx) = tokio_mpsc::unbounded_channel();
+        (
+            WorkerState::new(AppConfig::default(), cache, event_tx, internal_tx),
+            event_rx,
+            internal_rx,
+        )
+    }
+
+    fn synthetic_roster(revision: i64) -> RosterResponse {
+        RosterResponse {
+            api_version: zhenxin_core::API_VERSION,
+            run_id: "same-run".into(),
+            rule_version: "rules-v2".into(),
+            roster_revision: revision,
+            ..Default::default()
+        }
+    }
+
+    async fn json_server(
+        replies: Vec<(&'static str, serde_json::Value)>,
+    ) -> (ServerClient, tokio::task::JoinHandle<()>) {
+        http_server(
+            replies
+                .into_iter()
+                .map(|(line, value)| (line, "200 OK", value))
+                .collect(),
+        )
+        .await
+    }
+
+    async fn http_server(
+        replies: Vec<(&'static str, &'static str, serde_json::Value)>,
+    ) -> (ServerClient, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = ServerClient::loopback(listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            for (expected, status, data) in replies {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim_end(), expected);
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            len = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                stream.read_exact(&mut vec![0; len]).await.unwrap();
+                let body = data.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (client, task)
+    }
+
+    #[test]
+    fn v2_worker_does_not_balance_from_cache_or_a_superseded_publication() {
+        let roster = synthetic_roster(7);
+        let expected = RosterPublication::from(&roster);
+        let (mut worker, _, _) = synthetic_worker(Some(roster));
+        worker.server_connected = true;
+        assert!(!worker.can_balance(&expected, "same-run", 7));
+        worker.online_publication = Some(expected.clone());
+        assert!(worker.can_balance(&expected, "same-run", 7));
+        assert!(!worker.can_balance(&expected, "same-run", 6));
+        assert!(!worker.can_balance(&expected, "different-run", 7));
+        worker.online_publication.as_mut().unwrap().roster_revision += 1;
+        assert!(!worker.can_balance(&expected, "same-run", 7));
+    }
+
+    #[test]
+    fn v2_worker_drops_late_lobby_checks_and_old_scores_even_with_same_run_id() {
+        let (mut worker, events, _) = synthetic_worker(None);
+        let lineup = vec![LobbyMemberQuery {
+            puuid: "new-account".into(),
+            ..Default::default()
+        }];
+        worker.on_lobby_checked(5, Ok(Some(lineup.clone())));
+        worker.on_lobby_checked(4, Ok(None));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AppEvent::LobbyObserved { req_id: 5, .. }
+        ));
+        assert!(events.try_recv().is_err());
+
+        let old = RosterPublication::from(&synthetic_roster(6));
+        let current = RosterPublication::from(&synthetic_roster(7));
+        worker.online_publication = Some(current.clone());
+        worker.lobby_scoring = Some((5, old.clone(), lineup.clone()));
+        worker.on_lobby_scored(5, old, Ok(LobbyResolveResponse::default()));
+        assert!(events.try_recv().is_err());
+
+        worker.lobby_scoring = Some((6, current.clone(), lineup));
+        worker.on_lobby_scored(5, current.clone(), Ok(LobbyResolveResponse::default()));
+        assert!(events.try_recv().is_err());
+        worker.on_lobby_scored(6, current, Ok(LobbyResolveResponse::default()));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AppEvent::LobbyResolved { req_id: 6, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn v2_balance_checks_response_stamp_or_conflict_without_fetching_roster() {
+        let expected = RosterPublication::from(&synthetic_roster(7));
+        let request = zhenxin_core::BalanceRequest {
+            run_id: expected.run_id.clone(),
+            roster_revision: expected.roster_revision,
+            ..Default::default()
+        };
+        let path = "POST /api/v2/lobby/balance HTTP/1.1";
+        let reply = |run_id, rule_version, roster_revision| {
+            serde_json::json!({
+                "runId": run_id, "ruleVersion": rule_version, "rosterRevision": roster_revision, "plans": [],
+            })
+        };
+        let (client, server) = http_server(vec![
+            (path, "200 OK", reply("same-run", "rules-v2", 7)),
+            (path, "200 OK", reply("other-run", "rules-v2", 7)),
+            (path, "200 OK", reply("same-run", "other-rules", 7)),
+            (path, "200 OK", reply("same-run", "rules-v2", 8)),
+            (
+                path,
+                "409 Conflict",
+                serde_json::json!({"error":"名单版本变化"}),
+            ),
+        ])
+        .await;
+        assert!(request_balance(&client, &request, &expected).await.is_ok());
+        for _ in 0..4 {
+            assert!(request_balance(&client, &request, &expected)
+                .await
+                .unwrap_err()
+                .is_conflict());
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_balance_conflict_refreshes_only_the_publication_that_was_requested() {
+        let expected = RosterPublication::from(&synthetic_roster(7));
+        let newer = RosterPublication::from(&synthetic_roster(8));
+        let (mut worker, events, mut internal) = synthetic_worker(None);
+        let (client, server) = http_server(vec![
+            (
+                "POST /api/v2/lobby/balance HTTP/1.1",
+                "409 Conflict",
+                serde_json::Value::Null,
+            ),
+            (
+                "GET /api/v2/roster HTTP/1.1",
+                "200 OK",
+                serde_json::to_value(synthetic_roster(8)).unwrap(),
+            ),
+        ])
+        .await;
+        worker.server_connected = true;
+        worker.online_publication = Some(expected.clone());
+        worker.client = Some(client);
+        worker.handle_command(AppCommand::BalanceLobby {
+            req_id: 1,
+            live: false,
+            publication: expected.clone(),
+            request: zhenxin_core::BalanceRequest {
+                run_id: expected.run_id.clone(),
+                roster_revision: expected.roster_revision,
+                ..Default::default()
+            },
+        });
+        let Some(InternalMsg::InvalidatePublication {
+            publication, error, ..
+        }) = tokio::time::timeout(Duration::from_secs(5), internal.recv())
+            .await
+            .unwrap()
+        else {
+            panic!("expected publication invalidation");
+        };
+        assert_eq!(publication, expected);
+        worker.online_publication = Some(newer.clone());
+        worker.invalidate_publication(&publication, error.clone());
+        assert_eq!(worker.online_publication, Some(newer));
+        assert_eq!(worker.roster_req_id, 0);
+        worker.online_publication = Some(expected);
+        worker.invalidate_publication(&publication, error);
+        assert!(worker.online_publication.is_none());
+        assert_eq!(worker.roster_req_id, 1);
+        let message = tokio::time::timeout(Duration::from_secs(5), internal.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(message, InternalMsg::RosterFetched { result: Ok(roster), .. } if roster.roster_revision == 8)
+        );
+        assert!(events
+            .try_iter()
+            .any(|ev| matches!(ev, AppEvent::RosterError { .. })));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_registration_poll_is_single_flight_and_distinguishes_not_found_from_failure() {
+        let (mut worker, events, mut internal) = synthetic_worker(None);
+        let path = "GET /api/v2/lobby/registrations/reg%2Fid HTTP/1.1";
+        let (client, server) = http_server(vec![
+            (path, "503 Service Unavailable", serde_json::Value::Null),
+            (path, "404 Not Found", serde_json::Value::Null),
+        ])
+        .await;
+        worker.client = Some(client);
+        worker.lcu.connected = true;
+        worker.lcu.phase = "Lobby".into();
+        worker.watch_registration(4, Some("reg/id".into()));
+        assert!(!worker.registration_poll_in_flight);
+        worker.on_lobby_checked(1, Ok(Some(Vec::new())));
+        assert!(worker.registration_poll_in_flight);
+        worker.poll_registration_status();
+        worker.on_registration_status_fetched(3, "reg/id".into(), Ok(None));
+        assert!(worker.registration_poll_in_flight);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AppEvent::LobbyObserved { .. }
+        ));
+        for expect_missing in [false, true] {
+            let message = tokio::time::timeout(Duration::from_secs(5), internal.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let InternalMsg::RegistrationStatusFetched {
+                generation,
+                id,
+                result,
+                ..
+            } = message
+            else {
+                panic!("expected registration status");
+            };
+            assert_eq!(matches!(&result, Ok(None)), expect_missing);
+            assert_eq!(result.is_err(), !expect_missing);
+            worker.on_registration_status_fetched(generation, id, result);
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                AppEvent::RegistrationStatusLoaded { generation: 4, .. }
+            ));
+            if !expect_missing {
+                worker.poll_registration_status();
+            }
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_registration_cancel_conflict_queries_actual_terminal_state() {
+        let (mut worker, events, _) = synthetic_worker(None);
+        let registration = LobbyRegistration {
+            id: "reg/id".into(),
+            state: "matched".into(),
+            game_id: Some(42),
+            ..Default::default()
+        };
+        let (client, server) = http_server(vec![
+            (
+                "DELETE /api/v2/lobby/registrations/reg%2Fid HTTP/1.1",
+                "409 Conflict",
+                serde_json::Value::Null,
+            ),
+            (
+                "GET /api/v2/lobby/registrations/reg%2Fid HTTP/1.1",
+                "200 OK",
+                serde_json::to_value(&registration).unwrap(),
+            ),
+        ])
+        .await;
+        worker.client = Some(client);
+        worker.handle_command(AppCommand::CancelRegistration {
+            req_id: 8,
+            id: "reg/id".into(),
+        });
+        server.await.unwrap();
+        let event =
+            tokio::task::spawn_blocking(move || events.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(event, AppEvent::RegistrationFinished {
+            req_id: 8,
+            result: Ok(RegistrationUpdate::Status { id, registration: Some(reg) }),
+            ..
+        } if id == "reg/id" && reg == registration));
+    }
+
+    #[tokio::test]
+    async fn v2_explicit_pending_enrollment_emits_review_feedback_without_publishing() {
+        let profile = zhenxin_core::PlayerProfile {
+            pending_review: true,
+            ..Default::default()
+        };
+        let (client, server) = json_server(vec![(
+            "POST /api/v2/roster/players HTTP/1.1",
+            serde_json::to_value(profile).unwrap(),
+        )])
+        .await;
+        let (mut worker, events, mut internal) = synthetic_worker(None);
+        worker.client = Some(client);
+        worker.spawn_enroll_task(
+            FeedbackScope::Room,
+            CreatePlayerRequest {
+                display_name: "synthetic participant".into(),
+                note: None,
+                puuid: "synthetic-puuid".into(),
+                platform_id: "TEST".into(),
+                game_name: "synthetic".into(),
+                tag_line: "test".into(),
+            },
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(5), internal.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let InternalMsg::EnrollTaskFinished {
+            puuid,
+            scope,
+            ok,
+            pending_review,
+            message,
+            ..
+        } = msg
+        else {
+            panic!("expected enrollment completion");
+        };
+        worker.on_enroll_finished(puuid, scope, ok, pending_review, message);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AppEvent::EnrollFinished { scope: FeedbackScope::Room, ok: true, pending_review: true, message, .. }
+                if message.contains("待管理员") && !message.contains("加入名单")
+        ));
+        assert_eq!(worker.roster_req_id, 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_unbind_command_requires_and_encodes_the_expected_owner() {
+        let (client, server) = json_server(vec![(
+            "DELETE /api/v2/roster/accounts/account%2Fid?expectedPlayerId=%E7%8E%A9%E5%AE%B6%20%2B%26%3F HTTP/1.1",
+            serde_json::Value::Null,
+        )])
+        .await;
+        assert!(client.unbind_account("account/id", "  ").await.is_err());
+        let (mut worker, events, mut internal) = synthetic_worker(None);
+        worker.admin_verified = true;
+        worker.admin_client = Some(client);
+        worker.handle_command(AppCommand::UnbindAccount {
+            puuid: "account/id".into(),
+            player_id: "玩家 +&?".into(),
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), internal.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, InternalMsg::RefreshRosterOnly { .. }));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AppEvent::AdminActionFeedback { ok: true, .. }
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_reverification_revokes_old_worker_authority_before_reply() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (mut worker, events, _) = synthetic_worker(None);
+        worker.admin_verified = true;
+        worker.admin_token = "synthetic-test-token".into();
+        worker.admin_client = Some(ServerClient::loopback(listener.local_addr().unwrap()));
+        worker.spawn_verify_admin();
+        assert!(!worker.admin_verified);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AppEvent::AdminStatusUpdated {
+                status: AdminAuthStatus {
+                    verified: false,
+                    checking: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(worker
+            .require_verified_admin(FeedbackScope::Admin)
+            .is_none());
+    }
+
+    #[test]
+    fn admin_reverification_drops_queued_authority_and_feedback_from_old_session() {
+        let (cmd_tx, mut commands) = tokio_mpsc::unbounded_channel();
+        let (events, event_rx) = mpsc::channel();
+        let runtime = RuntimeHandle {
+            cmd_tx,
+            event_rx,
+            admin_verify_seq: Cell::new(1),
+        };
+        events
+            .send(AppEvent::AdminStatusUpdated {
+                config_gen: 1,
+                verify_seq: 1,
+                status: AdminAuthStatus {
+                    verified: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        events
+            .send(AppEvent::AdminActionFeedback {
+                config_gen: 1,
+                verify_seq: 1,
+                ok: true,
+                message: "old feedback".into(),
+            })
+            .unwrap();
+        runtime.send(AppCommand::VerifyAdminKey);
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            AppCommand::VerifyAdminKey
+        ));
+        assert!(runtime.try_recv().is_none());
+        events
+            .send(AppEvent::AdminStatusUpdated {
+                config_gen: 1,
+                verify_seq: 2,
+                status: AdminAuthStatus {
+                    checking: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            runtime.try_recv().unwrap(),
+            AppEvent::AdminStatusUpdated { verify_seq: 2, .. }
+        ));
+    }
 
     #[test]
     fn account_sync_batches_count_as_one_failed_account_and_classify_retryable() {
