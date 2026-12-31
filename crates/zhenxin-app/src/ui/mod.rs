@@ -5,7 +5,7 @@ pub mod sidebar;
 pub mod statusbar;
 pub mod titlebar;
 
-use crate::theme::Palette;
+use crate::{state::RatingWork, theme::Palette};
 use gpui::{div, px, Div, FontWeight, Hsla, ParentElement as _, Styled as _};
 use zhenxin_core::ConfidenceLevel;
 
@@ -47,4 +47,13 @@ pub fn badge_pill_sized(label: impl Into<String>, bg: Hsla, fg: Hsla, fs: f32) -
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(text)
+}
+
+pub(crate) fn rating_work_badge(work: RatingWork, palette: Palette, fs: f32) -> Div {
+    let (bg, fg) = match work {
+        RatingWork::Recalculating => (palette.accent_soft, palette.accent),
+        RatingWork::Failed => (palette.red_soft, palette.red),
+        RatingWork::AwaitingPublication => (palette.amber_soft, palette.amber),
+    };
+    badge_pill_sized(work.label(), bg, fg, fs)
 }

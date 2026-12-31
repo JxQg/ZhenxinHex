@@ -50,6 +50,7 @@ impl MatchDecision {
                 "MANUAL_EXCLUDE" => "管理员排除",
                 "INSUFFICIENT_ROSTER" => "名单不足，待确认",
                 "PENDING_HISTORY" => "历史变更待发布",
+                "AUTO_RECALCULATING" => "战绩已收录，正在自动重算",
                 "PRESEASON" => "预赛季，仅供复盘",
                 "INGEST_CONFLICT" => "补传存在冲突，仍使用原战报",
                 "LEGACY" => "V1 快照，等待管理员切换",
@@ -305,6 +306,8 @@ pub struct CustomMatchQuery {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomMatchSummary {
+    #[serde(default)]
+    pub recalculating: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season_id: Option<i64>,
     pub platform_id: String,

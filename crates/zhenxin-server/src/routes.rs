@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     db::{self, Database},
     error::{ApiError, Result},
-    insights, lobby, rating_jobs, rooms, seasons, service,
+    insights, lobby, rating_jobs, recalculation, rooms, seasons, service,
 };
 use axum::{
     extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
@@ -22,12 +22,14 @@ pub fn router(config: Config) -> Result<Router> {
     config.validate().map_err(ApiError::Bad)?;
     let db = Database::open(&config.database_path)?;
     db.schedule_seasons();
+    db.schedule_recalculations();
     let config = Arc::new(config);
     let admin = Router::new()
         .route("/roster/players/{id}", patch(update).delete(remove))
         .route("/roster/players/{id}/accounts", post(bind))
         .route("/roster/accounts/{puuid}", delete(unbind))
         .route("/admin/reviews", get(reviews))
+        .route("/admin/rating-status/retry", post(retry_recalculation))
         .route("/admin/guests", get(guests))
         .route("/admin/audit", get(audit_log))
         .route("/admin/rating-rules", get(rules))
@@ -56,6 +58,7 @@ pub fn router(config: Config) -> Result<Router> {
         .merge(rooms::routes(db.clone()))
         .route("/auth/whoami", get(whoami))
         .route("/roster", get(roster))
+        .route("/rating-status", get(rating_status))
         .route("/seasons", get(season_list))
         .route("/seasons/{id}/standings", get(standings))
         .route("/client-accounts/seen", post(client_seen))
@@ -452,14 +455,70 @@ async fn publish(
     .map(Json)
 }
 
+async fn rating_status(State(db): State<Database>) -> Result<Json<RatingStatusResponse>> {
+    db.read(recalculation::status).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryRequest {
+    task_id: String,
+}
+
+async fn retry_recalculation(
+    State(db): State<Database>,
+    Json(req): Json<RetryRequest>,
+) -> Result<Json<RatingStatusResponse>> {
+    db.run(move |c| recalculation::retry(c, &req.task_id))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DecisionRequest {
+    #[serde(deserialize_with = "explicit_override")]
+    manual_override: Option<bool>,
+    reason: String,
+    #[serde(default)]
+    auto_apply: bool,
+    run_id: Option<String>,
+    roster_revision: Option<i64>,
+    review_revision: Option<i64>,
+}
+
+fn explicit_override<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    Option::<bool>::deserialize(d)
+}
+
 async fn override_match(
     State(db): State<Database>,
     Path((p, game)): Path<(String, i64)>,
-    Json(req): Json<MatchOverrideRequest>,
+    Json(req): Json<DecisionRequest>,
 ) -> Result<Json<MatchDetailResponse>> {
-    db.run(move |c| service::set_override(c, &p, game, req))
-        .await
-        .map(Json)
+    db.run(move |c| {
+        let decision = MatchOverrideRequest {
+            manual_override: req.manual_override,
+            reason: req.reason,
+        };
+        if !req.auto_apply {
+            return service::set_override(c, &p, game, decision);
+        }
+        let base = db::active(c)?;
+        if req.run_id.as_ref() != Some(&base.id)
+            || req.roster_revision != Some(base.roster_revision)
+            || req.review_revision != Some(base.revision)
+        {
+            return Err(ApiError::ConflictMsg(
+                "战报、名单或正式批次已变化，请刷新后重新核对".into(),
+            ));
+        }
+        service::automatic_override(c, &p, game, decision)
+    })
+    .await
+    .map(Json)
 }
 
 async fn identity(

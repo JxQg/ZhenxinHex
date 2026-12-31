@@ -3,9 +3,9 @@
 //! 顶部内置实时搜索框与本机账号置顶卡片；主体采用紧凑卡片行展示排名/首字徽标、
 //! 玩家名、胜率与战绩（或定级进度）以及右侧醒目分数与上局涨跌角标。
 
-use crate::state::SummonerSnapshot;
+use crate::state::{RosterState, SummonerSnapshot};
 use crate::theme::{DensityMetrics, Palette};
-use crate::ui::badge_pill_sized;
+use crate::ui::{badge_pill_sized, rating_work_badge};
 use crate::views::roster::{
     client_badge, delta_display, has_client, last_rated_delta, placement_text, visible_standings,
     win_rate_text, CLIENT_REPORT_TIP,
@@ -168,7 +168,7 @@ pub fn render_roster_rail(
     search_keyword: &str,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
+    roster: &RosterState,
     palette: Palette,
     density: DensityMetrics,
     on_select_player: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
@@ -405,13 +405,10 @@ pub fn render_roster_rail(
                                             palette.accent,
                                             sub_fs,
                                         ))
-                                    } else if pending_puuids.contains(me.puuid.trim()) {
-                                        el.child(badge_pill_sized(
-                                            "待管理员发布",
-                                            palette.amber_soft,
-                                            palette.amber,
-                                            sub_fs,
-                                        ))
+                                    } else if let Some(work) =
+                                        roster.enrollment_status(me.puuid.trim())
+                                    {
+                                        el.child(rating_work_badge(work, palette, sub_fs))
                                     } else {
                                         el.child(
                                             div()

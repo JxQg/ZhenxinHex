@@ -158,6 +158,11 @@ impl State {
                         .collect();
                     Report {
                         detail: detail.clone(),
+                        rating_work: crate::state::RatingWork::for_match(
+                            detail.auto_recalculation.as_ref(),
+                            input.roster.rating_task(),
+                            crate::admin_v2::has_reason(detail, "PENDING_HISTORY"),
+                        ),
                         seconds,
                         paused: hover,
                         me: input.me.to_owned(),

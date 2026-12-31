@@ -2,7 +2,7 @@
 use crate::{
     db::{self, active, now, rows},
     error::{ApiError, Result},
-    legacy_v1, lobby,
+    legacy_v1, lobby, recalculation,
     scoring::{self, GameInput, GameResult, ReplayOutput},
     seasons, stats,
 };
@@ -14,7 +14,7 @@ use zhenxin_core::*;
 mod season_storage;
 
 pub const LEGACY: &str = "rating-v1";
-type GameKey = (String, i64);
+pub(crate) type GameKey = (String, i64);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Change {
@@ -29,7 +29,7 @@ pub enum Change {
 }
 
 impl Change {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
             Self::Profile(id) => format!("profile:{id}"),
             Self::History((p, g)) => format!("history:{p}:{g}"),
@@ -72,15 +72,24 @@ pub fn stage(db: &Connection, change: Change, role: &str, reason: &str) -> Resul
 }
 
 pub fn pending(db: &Connection) -> Result<Vec<Change>> {
+    pending_for(db, "1")
+}
+
+/// 自动结算在 SQL 层隔离草稿；未授权的 History 只用于排除仍未确认的首报。
+fn pending_for(db: &Connection, filter: &'static str) -> Result<Vec<Change>> {
     rows(
         db,
-        "SELECT change_json FROM rating_change_sets WHERE published_run IS NULL ORDER BY id",
+        &format!("SELECT change_json FROM rating_change_sets WHERE published_run IS NULL AND ({filter}) ORDER BY id"),
         [],
         |r| r.get::<_, String>(0),
     )?
     .into_iter()
     .map(|s| Ok(serde_json::from_str(&s)?))
     .collect()
+}
+
+pub(crate) fn pending_revisions(db: &Connection) -> Result<Vec<Change>> {
+    pending_for(db, "change_key GLOB 'revision:*'")
 }
 
 pub fn pending_profile(db: &Connection, id: &str) -> Result<bool> {
@@ -139,6 +148,7 @@ pub struct Snapshot {
     pub seasons: Vec<Season>,
     revisions: HashMap<GameKey, i64>,
     registration_claims: Vec<(String, GameKey)>,
+    held: HashSet<GameKey>,
 }
 
 impl Snapshot {
@@ -148,13 +158,37 @@ impl Snapshot {
             .iter()
             .map(|p| p.id.clone())
             .collect::<Vec<_>>();
-        scoring::replay_seasons(
-            &self.games,
-            &self.accounts,
-            &ids,
-            &self.config,
-            &self.seasons,
-        )
+        // 有争议且尚未计分的战报不能因名单转正意外计分。临时排除仅供计算，
+        // 不把它写成管理员排除，保留后续核对入口和原始身份。
+        let mut guarded;
+        let games = if self.held.is_empty() {
+            &self.games
+        } else {
+            guarded = self.games.clone();
+            for input in &mut guarded {
+                if self
+                    .held
+                    .contains(&(input.game.platform_id.clone(), input.game.game_id))
+                {
+                    input.manual = Some(false);
+                }
+            }
+            &guarded
+        };
+        let mut output =
+            scoring::replay_seasons(games, &self.accounts, &ids, &self.config, &self.seasons);
+        if !self.held.is_empty() {
+            for result in &mut output.games {
+                if self
+                    .held
+                    .contains(&(result.platform_id.clone(), result.game_id))
+                {
+                    result.decision.status = RatingStatus::Review;
+                    result.decision.reason_codes = vec!["INGEST_CONFLICT".into()];
+                }
+            }
+        }
+        output
     }
 }
 
@@ -165,20 +199,50 @@ pub fn snapshot(
     include_pending: bool,
     restore: Option<&str>,
 ) -> Result<Snapshot> {
+    snapshot_with_selection(db, config, include_pending, restore, None)
+}
+
+pub(crate) fn automatic_snapshot(
+    db: &Connection,
+    selection: &recalculation::Selection,
+) -> Result<Snapshot> {
+    snapshot_with_selection(db, db::scoring(db)?, false, None, Some(selection))
+}
+
+fn snapshot_with_selection(
+    db: &Connection,
+    config: ScoringConfig,
+    include_pending: bool,
+    restore: Option<&str>,
+    selection: Option<&recalculation::Selection>,
+) -> Result<Snapshot> {
     let current = active(db)?;
     let mut seasons = seasons::load(db, &current.id)?;
     if let Some(season) = seasons.last_mut() {
         season.min_duration_secs = config.min_duration_secs;
     }
-    let mut profiles = match restore {
-        Some(run) => db::profiles(db, run)?,
-        None if include_pending => db::editable_profiles(db)?,
+    let mut profiles = match (restore, include_pending, selection) {
+        (Some(run), _, _) => db::profiles(db, run)?,
+        (None, true, _) => db::editable_profiles(db)?,
+        (None, false, Some(selected)) => {
+            recalculation::profiles::automatic_profiles(db, &current.id, &selected.profiles)?
+        }
         // 自动结算直接使用生效快照，不能通过合并草稿来猜测已审批的归属。
-        None => db::profiles(db, &current.id)?,
+        _ => db::profiles(db, &current.id)?,
     };
     let mut excluded = HashSet::new();
     let mut revisions = HashMap::new();
     let mut decisions = HashMap::new();
+    let mut conflicts: HashMap<GameKey,(i64,bool)> = rows(
+        db,
+        "SELECT c.platform_id,c.game_id,max(c.id),coalesce(d.rated,0) FROM ingest_conflicts c
+         LEFT JOIN match_decisions d ON d.run_id=?1 AND d.platform_id=c.platform_id AND d.game_id=c.game_id
+         WHERE c.resolved_at IS NULL GROUP BY c.platform_id,c.game_id",
+        [&current.id],
+        |r| Ok(((r.get(0)?,r.get(1)?),(r.get(2)?,r.get(3)?))),
+    )?.into_iter().collect();
+    let disputed: HashSet<_> = conflicts.keys().cloned().collect();
+    let mut held = HashSet::new();
     let mut overrides = HashMap::<GameKey, HashMap<i32, String>>::new();
     for (key, slot, subject) in rows(
         db,
@@ -188,16 +252,32 @@ pub fn snapshot(
     )? {
         overrides.entry(key).or_default().insert(slot, subject);
     }
-    for change in pending(db)? {
+    let changes = if include_pending {
+        pending(db)?
+    } else if selection.is_some() {
+        pending_for(
+            db,
+            "change_key GLOB 'history:*' OR id IN (SELECT id FROM automatic_changes)",
+        )?
+    } else {
+        pending_for(db, "change_key GLOB 'history:*'")?
+    };
+    for change in changes {
+        let approved = include_pending || selection.is_some_and(|s| s.keys.contains(&change.key()));
         match change {
-            Change::History(key) if !include_pending => {
+            Change::History(key) if !approved => {
                 excluded.insert(key);
             }
-            Change::Revision(key, id) if include_pending => {
+            Change::Revision(key, id) if approved && !disputed.contains(&key) => {
                 revisions.insert(key, id);
             }
-            Change::Decision(key, val) if include_pending => {
+            Change::Decision(key, val) if approved => {
                 decisions.insert(key, val);
+            }
+            Change::ConflictReview(key, Some(last)) if approved => {
+                if conflicts.get(&key).is_some_and(|(max, _)| *max <= last) {
+                    conflicts.remove(&key);
+                }
             }
             Change::Identity(key, slot, id) if include_pending => {
                 let map = overrides.entry(key).or_default();
@@ -263,8 +343,23 @@ pub fn snapshot(
             registered: row.get(5)?,
             overrides: slots,
         };
+        if input.manual != Some(false) && conflicts.get(&key).is_some_and(|(_, rated)| !rated) {
+            let mut rule = config.clone();
+            let season = season_for(&seasons, input.game.estimated_end_ms());
+            if let Some(s) = seasons.iter().find(|s| s.id == season) {
+                rule.min_duration_secs = s.min_duration_secs;
+            }
+            if scoring::inspect(&input, &accounts, &ids, &rule).status != RatingStatus::Archived {
+                held.insert(key.clone());
+            }
+        }
         // 修订补齐硬条件后可命中登记，但直到发布才消耗该登记。
-        if include_pending && !input.registered && input.manual != Some(false) {
+        let claim = include_pending || selection.is_some_and(|s| s.games.contains(&key));
+        if claim
+            && !conflicts.contains_key(&key)
+            && !input.registered
+            && input.manual != Some(false)
+        {
             let season = season_for(&seasons, input.game.estimated_end_ms());
             if seasons.is_empty() || season != 0 {
                 let mut rule = config.clone();
@@ -298,6 +393,7 @@ pub fn snapshot(
         seasons,
         revisions,
         registration_claims,
+        held,
     })
 }
 
@@ -1106,7 +1202,8 @@ pub fn activate(db: &Connection, run: &str, reason: &str) -> Result<()> {
     if restore {
         restore_people(db, run)?;
     }
-    if manual {
+    let automated = kind == "recalculation";
+    if manual || automated {
         for (id, game) in rows(
             db,
             "SELECT registration_id,game_id FROM rating_registration_claims WHERE run_id=?1",
@@ -1116,7 +1213,7 @@ pub fn activate(db: &Connection, run: &str, reason: &str) -> Result<()> {
             lobby::consume(db, &id, game)?;
         }
     }
-    if manual || restore {
+    if manual || restore || automated {
         for (id,json) in rows(db,"SELECT r.id,r.payload_json FROM match_decisions d JOIN match_revisions r ON d.revision_id=r.id WHERE d.run_id=?1 AND r.active=0",[run],|r|Ok((r.get(0)?,r.get::<_,String>(1)?)))? {
             select_revision(db,id,&serde_json::from_str(&json)?)?;
         }
@@ -1143,12 +1240,12 @@ pub fn activate(db: &Connection, run: &str, reason: &str) -> Result<()> {
         "UPDATE rating_runs SET status='published' WHERE id=?1",
         [run],
     )?;
-    db.execute("UPDATE rating_publications SET active_run_id=?1,updated_at=?2,roster_revision=roster_revision+?3",params![run,now(),manual || restore])?;
+    db.execute("UPDATE rating_publications SET active_run_id=?1,updated_at=?2,roster_revision=roster_revision+?3",params![run,now(),manual || restore || automated])?;
     db.execute(
         "UPDATE rating_runs SET status='stale' WHERE status IN ('ready','queued','running')",
         [],
     )?;
-    let role = if kind == "automatic" {
+    let role = if kind == "automatic" || automated {
         "system"
     } else {
         "admin"

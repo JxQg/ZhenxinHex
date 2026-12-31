@@ -4,7 +4,7 @@
 //! 左侧 LCU 连接状态与游戏阶段；中间同步进度或最近同步时间；
 //! 右侧自建服务端状态、角色徽章（Member/Admin）与快捷操作按钮。
 
-use crate::state::{LcuStatus, ServerStatus, SyncStatus, UpdatePhase, UpdateState};
+use crate::state::{LcuStatus, RatingWork, ServerStatus, SyncStatus, UpdatePhase, UpdateState};
 use crate::theme::{DensityMetrics, Palette};
 use chrono::{DateTime, Local};
 use gpui::component::status_bar::StatusBar;
@@ -29,6 +29,7 @@ pub fn render_statusbar(
     server: &ServerStatus,
     admin_verified: bool,
     sync: &SyncStatus,
+    rating_work: Option<RatingWork>,
     update: &UpdateState,
     palette: Palette,
     density: DensityMetrics,
@@ -155,7 +156,10 @@ pub fn render_statusbar(
                 .when(sync.running, |el| {
                     el.child(Icon::new(IconName::LoaderCircle).text_color(palette.accent))
                 })
-                .child(sync_text),
+                .child(sync_text)
+                .when_some(rating_work, |el, work| {
+                    el.child(super::rating_work_badge(work, palette, fs))
+                }),
         )
         .right(
             div()

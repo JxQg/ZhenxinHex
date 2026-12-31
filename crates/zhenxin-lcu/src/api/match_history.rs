@@ -66,7 +66,8 @@ pub async fn get_recent_game_ids(
         }
         let previous = ids.len();
         let count = h.games.games.len();
-        for game in h.games.games {
+        // 某些版本忽略分页边界；补采两页时仍然最多选取 100 条。
+        for game in h.games.games.into_iter().take(50) {
             if (game.platform_id.is_empty() || game.platform_id == region)
                 && seen.insert(game.game_id)
             {

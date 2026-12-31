@@ -262,6 +262,13 @@ async fn conflicting_reports_cannot_auto_publish_and_closed_season_keeps_its_thr
         (result.conflicts, result.pending_review, result.valid_custom),
         (1, 1, 1)
     );
+    assert!(!result.recomputed);
+    let task = queued(&result);
+    let conflict = detail(&app, 401).await;
+    assert_eq!(conflict.decision.status, RatingStatus::Review);
+    assert!(conflict.deltas.iter().all(|seat| seat.event.is_none()));
+    assert_eq!(standings(&app, 1).await.valid_matches, 0);
+    await_recalculation(&app, &task.task_id).await;
     let conflict = detail(&app, 401).await;
     assert_eq!(conflict.decision.status, RatingStatus::Review);
     assert!(conflict.deltas.iter().all(|seat| seat.event.is_none()));
@@ -310,8 +317,13 @@ async fn estimated_end_controls_both_boundaries_and_read_scopes() {
         (upload.inserted, upload.valid_custom, upload.pending_review),
         (5, 4, 0)
     );
+    assert!(!upload.recomputed);
+    let task = queued(&upload);
+    assert_eq!(roster(&app).await.run_id, settled.id);
+    let done = await_recalculation(&app, &task.task_id).await;
     let current = roster(&app).await;
     assert_ne!(current.run_id, settled.id);
+    assert_eq!(current.run_id, done.run_id);
     assert_eq!(current.season_id, Some(2));
     for ((game, id), end) in
         games
@@ -596,7 +608,7 @@ async fn placement_threshold_opening_scores_and_history_survive_rollover() {
 }
 
 #[tokio::test]
-async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publish() {
+async fn old_season_first_reports_and_current_out_of_order_replay_together() {
     let sandbox = Sandbox::new();
     let app = sandbox.router();
     seed(&app, 1..=10).await;
@@ -618,14 +630,13 @@ async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publ
     let cutoff = list(&app).await[2].season.start_ms;
     wait_for_report_end(cutoff + 1).await;
     let newest = kiwi(212, cutoff + 1);
-    assert_eq!(
-        ingest(&app, std::slice::from_ref(&newest))
-            .await
-            .valid_custom,
-        1
-    );
+    let sequential = ingest(&app, std::slice::from_ref(&newest)).await;
+    assert_eq!((sequential.valid_custom, sequential.recomputed), (1, true));
     assert_eq!(slot(&detail(&app, 212).await, 1).score_before, Some(1500));
 
+    let candidate = rating_preview(&app, protocols()).await;
+    let old_board = standings(&app, 1).await;
+    let current_board = roster(&app).await;
     let mut late_current = kiwi(211, cutoff);
     another_lineup(&mut late_current, 4, 9);
     let late = ingest(&app, std::slice::from_ref(&late_current)).await;
@@ -636,16 +647,16 @@ async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publ
             late.valid_custom,
             late.recomputed
         ),
-        (1, 1, 0, false)
+        (1, 0, 1, false)
     );
+    let task = queued(&late);
     let pending = detail(&app, 211).await;
     assert_eq!(pending.season_id, Some(2));
-    assert_eq!(pending.decision.status, RatingStatus::Review);
-    assert!(pending
-        .decision
-        .reason_codes
-        .iter()
-        .any(|code| code == "PENDING_HISTORY"));
+    assert_eq!(
+        pending.auto_recalculation.as_ref().unwrap().task_id,
+        task.task_id
+    );
+    assert!(!pending.is_valid_custom);
     assert!(pending.deltas.iter().all(|d| d.event.is_none()));
     let reviews_path = "/api/v2/admin/reviews";
     error(
@@ -660,13 +671,10 @@ async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publ
     .await;
     let reviews: Vec<ReviewItem> =
         json_request(&app, "GET", reviews_path, ADMIN, Value::Null, 200).await;
-    assert!(reviews
+    assert!(!reviews
         .iter()
         .any(|item| item.game_id == 211 && item.platform_id == "CN"));
 
-    let candidate = rating_preview(&app, protocols()).await;
-    let old_board = standings(&app, 1).await;
-    let current_board = roster(&app).await;
     let old = kiwi(201, start + STEP);
     let backfill = ingest(&app, std::slice::from_ref(&old)).await;
     assert_eq!(
@@ -676,11 +684,27 @@ async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publ
             backfill.pending_review,
             backfill.recomputed
         ),
-        (1, 1, 0, true)
+        (1, 1, 0, false)
     );
+    assert_eq!(queued(&backfill).task_id, task.task_id);
+    assert_eq!(roster(&app).await.run_id, current_board.run_id);
+    assert_eq!(standings(&app, 1).await.valid_matches, 9);
+    assert_eq!(slot(&detail(&app, 212).await, 1).score_before, Some(1500));
+    request(&app, "POST", RUNS, ADMIN, protocols(), 409).await;
+    request(
+        &app,
+        "POST",
+        &format!("{RUNS}/{}/publish", candidate.id),
+        ADMIN,
+        protocols(),
+        409,
+    )
+    .await;
+    let done = await_recalculation(&app, &task.task_id).await;
     let updated_old = standings(&app, 1).await;
     let updated_current = roster(&app).await;
     assert_ne!(updated_current.run_id, current_board.run_id);
+    assert_eq!(updated_current.run_id, done.run_id);
     assert_eq!(player(&old_board, 1).rating.games_count, 9);
     let final_score = &player(&updated_old, 1).rating;
     assert_eq!(
@@ -692,17 +716,18 @@ async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publ
     );
     assert!(final_score.rank.is_some());
     let r = &player(&updated_current, 1).rating;
-    assert_eq!(r.games_count, 1);
+    assert_eq!(r.games_count, 2);
     assert_eq!(r.previous_final_score, Some(final_score.display_score));
     let new_opening = 1500 + (f64::from(final_score.display_score - 1500) / 2.0).round() as i32;
     assert_ne!(new_opening, 1500);
     assert_eq!(r.season_start_score, Some(new_opening));
+    let earlier = detail(&app, 211).await;
+    assert_eq!(earlier.decision.status, RatingStatus::Rated);
+    assert_eq!(slot(&earlier, 1).score_before, Some(new_opening));
     assert_eq!(
         slot(&detail(&app, 212).await, 1).score_before,
-        Some(new_opening)
+        slot(&earlier, 1).score_after
     );
-    let still_pending = detail(&app, 211).await;
-    assert_eq!(still_pending.decision, pending.decision);
     assert_eq!(detail(&app, 201).await.decision.status, RatingStatus::Rated);
 
     let duplicate = ingest(&app, &[old, newest]).await;
@@ -730,7 +755,7 @@ async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publ
     assert_eq!(roster(&app).await, updated_current);
 
     let fresh = rating_preview(&app, protocols()).await;
-    assert_eq!(detail(&app, 211).await, still_pending);
+    assert_eq!(detail(&app, 211).await, earlier);
     let diff: RunDiff = json_request(
         &app,
         "GET",
@@ -740,10 +765,7 @@ async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publ
         200,
     )
     .await;
-    assert!(diff.matches.iter().any(|change| change.game_id == 211
-        && change.platform_id == "CN"
-        && !change.was_rated
-        && change.is_rated));
+    assert!(diff.matches.is_empty());
     error(
         &app,
         "POST",
@@ -754,7 +776,7 @@ async fn old_season_first_reports_replay_but_current_out_of_order_waits_for_publ
         "需要管理员权限",
     )
     .await;
-    assert_eq!(detail(&app, 211).await, still_pending);
+    assert_eq!(detail(&app, 211).await, earlier);
     publish(&app, &fresh.id, protocols()).await;
     assert_eq!(detail(&app, 211).await.decision.status, RatingStatus::Rated);
     let reviews: Vec<ReviewItem> =

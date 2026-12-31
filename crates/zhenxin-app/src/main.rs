@@ -48,8 +48,8 @@ use single_instance::{AcquireResult, SingleInstanceGuard};
 use state::{
     sanitize_riot_query, AdminAuthStatus, AppCommand, AppEvent, DetailSource, DockTab,
     FeedbackScope, FriendSnapshot, LcuStatus, LookupState, LookupTarget, NavTab,
-    ParticipantAddTarget, RecordQueryKey, RecordViewState, RegistrationUpdate, RoomMode,
-    RoomViewState, RosterState, ServerStatus, SyncStatus, UpdatePhase, UpdateState,
+    ParticipantAddTarget, RatingWork, RecordQueryKey, RecordViewState, RegistrationUpdate,
+    RoomMode, RoomViewState, RosterState, ServerStatus, SyncStatus, UpdatePhase, UpdateState,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -59,7 +59,7 @@ use std::time::{Duration, Instant};
 use tray::{AppTray, TrayAction};
 use ui::{dock, sidebar, statusbar, titlebar};
 use views::{decode_png_render_image, match_detail, record, room, roster, settings};
-use zhenxin_core::MatchDetailResponse;
+use zhenxin_core::{MatchDetailResponse, RatingStatusResponse};
 use zhenxin_lcu::{normalize_augment_mode, GameAssetCatalog};
 
 const DEFAULT_WIDTH: f32 = 1280.0;
@@ -572,7 +572,7 @@ impl ZhenxinApp {
                 }
                 self.last_report = Some(key);
                 self.community.settled();
-                if self.cfg.show_postgame {
+                if self.cfg.show_postgame && detail.roster_revision >= self.roster.roster_revision {
                     for p in &detail.match_data.participants {
                         if p.champion_id > 0 {
                             self.request_missing_icon(format!("champ:{}", p.champion_id));
@@ -691,6 +691,9 @@ impl ZhenxinApp {
                             }
                         }
                     }
+                    if self.roster.publication().is_some() {
+                        self.reload_admin_reviews();
+                    }
                 } else if is_settled && !is_online {
                     self.use_offline_roster();
                 }
@@ -717,6 +720,9 @@ impl ZhenxinApp {
             } => {
                 if config_gen == self.config_gen && self.admin_auth.verified {
                     self.apply_feedback(FeedbackScope::Admin, ok, message);
+                    if ok {
+                        self.runtime.send(AppCommand::RefreshRatingStatus);
+                    }
                 }
             }
             AppEvent::SyncUpdated {
@@ -741,6 +747,11 @@ impl ZhenxinApp {
                 }
                 self.update_tray_tooltip();
             }
+            AppEvent::RatingStatus { config_gen, status } => {
+                if config_gen == self.config_gen && self.server.connected {
+                    self.apply_rating_task(status);
+                }
+            }
             AppEvent::RosterUpdated {
                 config_gen,
                 roster,
@@ -755,7 +766,9 @@ impl ZhenxinApp {
                     || self.roster.season_id != roster.season_id;
                 let season_changed = self.roster.season_id != roster.season_id;
                 let recovered = self.roster.publication().is_none() && !from_offline_cache;
+                let old_task = self.roster.rating_task().cloned();
                 self.roster.apply_response(roster, from_offline_cache);
+                let task_changed = old_task.as_ref() != self.roster.rating_task();
                 let list = &self.roster.seasons;
                 self.standings.season_id =
                     seasons::retain_season(list, self.standings.season_id, false);
@@ -781,17 +794,7 @@ impl ZhenxinApp {
                 }
                 if changed {
                     // 先撤销旧批次的全部请求和展示，再按原查询条件加载新结果。
-                    self.record.record_req_id = self.record.record_req_id.wrapping_add(1);
-                    self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1);
-                    self.record.record = None;
-                    self.record.loaded_record_query = None;
-                    self.record.pending_record_query = None;
-                    self.record.selected_match = None;
-                    self.record.loading_detail = false;
-                    self.record.loading_record = false;
-                    self.record.detail_dirty = false;
-                    self.standings.historical.clear();
-                    self.invalidate_room_scores();
+                    self.invalidate_publication_views();
                     self.room
                         .selected_offline_ids
                         .retain(|id| self.roster.players.iter().any(|p| p.id == *id));
@@ -799,10 +802,13 @@ impl ZhenxinApp {
                         self.prune_room_constraints();
                     }
                 }
-                if (changed || recovered) && self.lcu.phase == "Lobby" && !from_offline_cache {
+                if (changed || recovered)
+                    && self.lcu.phase == "Lobby"
+                    && self.roster.publication().is_some()
+                {
                     self.request_resolve_live_lobby();
                 }
-                if !from_offline_cache && self.server.connected {
+                if self.roster.publication().is_some() && self.server.connected {
                     self.reconcile_default_record_player(changed || recovered);
                     if changed || recovered {
                         self.reload_insights();
@@ -812,6 +818,10 @@ impl ZhenxinApp {
                         if let Some((plat, gid)) = self.record.detail_target.clone() {
                             self.trigger_match_detail_reload(plat, gid);
                         }
+                        self.reload_admin_reviews();
+                    } else if task_changed {
+                        self.reload_rating_views();
+                        self.reload_admin_reviews();
                     }
                 }
                 self.update_tray_tooltip();
@@ -1259,6 +1269,9 @@ impl ZhenxinApp {
                 if ok && pending_review && !puuid.is_empty() {
                     self.roster.pending_puuids.insert(puuid.clone());
                 }
+                if ok {
+                    self.runtime.send(AppCommand::RefreshRatingStatus);
+                }
                 if ok
                     && (pending_review
                         || matches!(
@@ -1547,6 +1560,9 @@ impl ZhenxinApp {
         let req_id = self.record.detail_req_id;
         self.record.detail_dirty = false;
         self.record.detail_target = Some((platform_id.clone(), game_id));
+        if self.roster.awaiting_rating_publication() {
+            return;
+        }
         self.record.loading_detail = true;
         self.runtime.send(AppCommand::LoadMatchDetail {
             config_gen: self.config_gen,
@@ -1557,7 +1573,7 @@ impl ZhenxinApp {
     }
 
     fn reconcile_default_record_player(&mut self, force_refresh: bool) {
-        let allow_fetch = self.server.connected && !self.roster.from_offline_cache;
+        let allow_fetch = self.server.connected && self.roster.publication().is_some();
         if self.user_picked_player {
             if let Some(selected) = self.record.selected_player_id.clone() {
                 let still_exists = self.roster.from_offline_cache
@@ -1819,6 +1835,9 @@ impl ZhenxinApp {
         self.record.selected_player_id = Some(id.clone());
         self.record.champion_filter = champion_id;
         self.record.page = page;
+        if self.roster.awaiting_rating_publication() {
+            return;
+        }
         self.record.record_req_id = self.record.record_req_id.wrapping_add(1).max(1);
         let req_id = self.record.record_req_id;
         self.record.pending_record_query = Some(query.clone());
@@ -1939,7 +1958,13 @@ impl ZhenxinApp {
             team: self.community.board.as_ref().filter(|_| {
                 self.cfg.show_team_overlay && self.lcu.phase == "Lobby" && self.room.in_custom_lobby
             }),
-            report: self.report.as_deref(),
+            report: self.report.as_deref().filter(|report| {
+                self.roster.matches_publication(
+                    &report.run_id,
+                    &report.rule_version,
+                    report.roster_revision,
+                )
+            }),
             offer: offer.as_ref(),
             me: &self.community.me,
             icons: &self.icon_cache,
@@ -1985,6 +2010,65 @@ impl ZhenxinApp {
         }
     }
 
+    fn apply_rating_task(&mut self, status: RatingStatusResponse) {
+        let previous = self.roster.rating_task().cloned();
+        let was_waiting = self.roster.awaiting_rating_publication();
+        if !self.roster.apply_rating_status(status) {
+            return;
+        }
+        if self.roster.awaiting_rating_publication() {
+            if !was_waiting {
+                self.invalidate_publication_views();
+            }
+            // 工作线程收到不同批次的状态后会拉取对应名单。
+        } else if previous.as_ref() != self.roster.rating_task() {
+            self.reload_rating_views();
+            self.reload_admin_reviews();
+        }
+    }
+
+    fn reload_rating_views(&mut self) {
+        self.reconcile_default_record_player(true);
+        if self.active_tab == NavTab::CustomMatches {
+            self.refresh_custom_matches(self.insights.query.page);
+        }
+        if let Some((platform, game)) = self.record.detail_target.clone() {
+            if self.record.loading_detail {
+                self.record.detail_dirty = true;
+            } else {
+                self.trigger_match_detail_reload(platform, game);
+            }
+        }
+    }
+
+    fn invalidate_publication_views(&mut self) {
+        self.record.record_req_id = self.record.record_req_id.wrapping_add(1);
+        self.record.detail_req_id = self.record.detail_req_id.wrapping_add(1);
+        self.record.record = None;
+        self.record.loaded_record_query = None;
+        self.record.pending_record_query = None;
+        self.record.selected_match = None;
+        self.record.loading_detail = false;
+        self.record.loading_record = false;
+        self.record.detail_dirty = false;
+        self.record.detail_error = None;
+        if !self.roster.awaiting_rating_publication()
+            && self.report.as_ref().is_some_and(|report| {
+                report.roster_revision < self.roster.roster_revision
+                    || (report.roster_revision == self.roster.roster_revision
+                        && report.run_id != self.roster.run_id)
+            })
+        {
+            self.report = None;
+        }
+        self.standings.historical.clear();
+        self.insights.matchups.clear();
+        self.insights.historical_matchups.clear();
+        self.insights.history.clear();
+        self.invalidate_room_scores();
+        self.invalidate_admin_match();
+    }
+
     fn invalidate_room_scores(&mut self) {
         self.room.clear_live_scores();
         if self.room.mode == RoomMode::Manual {
@@ -2010,6 +2094,8 @@ impl ZhenxinApp {
             self.record.detail_dirty = false;
         }
         self.roster.from_offline_cache = !self.roster.run_id.is_empty();
+        self.roster.rating_status = None;
+        self.invalidate_admin_match();
         self.room.resolving = false;
         self.invalidate_room_scores();
     }
@@ -2680,6 +2766,10 @@ impl ZhenxinApp {
             self.admin_lookup.error = Some("尚未探测到所属大区，请稍后重试。".to_string());
             return;
         }
+        if let Some(work) = self.roster.enrollment_status(snap.puuid.trim()) {
+            self.admin_lookup.error = Some(format!("此账号已提交变更：{}。", work.label()));
+            return;
+        }
         self.runtime.send(AppCommand::BindAccount {
             player_id,
             puuid: snap.puuid,
@@ -2884,6 +2974,9 @@ impl Render for ZhenxinApp {
                     if tab == NavTab::Roster {
                         this.load_standings();
                     }
+                    if tab == NavTab::Admin && this.roster.publication().is_some() {
+                        this.reload_admin_reviews();
+                    }
                     if tab == NavTab::Room && this.room.mode == RoomMode::Live {
                         this.request_resolve_live_lobby();
                     } else if tab == NavTab::Roster
@@ -2956,7 +3049,7 @@ impl Render for ZhenxinApp {
             &self.search_keyword,
             can_add_member,
             &self.enrolling_puuids,
-            &self.roster.pending_puuids,
+            &self.roster,
             palette,
             density,
             move |pid, _w, cx| {
@@ -3006,7 +3099,7 @@ impl Render for ZhenxinApp {
             self.dock_tab,
             &self.room,
             &self.insights,
-            &self.roster.players,
+            &self.roster,
             &self.friends,
             self.friends_loading,
             self.friends_error.as_deref(),
@@ -3014,7 +3107,6 @@ impl Render for ZhenxinApp {
             self.lcu.connected,
             can_add_member,
             &self.enrolling_puuids,
-            &self.roster.pending_puuids,
             &self.search_keyword,
             palette,
             density,
@@ -3090,6 +3182,10 @@ impl Render for ZhenxinApp {
             &self.server,
             admin_verified,
             &self.sync,
+            self.roster
+                .rating_task()
+                .filter(|task| task.is_pending() || task.status == "failed")
+                .map(|task| RatingWork::automatic(Some(task))),
             &self.update,
             palette,
             density,
@@ -3103,6 +3199,7 @@ impl Render for ZhenxinApp {
                 e_sb_ref.update(cx, |this, cx| {
                     this.roster.loading = true;
                     this.runtime.send(AppCommand::RefreshRoster);
+                    this.runtime.send(AppCommand::RefreshRatingStatus);
                     cx.notify();
                 });
             },
@@ -3132,11 +3229,10 @@ impl Render for ZhenxinApp {
                     &self.insights,
                     &self.icon_cache,
                     &self.asset_catalog,
-                    &self.roster.players,
+                    &self.roster,
                     self.lcu.logged_in(),
                     can_add_member,
                     &self.enrolling_puuids,
-                    &self.roster.pending_puuids,
                     palette,
                     density,
                     record::RecordCallbacks {
@@ -3282,6 +3378,7 @@ impl Render for ZhenxinApp {
                                 e4.update(cx, |this, cx| {
                                     this.roster.loading = true;
                                     this.runtime.send(AppCommand::RefreshRoster);
+                                    this.runtime.send(AppCommand::RefreshRatingStatus);
                                     this.load_standings();
                                     cx.notify();
                                 });
@@ -3832,11 +3929,10 @@ impl Render for ZhenxinApp {
                 workspace_h,
                 &self.icon_cache,
                 &self.asset_catalog,
-                &self.roster.players,
+                &self.roster,
                 is_admin,
                 can_add_member,
                 &self.enrolling_puuids,
-                &self.roster.pending_puuids,
                 palette,
                 density,
                 Rc::new(move |_w, cx| {

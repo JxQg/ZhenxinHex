@@ -4,7 +4,7 @@ use crate::{
     error::{ApiError, Result},
     lobby,
     publication::{self, Change, LEGACY},
-    rating_jobs,
+    rating_jobs, recalculation,
     scoring::{self, GameInput},
     stats,
 };
@@ -61,9 +61,11 @@ pub fn create(db: &Connection, req: CreatePlayerRequest, role: AuthRole) -> Resu
             params![current.id, existing_id],
             |r| r.get(0),
         )?;
+        let automatic = recalculation::authorized(db, &format!("profile:{existing_id}"))?;
+        let waiting = if automatic { "正在自动重算" } else { "等待管理员试算并发布" };
         if owner_in_active {
             return Err(ApiError::ConflictMsg(format!(
-                "该账号已暂存绑定到名单成员「{existing_name}」，正在等待管理员试算并发布"
+                "该账号已暂存绑定到名单成员「{existing_name}」，{waiting}"
             )));
         }
         if existing_name == display_name {
@@ -74,11 +76,14 @@ pub fn create(db: &Connection, req: CreatePlayerRequest, role: AuthRole) -> Resu
                 .ok_or(ApiError::Internal)?;
             profile.rating = initial;
             profile.stats = PlayerStats::default();
-            profile.pending_review = true;
+            profile.pending_review = !automatic;
+            if automatic {
+                profile.auto_recalculation = Some(recalculation::status(db)?.auto_recalculation);
+            }
             return Ok(profile);
         }
         return Err(ApiError::ConflictMsg(format!(
-            "该账号已以「{existing_name}」提交加入名单，正在等待管理员试算并发布"
+            "该账号已以「{existing_name}」提交加入名单，{waiting}"
         )));
     }
     if let Some(existing_id) = db
@@ -98,6 +103,8 @@ pub fn create(db: &Connection, req: CreatePlayerRequest, role: AuthRole) -> Resu
             format!(
                 "显示名「{display_name}」已被名单成员占用，请更换名称或由管理员绑定为该成员小号"
             )
+        } else if recalculation::authorized(db, &format!("profile:{existing_id}"))? {
+            format!("显示名「{display_name}」正在自动重算，请更换名称或等待完成")
         } else {
             format!("显示名「{display_name}」已有待管理员发布的新增记录，请更换名称或等待发布")
         };
@@ -244,7 +251,9 @@ pub fn bind(
             params![current.id, puuid],
             |r| r.get(0),
         )?;
-        let msg = if existing_id == id {
+        let msg = if !in_active_accounts && recalculation::authorized(db, &format!("profile:{existing_id}"))? {
+            format!("该账号已绑定到「{existing_name}」，正在自动重算")
+        } else if existing_id == id {
             if in_active_accounts {
                 "该账号已绑定在当前成员名下".to_string()
             } else {
@@ -256,6 +265,11 @@ pub fn bind(
             format!("该账号已暂存绑定到「{existing_name}」，等待管理员试算并发布")
         };
         return Err(ApiError::ConflictMsg(msg));
+    }
+    let current = active(db)?;
+    let historical = affects_history(db, puuid)?;
+    if historical || role == AuthRole::Admin {
+        recalculation::profiles::ensure_no_collision(db, &current.id, id, puuid)?;
     }
     let has_primary: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM roster_accounts WHERE player_id=?1 AND is_primary=1)",
@@ -275,14 +289,24 @@ pub fn bind(
             |r| r.get(0),
         )
         .optional()?;
-    finish_profile(
+    let mut profile = finish_profile(
         db,
         id,
-        affects_history(db, puuid)? || official_owner.is_some_and(|owner| owner != id),
+        historical || official_owner.is_some_and(|owner| owner != id),
         role,
         "登记玩家或绑定账号",
     )?
-    .ok_or(ApiError::Missing)
+    .ok_or(ApiError::Missing)?;
+    if profile.pending_review
+        && current.rule != LEGACY
+        && recalculation::profiles::eligible_ids(db, &current.id, &HashSet::from([id.to_owned()]))?
+            .contains(id)
+    {
+        recalculation::enqueue(db, &format!("profile:{id}"), "enrollment", false)?;
+        profile.pending_review = false;
+        profile.auto_recalculation = Some(recalculation::status(db)?.auto_recalculation);
+    }
+    Ok(profile)
 }
 
 pub fn unbind(db: &Connection, puuid: &str, expected_player_id: &str) -> Result<()> {
@@ -412,7 +436,10 @@ fn approved_identities(
     db: &Connection,
     run: &str,
 ) -> Result<(Vec<String>, HashMap<String, String>)> {
-    let profiles = profiles(db, run)?;
+    Ok(identities(profiles(db, run)?))
+}
+
+fn identities(profiles: Vec<PlayerProfile>) -> (Vec<String>, HashMap<String, String>) {
     let accounts = profiles
         .iter()
         .flat_map(|p| {
@@ -421,7 +448,7 @@ fn approved_identities(
                 .map(move |a| (a.puuid.clone(), p.id.clone()))
         })
         .collect();
-    Ok((profiles.into_iter().map(|p| p.id).collect(), accounts))
+    (profiles.into_iter().map(|p| p.id).collect(), accounts)
 }
 
 fn check_registration(
@@ -466,9 +493,10 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
     });
     // 先按上传处理顺序合并同批证据。不能让两份相互矛盾的首报触发自动联动。
     let mut conflicts = HashSet::new();
-    if current_season.is_some() {
+    let mut conflicting_inputs = HashMap::new();
+    {
         let mut seen = HashMap::new();
-        for game in &req.matches {
+        for (index, game) in req.matches.iter().enumerate() {
             let key = (game.platform_id.as_str(), game.game_id);
             match seen.entry(key) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -476,8 +504,9 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     match capture::merge(entry.get(), game) {
-                        MergeResult::Conflict(_) => {
+                        MergeResult::Conflict(reason) => {
                             conflicts.insert((game.platform_id.clone(), game.game_id));
+                            conflicting_inputs.insert(index, reason);
                         }
                         MergeResult::Enriched(g) | MergeResult::ScoringChange(g) => {
                             entry.insert(std::borrow::Cow::Owned(g));
@@ -495,7 +524,7 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
         rule(db, &current.rule)?
     };
     let (ids, accounts) = approved_identities(db, &current.id)?;
-    let mut pending: HashMap<_, _> = publication::pending(db)?
+    let mut pending: HashMap<_, _> = publication::pending_revisions(db)?
         .into_iter()
         .filter_map(|c| match c {
             Change::Revision(k, id) => Some((k, id)),
@@ -510,12 +539,13 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
         received: req.matches.len(),
         ..Default::default()
     };
-    let mut automatic = false;
-    let mut historical = false;
+    let mut sequential = Vec::new();
+    let mut proposed_members = None;
+    let mut scheduled = false;
     let mut refresh_stats = HashSet::new();
     // 同一请求中的重复战报不是额外的采集尝试。
     let mut timeline_attempts = HashSet::new();
-    for game in req.matches {
+    for (index, game) in req.matches.into_iter().enumerate() {
         let key = (game.platform_id.clone(), game.game_id);
         let existing = db
             .query_row(
@@ -542,27 +572,52 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
                 }
             }
             let staged = pending.get(&key);
-            let merge = if let Some(id) = staged {
-                let raw: String = db.query_row(
-                    "SELECT payload_json FROM match_revisions WHERE id=?1",
-                    [id],
-                    |r| r.get(0),
-                )?;
-                capture::merge(&serde_json::from_str(&raw)?, &game)
-            } else {
-                capture::merge(&old, &game)
-            };
+            let disputed = has_ingest_conflict(db, &key.0, key.1)?;
+            // 管理员已经选择保留原报的补包，即使原字段仍为空，也不能靠再次上传获得授权。
+            if !disputed && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ingest_conflicts WHERE platform_id=?1 AND game_id=?2 AND payload_json=?3)",
+                params![key.0,key.1,serde_json::to_string(&game)?], |r|r.get::<_,bool>(0),
+            )? {
+                result.skipped_existing+=1;
+                continue;
+            }
+            let merge =
+                if let Some(reason) = conflicting_inputs.remove(&index).filter(|_| old != game) {
+                    // 两份补传可能分别能补齐原报的空值，互相却不一致。不能跳过两份后漏掉冲突。
+                    MergeResult::Conflict(reason)
+                } else if let Some(id) = staged {
+                    let raw: String = db.query_row(
+                        "SELECT payload_json FROM match_revisions WHERE id=?1",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    capture::merge(&serde_json::from_str(&raw)?, &game)
+                } else {
+                    capture::merge(&old, &game)
+                };
             match merge {
                 MergeResult::Unchanged => result.skipped_existing += 1,
                 MergeResult::Conflict(reason) => {
                     let added = db.execute("INSERT OR IGNORE INTO ingest_conflicts(platform_id,game_id,reason,payload_json,created_at) VALUES(?1,?2,?3,?4,?5)",
                         params![key.0,key.1,reason,serde_json::to_string(&game)?,now()])?;
                     if added != 0 {
+                        // 冲突保留原报。未发布的补证修订留存在 match_revisions，不再作为可发布草稿。
+                        let suffix = format!("{}:{}", key.0, key.1);
+                        if !recalculation::authorized(db, &format!("decision:{suffix}"))? {
+                            recalculation::detach(db, &format!("history:{suffix}"))?;
+                        }
+                        if pending.remove(&key).is_some() {
+                            discard_revision(db, &suffix)?;
+                        }
                         publication::bump(db)?;
                         result.conflicts += 1;
                     } else {
                         result.skipped_existing += 1;
                     }
+                }
+                _ if disputed || conflicts.contains(&key) => {
+                    // 冲突未核对期间，连展示字段也不改写原报。
+                    result.skipped_existing += 1;
                 }
                 MergeResult::Enriched(g) if staged.is_none() => {
                     let revision = new_revision(db, &g, false)?;
@@ -593,6 +648,14 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
                     result.updated_existing += 1;
                 }
                 MergeResult::Enriched(g) | MergeResult::ScoringChange(g) => {
+                    let change_key = format!("revision:{}:{}", key.0, key.1);
+                    // 同场借号或资格草稿不妨碍补齐正式证据，但未授权的 History 不能被顺带释放。
+                    let blocked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM rating_change_sets s WHERE published_run IS NULL
+                        AND change_key='history:'||?1||':'||?2 AND NOT EXISTS(SELECT 1 FROM automatic_changes a WHERE a.id=s.id))",
+                        params![key.0,key.1],|r|r.get(0))?;
+                    let safe = !legacy
+                        && (staged.is_none() || recalculation::authorized(db, &change_key)?)
+                        && !blocked;
                     let revision = new_revision(db, &g, false)?;
                     publication::stage(
                         db,
@@ -601,7 +664,12 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
                         "补传影响历史评分或参赛身份的证据",
                     )?;
                     pending.insert(key, revision);
-                    result.pending_review += 1;
+                    if safe {
+                        recalculation::enqueue(db, &change_key, "evidence", false)?;
+                        scheduled = true;
+                    } else {
+                        result.pending_review += 1;
+                    }
                     result.updated_existing += 1;
                 }
             }
@@ -623,7 +691,10 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
                 .ok_or(ApiError::Internal)?
                 .min_duration_secs;
         }
-        check_registration(db, &mut input, &ids, &accounts, &cfg)?;
+        let conflicting_reports = conflicts.contains(&key);
+        if !conflicting_reports && season != Some(0) {
+            check_registration(db, &mut input, &ids, &accounts, &cfg)?;
+        }
         let g = &input.game;
         if season == Some(0) {
             let recap = scoring::preseason_game(&input, &accounts, &ids, &cfg);
@@ -631,73 +702,88 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
             publication::bump(db)?;
             continue;
         }
-        let decision = scoring::inspect(&input, &accounts, &ids, &cfg);
-        let old_season = season < current_season;
-        let conflicting_reports = conflicts.contains(&key);
-        if decision.status == RatingStatus::Rated
-            && !legacy
+        let mut decision = scoring::inspect(&input, &accounts, &ids, &cfg);
+        // 成员提交与该账号补采可能只相隔几毫秒。若本局只差待自动入册的成员，
+        // 让战报加入同一任务，但不把待入册身份写进当前正式投影。
+        if !legacy
             && !conflicting_reports
-            && (old_season
-                || cutoff.as_ref().is_none_or(|k| {
-                    (g.game_creation_ms, g.game_id, &g.platform_id) > (k.0, k.1, &k.2)
-                }))
+            && decision
+                .reason_codes
+                .iter()
+                .any(|r| r == "INSUFFICIENT_ROSTER")
+            && recalculation::game_pending(db, &key.0, key.1)?
         {
-            automatic = true;
-            historical |= old_season;
+            if proposed_members.is_none() {
+                let ids = rows(
+                    db,
+                    "SELECT substr(change_key,9) FROM automatic_changes WHERE change_key GLOB 'profile:*'",
+                    [],|r|r.get(0),
+                )?.into_iter().collect();
+                let allowed = recalculation::profiles::eligible_ids(db, &current.id, &ids)?;
+                let members =
+                    recalculation::profiles::automatic_profiles(db, &current.id, &allowed)?;
+                proposed_members = Some(identities(members));
+            }
+            if let Some((proposed_ids, proposed_accounts)) = &proposed_members {
+                if scoring::inspect(&input, proposed_accounts, proposed_ids, &cfg).status
+                    == RatingStatus::Rated
+                {
+                    decision.status = RatingStatus::Rated;
+                    decision.reason_codes.clear();
+                }
+            }
+        }
+        let old_season = season < current_season;
+        if decision.status == RatingStatus::Rated && !legacy && !conflicting_reports {
+            let in_order = !old_season
+                && cutoff.as_ref().is_none_or(|k| {
+                    (g.game_creation_ms, g.game_id, &g.platform_id) > (k.0, k.1, &k.2)
+                });
             result.valid_custom += 1;
+            if in_order {
+                sequential.push((revision, input, decision));
+            } else {
+                queue_game(db, &current.id, revision, &input, decision, false)?;
+                scheduled = true;
+            }
             continue;
         }
-        let late = decision.status == RatingStatus::Rated;
-        if late {
+        if decision.status == RatingStatus::Rated {
             publication::stage(
                 db,
                 Change::History(key),
                 "system",
                 if legacy {
                     "等待 V2 迁移发布"
-                } else if conflicting_reports {
-                    "同批首报存在冲突，须管理员核对"
                 } else {
-                    "早于或等于最后一次正式结算，须重放历史"
+                    "同批首报存在冲突，须管理员核对"
                 },
             )?;
-        } else {
-            publication::bump(db)?;
+            save_unrated(db, &current.id, revision, &input, decision, legacy)?;
+            result.pending_review += 1;
+            continue;
         }
-        if late || decision.status == RatingStatus::Review {
+        publication::bump(db)?;
+        if decision.status == RatingStatus::Review {
             result.pending_review += 1;
         }
-        // A pending game has a public battle report, but its candidate events must not leak.
-        let mut computed = if late {
-            let mut decision = decision;
-            decision.status = RatingStatus::Review;
-            decision.contribution_quality = ContributionQuality::Unavailable;
-            decision.reason_codes.insert(0, "PENDING_HISTORY".into());
-            scoring::GameResult {
-                platform_id: g.platform_id.clone(),
-                game_id: g.game_id,
-                decision,
-                deltas: Vec::new(),
-            }
-        } else {
-            scoring::replay(std::slice::from_ref(&input), &accounts, &ids, &cfg)
-                .games
-                .pop()
-                .ok_or(ApiError::Internal)?
-        };
+        let mut computed = scoring::replay(std::slice::from_ref(&input), &accounts, &ids, &cfg)
+            .games
+            .pop()
+            .ok_or(ApiError::Internal)?;
         if legacy && computed.decision.status == RatingStatus::Archived {
             computed.decision.reason_codes.push("LEGACY".into());
         }
         publication::save_game(db, &current.id, revision, &input, &computed, legacy)?;
     }
-    if automatic {
-        if historical {
-            rating_jobs::automatic_reason(db, "首次收到合格的旧赛季战报，联动重算后续赛季")?;
-        } else {
-            rating_jobs::automatic(db)?;
-        }
+    if !sequential.is_empty() && !recalculation::busy(db)? {
+        rating_jobs::automatic(db)?;
         result.recomputed = true;
     } else if result.inserted > 0 || result.updated_existing > 0 {
+        for (revision, input, decision) in sequential {
+            queue_game(db, &current.id, revision, &input, decision, true)?;
+            scheduled = true;
+        }
         publication::refresh_stats(db, &current.id, &refresh_stats)?;
         // 非计分战绩和可见修订也会改变已打开的战绩页，通知客户端刷新同批次缓存。
         db.execute(
@@ -708,7 +794,70 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
     if result.inserted != 0 {
         publication::index_members(db, &active(db)?.id)?;
     }
+    if scheduled {
+        result.auto_recalculation = Some(recalculation::status(db)?.auto_recalculation);
+    }
     Ok(result)
+}
+
+fn discard_revision(db: &Connection, suffix: &str) -> Result<()> {
+    let key = format!("revision:{suffix}");
+    recalculation::detach(db, &key)?;
+    db.execute(
+        "DELETE FROM rating_change_sets WHERE change_key=?1 AND published_run IS NULL",
+        [&key],
+    )?;
+    audit(db, "system", &key, "补传存在冲突，撤销修订提案并保留原报")
+}
+
+fn queue_game(
+    db: &Connection,
+    run: &str,
+    revision: i64,
+    input: &GameInput,
+    decision: MatchDecision,
+    urgent: bool,
+) -> Result<()> {
+    let g = &input.game;
+    let change = Change::History((g.platform_id.clone(), g.game_id));
+    let key = change.key();
+    publication::stage(db, change, "system", "合格战报按时间顺序自动重算")?;
+    recalculation::enqueue(
+        db,
+        &key,
+        if urgent { "sequential" } else { "history" },
+        urgent,
+    )?;
+    save_unrated(db, run, revision, input, decision, false)
+}
+
+/// 公开已收录的战报，正式批次中不写入试算事件、贡献或零分。
+fn save_unrated(
+    db: &Connection,
+    run: &str,
+    revision: i64,
+    input: &GameInput,
+    mut decision: MatchDecision,
+    legacy: bool,
+) -> Result<()> {
+    let g = &input.game;
+    decision.status = RatingStatus::Review;
+    decision.contribution_quality = ContributionQuality::Unavailable;
+    decision.reason_codes.insert(0, "PENDING_HISTORY".into());
+    let pending = scoring::GameResult {
+        platform_id: g.platform_id.clone(),
+        game_id: g.game_id,
+        decision,
+        deltas: Vec::new(),
+    };
+    publication::save_game(db, run, revision, input, &pending, legacy)
+}
+
+fn manual_game(db: &Connection, platform: &str, game: i64) -> Result<bool> {
+    let suffix = format!("{platform}:{game}");
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM rating_change_sets s WHERE published_run IS NULL
+        AND (change_key IN ('history:'||?1,'decision:'||?1,'revision:'||?1) OR instr(change_key,'identity:'||?1||':')=1)
+        AND NOT EXISTS(SELECT 1 FROM automatic_changes a WHERE a.id=s.id))",[suffix],|r|r.get(0))?)
 }
 
 fn pending_game(db: &Connection, platform: &str, game: i64) -> Result<bool> {
@@ -733,6 +882,9 @@ pub fn set_override(
     req: MatchOverrideRequest,
 ) -> Result<MatchDetailResponse> {
     let p = lobby::platform(platform)?;
+    if recalculation::game_pending(db, &p, game)? {
+        return Err(ApiError::ConflictMsg("该场正在自动重算，请稍后刷新".into()));
+    }
     let current = detail(db, &p, game, AuthRole::Admin)?;
     publication::stage(
         db,
@@ -790,6 +942,90 @@ pub fn set_override(
         current.decision.reason_codes.push("PENDING_HISTORY".into());
     }
     Ok(current)
+}
+
+/// 新版审核只确认当前可见的正式战报，不从规则、身份或补证编辑区推断硬条件。
+pub(crate) fn automatic_override(
+    db: &Connection,
+    platform: &str,
+    game: i64,
+    req: MatchOverrideRequest,
+) -> Result<MatchDetailResponse> {
+    let p = lobby::platform(platform)?;
+    let current = detail(db, &p, game, AuthRole::Admin)?;
+    if current.rule_version == LEGACY {
+        return Err(ApiError::LegacySnapshotUnsupported);
+    }
+    let key = (p.clone(), game);
+    let suffix = format!("{p}:{game}");
+    if recalculation::game_pending(db, &p, game)? {
+        return Err(ApiError::ConflictMsg("该场正在自动重算，请稍后刷新".into()));
+    }
+    let last:Option<i64>=db.query_row(
+        "SELECT max(id) FROM ingest_conflicts WHERE platform_id=?1 AND game_id=?2 AND resolved_at IS NULL",
+        params![p,game],|r| r.get(0),
+    )?;
+    if last.is_some() && req.manual_override.is_none() {
+        return Err(ApiError::Bad(
+            "战报存在冲突，请明确确认原报或排除计分".into(),
+        ));
+    }
+    if req.manual_override == Some(true) {
+        if current.season_id == Some(0) {
+            return Err(ApiError::Bad("预赛季战报不能改为正式计分局".into()));
+        }
+        let mut cfg = scoring(db)?;
+        if let Some(season) = crate::seasons::load(db, &current.run_id)?
+            .iter()
+            .find(|s| Some(s.id) == current.season_id)
+        {
+            cfg.min_duration_secs = season.min_duration_secs;
+        }
+        let (ids, accounts) = approved_identities(db, &current.run_id)?;
+        let overrides=rows(
+            db,
+            "SELECT participant_id,subject_id FROM match_identity_overrides WHERE platform_id=?1 AND game_id=?2",
+            params![p,game],|r| Ok((r.get(0)?,r.get(1)?)),
+        )?.into_iter().collect();
+        let input = GameInput {
+            game: current.match_data,
+            manual: Some(true),
+            registered: false,
+            overrides,
+        };
+        let decision = scoring::inspect(&input, &accounts, &ids, &cfg);
+        if decision.status != RatingStatus::Rated {
+            return Err(ApiError::Bad(format!(
+                "不符合计分硬条件：{}",
+                decision.explanation()
+            )));
+        }
+    }
+    if last.is_some() && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rating_change_sets WHERE change_key='revision:'||?1 AND published_run IS NULL)",
+        [&suffix],|r|r.get::<_,bool>(0),
+    )? {
+        discard_revision(db, &suffix)?;
+    }
+    let decision = Change::Decision(key.clone(), req.manual_override);
+    publication::stage(db, decision, "admin", &req.reason)?;
+    recalculation::enqueue(db, &format!("decision:{suffix}"), "review", false)?;
+    if let Some(last) = last {
+        publication::stage(
+            db,
+            Change::ConflictReview(key, Some(last)),
+            "admin",
+            &req.reason,
+        )?;
+        recalculation::enqueue(db, &format!("conflict:{suffix}"), "conflict", false)?;
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rating_change_sets WHERE change_key='history:'||?1 AND published_run IS NULL)",
+        [&suffix],|r|r.get::<_,bool>(0),
+    )? {
+        recalculation::enqueue(db, &format!("history:{suffix}"), "review", false)?;
+    }
+    detail(db, &p, game, AuthRole::Admin)
 }
 
 #[derive(Deserialize)]
@@ -901,11 +1137,20 @@ pub fn detail(
             decision.reason_codes.push("PRESEASON".into());
         }
     }
-    if pending_game(db, &p, game)? && !decision.reason_codes.iter().any(|c| c == "PENDING_HISTORY")
-    {
+    let auto_recalculation = if recalculation::game_pending(db, &p, game)? {
+        decision.reason_codes.retain(|c| c != "PENDING_HISTORY");
+        decision.reason_codes.insert(0, "AUTO_RECALCULATING".into());
+        Some(recalculation::status(db)?.auto_recalculation)
+    } else {
+        None
+    };
+    if manual_game(db, &p, game)? && !decision.reason_codes.iter().any(|c| c == "PENDING_HISTORY") {
         decision.reason_codes.push("PENDING_HISTORY".into());
     }
-    if role == AuthRole::Admin && has_ingest_conflict(db, &p, game)? {
+    if role == AuthRole::Admin
+        && has_ingest_conflict(db, &p, game)?
+        && !decision.reason_codes.iter().any(|c| c == "INGEST_CONFLICT")
+    {
         decision.reason_codes.push("INGEST_CONFLICT".into());
     }
     let mut deltas = HashMap::new();
@@ -941,6 +1186,9 @@ pub fn detail(
         .map(|p| deltas.remove(&p.participant_id).ok_or(ApiError::Internal))
         .collect::<Result<Vec<_>>>()?;
     Ok(MatchDetailResponse {
+        auto_recalculation,
+        review_revision: (role == AuthRole::Admin && current.rule != LEGACY)
+            .then_some(current.revision),
         season_id,
         estimated_end_ms: season_id.map(|_| estimated_end_ms),
         run_id: current.id,
@@ -1026,7 +1274,8 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         let game: MatchIngestPayload = serde_json::from_str(&row.get::<_, String>(0)?)?;
         let slot: i32 = row.get(1)?;
         let d: MatchDecision = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        let pending_publication = pending_game(db, &game.platform_id, game.game_id)?;
+        let pending_publication = manual_game(db, &game.platform_id, game.game_id)?;
+        let recalculating = recalculation::game_pending(db, &game.platform_id, game.game_id)?;
         let honors = match_honors(&game.participants)
             .remove(&slot)
             .unwrap_or_default();
@@ -1061,6 +1310,7 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
             contribution_score: row.get(6)?,
             badge: row.get(7)?,
             pending_publication,
+            recalculating,
             my_participant,
             honors,
         });
@@ -1189,10 +1439,25 @@ pub fn reviews(db: &Connection) -> Result<Vec<ReviewItem>> {
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?)))?;
     let mut list = Vec::new();
     for (p, g, start, conflict) in candidates {
+        if conflict.is_none() && recalculation::game_pending(db, &p, g)? && !manual_game(db, &p, g)?
+        {
+            continue;
+        }
         let detail = detail(db, &p, g, AuthRole::Admin)?;
         let d = detail.decision;
+        // 明确不满足对局硬条件时无需人工决定，冲突证据仍可在详情查阅。
+        if d.status == RatingStatus::Archived
+            && d.reason_codes.iter().any(|code| {
+                matches!(
+                    code.as_str(),
+                    "UNSUPPORTED_MODE" | "NOT_5V5" | "TOO_SHORT" | "EARLY_SURRENDER"
+                )
+            })
+        {
+            continue;
+        }
         if conflict.is_none()
-            && d.status != RatingStatus::Review
+            && (d.status != RatingStatus::Review || detail.auto_recalculation.is_some())
             && !d.reason_codes.iter().any(|c| c == "PENDING_HISTORY")
         {
             continue;

@@ -13,7 +13,7 @@ use zhenxin_core::{
     CustomMatchQuery, CustomMatchesResponse, IngestRequest, IngestResponse, KnownIdsRequest,
     KnownIdsResponse, LobbyRegistration, LobbyResolveRequest, LobbyResolveResponse,
     MatchDetailResponse, MatchupsResponse, PlayerProfile, PlayerRecordResponse, RatingStatus,
-    RegistrationRequest, RosterResponse, UpdatePlayerRequest, WhoAmIResponse,
+    RatingStatusResponse, RegistrationRequest, RosterResponse, UpdatePlayerRequest, WhoAmIResponse,
 };
 
 /// 结构化服务端 API 错误（保留 HTTP 状态码供鉴权吊销与冲突核实使用）。
@@ -256,6 +256,12 @@ impl ServerClient {
     pub async fn get_standings(&self, season_id: i64) -> Result<RosterResponse, ApiError> {
         let path = format!("/api/v2/seasons/{season_id}/standings");
         self.request_json::<_, ()>(Method::GET, &path, None, true)
+            .await
+    }
+
+    /// 查询自动重算状态及当前发布批次，不拉取名单和排行榜。
+    pub async fn rating_status(&self) -> Result<RatingStatusResponse, ApiError> {
+        self.request_json::<_, ()>(Method::GET, "/api/v2/rating-status", None, true)
             .await
     }
 

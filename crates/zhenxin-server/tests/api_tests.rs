@@ -74,6 +74,42 @@ async fn roster(app: &Router) -> RosterResponse {
     serde_json::from_value(read(app, "/api/v2/roster").await).unwrap()
 }
 
+async fn rating_status(app: &Router) -> RatingStatusResponse {
+    serde_json::from_value(read(app, "/api/v2/rating-status").await).unwrap()
+}
+
+fn queued(task: &Option<AutoRecalculation>) -> &AutoRecalculation {
+    let task = task.as_ref().expect("响应未附带自动重算任务");
+    assert!(task.is_pending(), "{task:?}");
+    assert!(!task.task_id.is_empty());
+    assert!(task.pending_count > 0, "{task:?}");
+    task
+}
+
+async fn await_recalculation(app: &Router, task_id: &str) -> RatingStatusResponse {
+    timeout(Duration::from_secs(15), async {
+        let mut status = rating_status(app).await;
+        loop {
+            let task = &status.auto_recalculation;
+            match task.status.as_str() {
+                "idle" => {
+                    assert_eq!(task.pending_count, 0);
+                    assert!(task.last_success_at.is_some(), "{task_id}: {status:?}");
+                    return status;
+                }
+                "queued" | "running" | "retrying" => {
+                    assert_eq!(task.task_id, task_id);
+                    sleep(Duration::from_millis(25)).await;
+                }
+                _ => panic!("自动重算异常: {status:?}"),
+            }
+            status = rating_status(app).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等待自动重算 {task_id} 超时"))
+}
+
 async fn detail(app: &Router, id: i64) -> MatchDetailResponse {
     serde_json::from_value(read(app, &format!("/api/v2/matches/CN/{id}")).await).unwrap()
 }
@@ -560,6 +596,7 @@ async fn role_boundaries() {
 async fn ingest_alias_replay_and_history() {
     let (_tmp, app) = setup();
     let id = seed(&app).await.remove(0);
+    let replacement = add(&app, 11).await;
     let mut games = [kiwi(1), kiwi(2)];
     for g in &mut games {
         g.participants[0].puuid = "alt".into();
@@ -571,18 +608,20 @@ async fn ingest_alias_replay_and_history() {
     let mut alias = account(1);
     alias["puuid"] = json!("alt");
     alias["isPrimary"] = json!(true);
-    call(
-        &app,
-        "POST",
-        &format!("/api/v2/roster/players/{id}/accounts"),
-        "admin",
-        alias,
-        200,
+    let binding: PlayerProfile = serde_json::from_value(
+        call(
+            &app,
+            "POST",
+            &format!("/api/v2/roster/players/{id}/accounts"),
+            "admin",
+            alias,
+            200,
+        )
+        .await,
     )
-    .await;
-    let (run, diff) = preview(&app, None).await;
-    assert_eq!((diff.before_matches, diff.after_matches), (0, 2));
-    assert_eq!(diff.matches.len(), 2);
+    .unwrap();
+    assert!(!binding.pending_review);
+    let task = queued(&binding.auto_recalculation);
     let staged = roster(&app).await;
     assert_eq!(staged.run_id, before.run_id);
     assert_eq!(staged.valid_matches, 0);
@@ -591,7 +630,10 @@ async fn ingest_alias_replay_and_history() {
         .iter()
         .flat_map(|p| &p.accounts)
         .all(|a| a.puuid != "alt"));
-    publish(&app, &run).await;
+    let run = await_recalculation(&app, &task.task_id).await.run_id;
+    assert_ne!(run, before.run_id);
+    assert_eq!(roster(&app).await.valid_matches, 2);
+    assert!(detail(&app, 1).await.is_valid_custom);
     let rated = admin_detail(&app, 2).await;
     assert_eq!(rated.run_id, run);
     assert_eq!(rated.matched_roster_count, 6);
@@ -664,6 +706,11 @@ async fn ingest_alias_replay_and_history() {
     assert_eq!(lobby.members[2].games_count, 2);
     assert_eq!(Some(lobby.members[2].score), slot(&rated, 10).score_after);
 
+    let accounts = format!("/api/v2/roster/players/{id}/accounts");
+    call(&app, "POST", &accounts, "admin", account(10), 409).await;
+    assert_eq!(roster(&app).await.run_id, run);
+    assert_eq!(rating_status(&app).await.auto_recalculation.status, "idle");
+
     call(
         &app,
         "DELETE",
@@ -691,6 +738,38 @@ async fn ingest_alias_replay_and_history() {
         204,
     )
     .await;
+    // 编辑区虽已解绑，正式批次仍将 alt 绑定到原成员。新的归属不能自动应用。
+    let mixed: PlayerProfile = serde_json::from_value(
+        call(
+            &app,
+            "POST",
+            &format!("/api/v2/roster/players/{}/accounts", replacement.id),
+            "admin",
+            json!({"puuid":"alt","platformId":"CN","gameName":"Alt","tagLine":"123"}),
+            200,
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(mixed.pending_review);
+    assert!(mixed.auto_recalculation.is_none());
+    assert_eq!(rating_status(&app).await.auto_recalculation.status, "idle");
+    assert_eq!(
+        slot(&detail(&app, 2).await, 1).player_id.as_deref(),
+        Some(id.as_str())
+    );
+    call(
+        &app,
+        "DELETE",
+        &format!(
+            "/api/v2/roster/accounts/alt?expectedPlayerId={}",
+            replacement.id
+        ),
+        "admin",
+        Value::Null,
+        204,
+    )
+    .await;
     let (unbind, diff) = preview(&app, None).await;
     assert_eq!((diff.before_matches, diff.after_matches), (2, 0));
     assert_eq!(roster(&app).await.valid_matches, 2);
@@ -701,13 +780,15 @@ async fn ingest_alias_replay_and_history() {
 }
 
 #[tokio::test]
-async fn guest_history_moves_only_after_publish_but_archived_matches_do_not_block_enrollment() {
+async fn guest_history_moves_after_recalculation_but_archived_matches_do_not_block_enrollment() {
     let (_tmp, app) = setup();
     seed(&app).await;
     let mut archived = game(1);
     archived.participants[9].puuid = "p11".into();
     ingest(&app, &[archived, kiwi(2), kiwi(3)]).await;
     let unrelated = add(&app, 11).await;
+    assert!(!unrelated.pending_review);
+    assert!(unrelated.auto_recalculation.is_none());
     let before = roster(&app).await;
     assert!(before
         .players
@@ -718,19 +799,24 @@ async fn guest_history_moves_only_after_publish_but_archived_matches_do_not_bloc
     let guest = guests.iter().find(|g| g.subject_id == "guest:p10").unwrap();
     assert_eq!(guest.games_count, 2);
     let enrolled = add(&app, 10).await;
-    let (run, diff) = preview(&app, None).await;
-    assert_eq!((diff.before_matches, diff.after_matches), (2, 2));
-    assert!(diff
-        .matches
-        .iter()
-        .any(|m| m.game_id == 2 && m.was_rated && m.is_rated));
-    assert_eq!(roster(&app).await.players, before.players);
+    assert!(!enrolled.pending_review);
+    let task = queued(&enrolled.auto_recalculation);
+    let during = roster(&app).await;
+    assert_eq!(during.run_id, before.run_id);
+    assert_eq!(during.players, before.players);
+    assert_eq!(during.recalculating_puuids, ["p10"]);
+    assert_eq!(queued(&during.auto_recalculation).task_id, task.task_id);
     assert_eq!(
         slot(&admin_detail(&app, 3).await, 10).subject_id,
         guest.subject_id
     );
-    publish(&app, &run).await;
+    let done = await_recalculation(&app, &task.task_id).await;
     let after = roster(&app).await;
+    assert_eq!(after.run_id, done.run_id);
+    assert_eq!(after.roster_revision, done.roster_revision);
+    assert_ne!(after.run_id, before.run_id);
+    assert_eq!(after.valid_matches, before.valid_matches);
+    assert!(after.recalculating_puuids.is_empty());
     let official = after.players.iter().find(|p| p.id == enrolled.id).unwrap();
     assert_eq!(official.rating.games_count, 2);
     assert_eq!(official.rating.display_score, guest.display_score);
@@ -775,6 +861,9 @@ async fn qualification_and_single_game_identity_are_staged_not_global() {
     let pending: MatchDetailResponse =
         serde_json::from_value(call(&app, "PATCH", decision, "admin", include, 200).await).unwrap();
     assert!(!pending.is_valid_custom);
+    // 旧管理员的单局审核 PATCH 不带 autoApply，继续只暂存决定。
+    assert!(pending.auto_recalculation.is_none());
+    assert_eq!(rating_status(&app).await.auto_recalculation.status, "idle");
     call(&app, "PUT", identity, "admin", change, 200).await;
     let (run, diff) = preview(&app, None).await;
     assert_eq!((diff.before_matches, diff.after_matches), (2, 3));
@@ -1115,7 +1204,7 @@ async fn registration_is_single_use_platform_scoped_and_matches_start_not_upload
 }
 
 #[tokio::test]
-async fn expiry_uses_opening_timestamp_and_repaired_report_claims_only_at_publish() {
+async fn expiry_uses_opening_timestamp_and_repaired_report_claims_only_after_recalculation() {
     let (tmp, app) = setup();
     let reg: LobbyRegistration =
         serde_json::from_value(call(&app, "POST", REGISTER, "member", lineup(), 200).await)
@@ -1140,11 +1229,21 @@ async fn expiry_uses_opening_timestamp_and_repaired_report_claims_only_at_publis
     let result = ingest(&app, &[expired, initial.clone()]).await;
     assert_eq!((result.valid_custom, result.pending_review), (0, 2));
     initial.game_type = "CUSTOM_GAME".into();
-    assert_eq!(ingest(&app, &[initial]).await.pending_review, 1);
-    let (candidate, diff) = preview(&app, None).await;
-    assert_eq!((diff.before_matches, diff.after_matches), (0, 1));
+    let repair = ingest(&app, &[initial]).await;
+    assert_eq!(
+        (
+            repair.updated_existing,
+            repair.pending_review,
+            repair.recomputed
+        ),
+        (1, 0, false)
+    );
+    let task = queued(&repair.auto_recalculation);
     assert_eq!(detail(&app, 2).await.decision.status, RatingStatus::Review);
-    publish(&app, &candidate).await;
+    assert_eq!(read(&app, &status).await["state"], "expired");
+    assert_eq!(roster(&app).await.valid_matches, 0);
+    await_recalculation(&app, &task.task_id).await;
+    assert_eq!(roster(&app).await.valid_matches, 1);
     assert_eq!(detail(&app, 2).await.decision.reason_codes[0], "REGISTERED");
     assert_eq!(read(&app, &status).await["state"], "matched");
     assert!(!detail(&app, 1).await.is_valid_custom);
@@ -1219,54 +1318,101 @@ async fn balance_uses_published_identities_and_does_not_store_simulated_adjustme
 async fn late_history_and_backfill_are_isolated_and_idempotent() {
     let (_tmp, app) = setup();
     seed(&app).await;
+    let substitute = add(&app, 11).await;
     let mut latest = kiwi(3);
     latest.participants[0].capture.assists = FieldQuality::Missing;
-    ingest(&app, &[latest.clone()]).await;
+    let immediate = ingest(&app, &[latest]).await;
+    assert_eq!((immediate.valid_custom, immediate.recomputed), (1, true));
+    assert!(immediate.auto_recalculation.is_none());
     assert_eq!(
         detail(&app, 3).await.decision.contribution_quality,
         ContributionQuality::OutcomeOnly
     );
+    let baseline = roster(&app).await;
+    // 同场补传可重算正式证据，但不能顺带应用借号草稿和新规则。
+    let identity = "/api/v2/admin/matches/CN/3/participants/1/identity";
+    call(
+        &app,
+        "PUT",
+        identity,
+        "admin",
+        json!({"subjectId":substitute.id,"reason":"核对单局借号"}),
+        200,
+    )
+    .await;
+    let config = ScoringConfig {
+        display_base: 1600,
+        ..Default::default()
+    };
+    let (candidate, _) = preview(&app, Some(config.clone())).await;
     let late = ingest(&app, &[kiwi(1)]).await;
-    assert_eq!((late.pending_review, late.valid_custom), (1, 0));
-    let pending_decision = detail(&app, 1).await.decision;
+    assert_eq!(
+        (late.pending_review, late.valid_custom, late.recomputed),
+        (0, 1, false)
+    );
+    let task = queued(&late.auto_recalculation);
+    let pending = detail(&app, 1).await;
+    assert_eq!(queued(&pending.auto_recalculation).task_id, task.task_id);
+    assert!(pending.deltas.iter().all(|p| p.event.is_none()));
     let mut repair = kiwi(3);
     repair.participants[0].capture.assists = FieldQuality::Verified;
+    let backfill = ingest(&app, std::slice::from_ref(&repair)).await;
     assert_eq!(
-        ingest(&app, std::slice::from_ref(&repair))
-            .await
-            .pending_review,
-        1
+        (
+            backfill.updated_existing,
+            backfill.pending_review,
+            backfill.recomputed
+        ),
+        (1, 0, false)
     );
-    let (candidate, diff) = preview(&app, None).await;
-    assert_eq!((diff.before_matches, diff.after_matches), (1, 2));
-    assert_eq!(ingest(&app, &[repair]).await.skipped_existing, 1);
+    assert_eq!(queued(&backfill.auto_recalculation).task_id, task.task_id);
+    let duplicate = ingest(&app, &[repair]).await;
+    assert_eq!(duplicate.skipped_existing, 1);
+    assert!(!duplicate.recomputed);
     assert!(!detail(&app, 1).await.is_valid_custom);
     assert_eq!(
         detail(&app, 3).await.decision.contribution_quality,
         ContributionQuality::OutcomeOnly
     );
-    // Adding an unrelated sequential match must not publish the draft or revive an old preview.
+    // 有积压时，顺序新局也随同一任务发布，不能抢先切换正式榜单。
     let res = ingest(&app, &[kiwi(4)]).await;
-    assert_eq!(res.valid_custom, 1);
-    assert_eq!(roster(&app).await.valid_matches, 2);
+    assert_eq!(
+        (res.valid_custom, res.pending_review, res.recomputed),
+        (1, 0, false)
+    );
+    assert_eq!(queued(&res.auto_recalculation).task_id, task.task_id);
+    let during = roster(&app).await;
+    assert_eq!(during.run_id, baseline.run_id);
+    assert_eq!(during.valid_matches, 1);
     assert!(!detail(&app, 1).await.is_valid_custom);
-    assert_eq!(detail(&app, 1).await.decision, pending_decision);
+    assert_eq!(detail(&app, 1).await.decision, pending.decision);
     let history: PlayerRecordResponse =
         serde_json::from_value(read(&app, "/api/v2/players/p1/record").await).unwrap();
     assert_eq!(history.matches.len(), 3);
-    assert!(
-        history
-            .matches
-            .iter()
-            .find(|g| g.game_id == 1)
-            .unwrap()
-            .pending_publication
-    );
-    assert_eq!(history.entries.len(), 2);
+    for id in [1, 4] {
+        assert!(
+            history
+                .matches
+                .iter()
+                .find(|g| g.game_id == id)
+                .unwrap()
+                .recalculating
+        );
+    }
+    assert_eq!(history.entries.len(), 1);
     assert_eq!(
         detail(&app, 3).await.decision.contribution_quality,
         ContributionQuality::OutcomeOnly
     );
+    call(
+        &app,
+        "POST",
+        RUNS,
+        "admin",
+        json!({"reason":"自动重算期间不能试算历史"}),
+        409,
+    )
+    .await;
     call(
         &app,
         "POST",
@@ -1276,13 +1422,37 @@ async fn late_history_and_backfill_are_isolated_and_idempotent() {
         409,
     )
     .await;
-    let (fresh, diff) = preview(&app, None).await;
-    assert_eq!((diff.before_matches, diff.after_matches), (2, 3));
-    publish(&app, &fresh).await;
+    let done = await_recalculation(&app, &task.task_id).await;
+    let after = roster(&app).await;
+    assert_eq!(after.run_id, done.run_id);
+    assert_ne!(after.run_id, baseline.run_id);
+    assert_eq!(after.valid_matches, 3);
+    assert_eq!(after.config, baseline.config);
     assert!(detail(&app, 1).await.is_valid_custom);
     assert_eq!(
         detail(&app, 3).await.decision.contribution_quality,
         ContributionQuality::Full
+    );
+    let history: PlayerRecordResponse =
+        serde_json::from_value(read(&app, "/api/v2/players/p1/record").await).unwrap();
+    assert_eq!(history.entries.len(), 3);
+    assert!(history.matches.iter().all(|g| !g.recalculating));
+    let published_owner = baseline
+        .players
+        .iter()
+        .find(|p| p.display_name == "P1")
+        .unwrap();
+    assert_eq!(
+        slot(&admin_detail(&app, 3).await, 1).subject_id,
+        published_owner.id
+    );
+    let (fresh, diff) = preview(&app, None).await;
+    assert_eq!((diff.before_matches, diff.after_matches), (3, 3));
+    publish(&app, &fresh).await;
+    assert_eq!(roster(&app).await.config, config);
+    assert_eq!(
+        slot(&admin_detail(&app, 3).await, 1).subject_id,
+        substitute.id
     );
 }
 
@@ -1430,7 +1600,7 @@ async fn v1_bootstrap_is_idempotent_and_only_an_explicit_publication_replaces_th
 }
 
 #[test]
-fn failed_migration_rolls_back_all_v2_tables() {
+fn failed_migration_rolls_back_rating_and_recalculation_schema() {
     let tmp = tempfile::tempdir().unwrap();
     let config = test_config(&tmp);
     let db = rusqlite::Connection::open(&config.database_path).unwrap();
@@ -1442,13 +1612,25 @@ fn failed_migration_rolls_back_all_v2_tables() {
     )
     .unwrap();
     assert!(router(config.clone()).is_err());
-    let state:(i32,i32)=db.query_row("SELECT (SELECT count(*) FROM players),
-        (SELECT count(*) FROM sqlite_master WHERE name IN ('rating_publications','roster_people','rating_runs','client_accounts','custom_match_history'))",
-        [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let state: (i32, i32) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM players), (SELECT count(*) FROM sqlite_master WHERE name IN (
+                'rating_publications','roster_people','rating_runs','client_accounts','custom_match_history',
+                'auto_recalculations','auto_recalculation_items','automatic_changes','auto_recalculation_migrations'))",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
     assert_eq!(state, (1, 0));
     db.execute("UPDATE server_settings SET value_json='{}'", [])
         .unwrap();
     assert!(router(config).is_ok());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM auto_recalculations", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -1731,7 +1913,7 @@ async fn partial_samples_do_not_mix_kda_denominators_or_turn_missing_into_zero()
 }
 
 #[tokio::test]
-async fn concurrent_duplicate_uploads_publish_once_and_pending_enrollment_remains_isolated() {
+async fn concurrent_duplicate_uploads_publish_once_and_queued_enrollment_remains_isolated() {
     let (_tmp, app) = setup();
     seed(&app).await;
     let games = [kiwi(1)];
@@ -1740,20 +1922,23 @@ async fn concurrent_duplicate_uploads_publish_once_and_pending_enrollment_remain
     assert_eq!(left.skipped_existing + right.skipped_existing, 1);
     assert_ne!(left.recomputed, right.recomputed);
     let original = roster(&app).await;
+    let (preview_id, _) = preview(&app, None).await;
     let enrolled = add(&app, 10).await;
-    assert!(enrolled.pending_review);
+    assert!(!enrolled.pending_review);
+    let task = queued(&enrolled.auto_recalculation);
     let after_pending = roster(&app).await;
     assert_eq!(after_pending.run_id, original.run_id);
     assert_eq!(after_pending.players, original.players);
-    assert_eq!(after_pending.pending_puuids, vec!["p10"]);
-    let (preview_id, _) = preview(&app, None).await;
+    assert_eq!(after_pending.recalculating_puuids, ["p10"]);
     let next = [kiwi(2)];
-    let (read_during, _) = tokio::join!(roster(&app), ingest(&app, &next));
+    let (read_during, sequential) = tokio::join!(roster(&app), ingest(&app, &next));
+    assert_eq!((sequential.valid_custom, sequential.recomputed), (1, false));
+    assert_eq!(queued(&sequential.auto_recalculation).task_id, task.task_id);
     let current = roster(&app).await;
-    assert_ne!(current.run_id, original.run_id);
+    assert_eq!(current.run_id, original.run_id);
     assert!(read_during == after_pending || read_during == current);
     assert_eq!(current.players.len(), original.players.len());
-    assert_eq!(current.pending_puuids, vec!["p10"]);
+    assert_eq!(current.recalculating_puuids, ["p10"]);
     assert_eq!(
         slot(&admin_detail(&app, 2).await, 10).subject_id,
         "guest:p10"
@@ -1762,9 +1947,8 @@ async fn concurrent_duplicate_uploads_publish_once_and_pending_enrollment_remain
         admin_get(&app, &format!("{RUNS}/{preview_id}")).await["status"],
         "stale"
     );
-    let (final_id, _) = preview(&app, None).await;
-    publish(&app, &final_id).await;
-    assert!(roster(&app).await.pending_puuids.is_empty());
+    await_recalculation(&app, &task.task_id).await;
+    assert!(roster(&app).await.recalculating_puuids.is_empty());
     let record: PlayerRecordResponse =
         serde_json::from_value(read(&app, "/api/v2/players/p10/record").await).unwrap();
     assert_eq!(record.player.id, enrolled.id);
@@ -1905,10 +2089,11 @@ async fn record_rated_only_filters_unrated_matches_and_champion_counts() {
     let mut archived_game = game(4);
     archived_game.participants[0].champion_id = 51;
     ingest(&app, &[rated1, rated2, archived_game]).await;
-    // 晚到上传的早先自定义对局进入待审核（Review）状态，不应被 rated_only 返回
+    // 自动重算完成前，晚到的合格对局不应被 rated_only 返回。
     let mut review_game = kiwi(1);
     review_game.participants[0].champion_id = 222;
-    ingest(&app, &[review_game]).await;
+    let late = ingest(&app, &[review_game]).await;
+    let task = queued(&late.auto_recalculation);
 
     let all: PlayerRecordResponse =
         serde_json::from_value(read(&app, "/api/v2/players/p1/record").await).unwrap();
@@ -1925,7 +2110,7 @@ async fn record_rated_only_filters_unrated_matches_and_champion_counts() {
     assert!(all
         .matches
         .iter()
-        .any(|m| m.game_id == 1 && m.rating_status == RatingStatus::Review));
+        .any(|m| m.game_id == 1 && m.recalculating));
     assert!(all
         .matches
         .iter()
@@ -1975,6 +2160,19 @@ async fn record_rated_only_filters_unrated_matches_and_champion_counts() {
         serde_json::to_value(&filtered_empty.champion_counts).unwrap(),
         json!([{ "championId": 103, "count": 2 }])
     );
+    await_recalculation(&app, &task.task_id).await;
+    let rated: PlayerRecordResponse = serde_json::from_value(
+        read(
+            &app,
+            "/api/v2/players/p1/record?rated_only=true&champion_id=222",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(rated.total_matches, 1);
+    assert_eq!(rated.matches[0].game_id, 1);
+    assert_eq!(rated.matches[0].rating_status, RatingStatus::Rated);
+    assert!(!rated.matches[0].recalculating);
 }
 
 #[tokio::test]
@@ -1997,11 +2195,12 @@ async fn pending_guest_reenrollment_is_idempotent_and_conflicts_are_specific() {
         .await,
     )
     .unwrap();
-    assert!(first.pending_review);
+    assert!(!first.pending_review);
+    let task = queued(&first.auto_recalculation);
 
     let pending_roster = roster(&app).await;
     assert_eq!(pending_roster.players.len(), 6);
-    assert_eq!(pending_roster.pending_puuids, vec!["p10"]);
+    assert_eq!(pending_roster.recalculating_puuids, ["p10"]);
 
     let second: PlayerProfile = serde_json::from_value(
         call(
@@ -2015,8 +2214,9 @@ async fn pending_guest_reenrollment_is_idempotent_and_conflicts_are_specific() {
         .await,
     )
     .unwrap();
-    assert!(second.pending_review);
+    assert!(!second.pending_review);
     assert_eq!(second.id, first.id);
+    assert_eq!(queued(&second.auto_recalculation).task_id, task.task_id);
 
     let mut diff_name = req.clone();
     diff_name["displayName"] = json!("OtherName");
@@ -2030,7 +2230,7 @@ async fn pending_guest_reenrollment_is_idempotent_and_conflicts_are_specific() {
     )
     .await;
     let err_msg = conflict_pending["error"].as_str().unwrap();
-    assert!(err_msg.contains("GuestTen") && err_msg.contains("等待管理员试算并发布"));
+    assert!(err_msg.contains("GuestTen") && err_msg.contains("重算"));
 
     let mut dup_active_name = account(99);
     dup_active_name["displayName"] = json!("P1");
@@ -2058,12 +2258,12 @@ async fn pending_guest_reenrollment_is_idempotent_and_conflicts_are_specific() {
     )
     .await;
     let err_msg = pending_name_err["error"].as_str().unwrap();
-    assert!(err_msg.contains("GuestTen") && err_msg.contains("待管理员发布"));
+    assert!(err_msg.contains("GuestTen") && err_msg.contains("重算"));
 
-    let (run_id, _) = preview(&app, None).await;
-    publish(&app, &run_id).await;
+    await_recalculation(&app, &task.task_id).await;
     let after = roster(&app).await;
     assert!(after.pending_puuids.is_empty());
+    assert!(after.recalculating_puuids.is_empty());
     assert_eq!(after.players.len(), 7);
 
     let post_publish = call(&app, "POST", "/api/v2/roster/players", "member", req, 409).await;
@@ -2153,7 +2353,12 @@ async fn matchups_use_login_outcome_and_published_peer_identity_only() {
             .valid_custom,
         3
     );
-    ingest(&app, &[kiwi(1)]).await;
+    let late = ingest(&app, &[kiwi(1)]).await;
+    assert_eq!(
+        (late.valid_custom, late.pending_review, late.recomputed),
+        (1, 0, false)
+    );
+    let task = queued(&late.auto_recalculation);
     let before = matchups(&app, "p1").await;
     assert_eq!(before.run_id, roster(&app).await.run_id);
     assert_eq!(before.players.len(), 9);
@@ -2179,10 +2384,18 @@ async fn matchups_use_login_outcome_and_published_peer_identity_only() {
     assert_eq!(guest.enemy.win_rate, None);
     assert_eq!(matchups(&app, "p4").await.players.len(), 9);
     assert!(matchups(&app, "p99").await.players.is_empty());
-    let (candidate, _) = preview(&app, None).await;
-    assert_eq!(matchups(&app, "p1").await, before);
-    publish(&app, &candidate).await;
-    assert_ne!(matchups(&app, "p1").await, before);
+    let done = await_recalculation(&app, &task.task_id).await;
+    let after = matchups(&app, "p1").await;
+    assert_eq!(after.run_id, done.run_id);
+    let peer = after
+        .players
+        .iter()
+        .find(|p| p.player_id.as_ref() == Some(&ids[1]))
+        .unwrap();
+    assert_eq!(
+        (peer.ally.games, peer.ally.wins, peer.enemy.games),
+        (2, 2, 1)
+    );
 }
 
 #[tokio::test]
@@ -2196,7 +2409,11 @@ async fn custom_history_filters_before_pagination_and_never_counts_a_match_twice
     let mut other = kiwi(2);
     other.platform_id = "NA1".into();
     ingest(&app, &[kiwi(2), other, classic, game(4)]).await;
-    ingest(&app, &[kiwi(1)]).await;
+    let mut insufficient = kiwi(1);
+    insufficient.participants[0].puuid = "outside".into();
+    let review = ingest(&app, &[insufficient]).await;
+    assert_eq!((review.valid_custom, review.pending_review), (0, 1));
+    assert!(review.auto_recalculation.is_none());
     let list = |q: &str| format!("/api/v2/matches/custom?{q}");
     let page: CustomMatchesResponse =
         serde_json::from_value(read(&app, &list("keyword=P&pageSize=2")).await).unwrap();
@@ -2223,6 +2440,15 @@ async fn custom_history_filters_before_pagination_and_never_counts_a_match_twice
     ] {
         assert_eq!(read(&app, &list(q)).await["totalMatches"], n, "{q}");
     }
+    call(
+        &app,
+        "PATCH",
+        "/api/v2/admin/matches/CN/1/decision",
+        "admin",
+        json!({"manualOverride":true,"reason":"核实确为内战"}),
+        200,
+    )
+    .await;
     let (candidate, _) = preview(&app, None).await;
     assert_eq!(read(&app, &list("status=rated")).await["totalMatches"], 2);
     publish(&app, &candidate).await;
@@ -2348,18 +2574,26 @@ async fn custom_history_preserves_corrected_guest_without_rated_samples() {
             0
         );
     }
-    // 补录本身有公开战报，但不能在审核前改写已纠正槽位的访客名。
+    // 补录已有公开战报，但自动重算前不能改写已纠正槽位的访客名。
     let mut latest = kiwi(6);
     latest.participants[3].puuid = "p15".into();
     assert_eq!(ingest(&app, &[latest]).await.valid_custom, 1);
     let mut pending = kiwi(5);
     pending.participants[3].game_name = "PendingName".into();
-    assert_eq!(ingest(&app, &[pending]).await.pending_review, 1);
+    let late = ingest(&app, &[pending]).await;
+    assert_eq!(
+        (late.valid_custom, late.pending_review, late.recomputed),
+        (1, 0, false)
+    );
+    let task = queued(&late.auto_recalculation);
     assert_eq!(read(&app, visitor).await["totalMatches"], 2);
     assert_eq!(
         read(&app, "/api/v2/matches/custom?keyword=PendingName").await["totalMatches"],
         1
     );
+    await_recalculation(&app, &task.task_id).await;
+    assert!(detail(&app, 5).await.is_valid_custom);
+    assert_eq!(slot(&admin_detail(&app, 2).await, 4).subject_id, "guest:p4");
 }
 
 #[tokio::test]

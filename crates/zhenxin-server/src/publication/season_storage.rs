@@ -69,20 +69,9 @@ fn incomplete() -> ApiError {
 /// 先核对归属与当前投影，再按开局顺序核对每季每人的能力链。
 pub(super) fn validate(db: &Connection, run: &str, config: &ScoringConfig) -> Result<()> {
     let plan = seasons::load(db, run)?;
-    let Some(current) = plan.last() else {
+    let default = scoring::initial(config);
+    if let Some(current) = plan.last() {
         let invalid: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM rating_subjects s LEFT JOIN rating_snapshots r USING(run_id,subject_id)
-               WHERE s.run_id=?1 AND json_extract(r.rating_json,'$.gamesCount') IS NOT
-                 (SELECT count(*) FROM rating_events e WHERE e.run_id=s.run_id AND e.subject_id=s.subject_id))",
-            [run], |r| r.get(0),
-        )?;
-        return if invalid {
-            Err(ApiError::Bad("候选批次不完整，未发布".into()))
-        } else {
-            Ok(())
-        };
-    };
-    let invalid: bool = db.query_row(
         "SELECT EXISTS(
            SELECT 1 FROM match_decisions d LEFT JOIN match_season_assignments a USING(run_id,platform_id,game_id)
            LEFT JOIN rating_run_seasons s USING(run_id,season_id)
@@ -101,42 +90,59 @@ pub(super) fn validate(db: &Connection, run: &str, config: &ScoringConfig) -> Re
            WHERE t.run_id=?1 AND (s.subject_id IS NULL OR p.season_id IS NULL OR t.season_id<=0))",
         params![run,current.id], |r|r.get(0),
     )?;
-    if invalid {
-        return Err(incomplete());
-    }
-    let default = scoring::initial(config);
-    if current.id == 0 {
-        let initial = serde_json::to_string(&default)?;
-        let non_initial: bool = db.query_row(
+        if invalid {
+            return Err(incomplete());
+        }
+        if current.id == 0 {
+            let initial = serde_json::to_string(&default)?;
+            let non_initial: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM rating_snapshots WHERE run_id=?1 AND rating_json IS NOT ?2)",
             params![run, initial],
             |r| r.get(0),
         )?;
-        if non_initial {
-            return Err(incomplete());
+            if non_initial {
+                return Err(incomplete());
+            }
+            return Ok(());
         }
-        return Ok(());
     }
 
-    let mut snapshots = BTreeMap::<i64, HashMap<String, Snapshot>>::new();
-    for (season, id, member, rating, stats) in rows(db,
+    // 未启用赛季也核对每个主体的首个先验、中间事件连续性及最终能力，不能只比场数。
+    let snapshot_sql = if plan.is_empty() {
+        "SELECT 0,s.subject_id,s.is_member,r.rating_json,r.stats_json FROM rating_subjects s
+         LEFT JOIN rating_snapshots r USING(run_id,subject_id) WHERE s.run_id=?1"
+    } else {
         "SELECT r.season_id,r.subject_id,s.is_member,r.rating_json,r.stats_json
-         FROM season_rating_snapshots r JOIN rating_subjects s USING(run_id,subject_id) WHERE r.run_id=?1",
-        [run], |r| Ok((r.get::<_, i64>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)),
-    )? {
-        snapshots.entry(season).or_default().insert(id, Snapshot {
-            member,
-            rating: serde_json::from_str(&rating)?,
-            stats: serde_json::from_str(&stats)?,
-            chain: None,
-        });
+         FROM season_rating_snapshots r JOIN rating_subjects s USING(run_id,subject_id) WHERE r.run_id=?1"
+    };
+    let mut snapshots = BTreeMap::<i64, HashMap<String, Snapshot>>::new();
+    for (season, id, member, rating, stats) in rows(db, snapshot_sql, [run], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })? {
+        snapshots.entry(season).or_default().insert(
+            id,
+            Snapshot {
+                member,
+                rating: serde_json::from_str(&rating)?,
+                stats: serde_json::from_str(&stats)?,
+                chain: None,
+            },
+        );
     }
     let mut stmt = db.prepare_cached(
-        "SELECT a.season_id,e.subject_id,e.delta_json,json_extract(p.value,'$.win')
-         FROM rating_events e JOIN match_season_assignments a USING(run_id,platform_id,game_id)
+        "SELECT coalesce(a.season_id,0),e.subject_id,e.delta_json,json_extract(p.value,'$.win'),
+             coalesce(json_extract(d.overrides_json,'$.\"'||e.participant_id||'\"'),sa.subject_id,'guest:'||json_extract(p.value,'$.puuid'))
+         FROM rating_events e LEFT JOIN match_season_assignments a USING(run_id,platform_id,game_id)
          JOIN match_decisions d USING(run_id,platform_id,game_id)
          JOIN match_revisions r ON r.id=d.revision_id
          JOIN json_each(r.payload_json,'$.participants') p ON json_extract(p.value,'$.participantId')=e.participant_id
+         LEFT JOIN subject_accounts sa ON sa.run_id=e.run_id AND sa.puuid=json_extract(p.value,'$.puuid')
          JOIN matches m ON m.platform_id=e.platform_id AND m.game_id=e.game_id
          WHERE e.run_id=?1 ORDER BY m.game_creation_ms,m.game_id,m.platform_id",
     )?;
@@ -152,6 +158,9 @@ pub(super) fn validate(db: &Connection, run: &str, config: &ScoringConfig) -> Re
         let id: String = row.get(1)?;
         let delta: ParticipantRatingDelta = serde_json::from_str(&row.get::<_, String>(2)?)?;
         let won: bool = row.get(3)?;
+        if id != row.get::<_, String>(4)? {
+            return Err(incomplete());
+        }
         snapshots
             .get_mut(&season)
             .and_then(|s| s.get_mut(&id))
@@ -164,14 +173,19 @@ pub(super) fn validate(db: &Connection, run: &str, config: &ScoringConfig) -> Re
     }
 
     let mut previous = HashMap::<String, Snapshot>::new();
-    for season in plan.iter().filter(|s| s.id > 0) {
-        let current = snapshots.remove(&season.id).unwrap_or_default();
+    let scopes = plan
+        .iter()
+        .filter(|s| s.id > 0)
+        .map(|s| s.id)
+        .chain(plan.is_empty().then_some(0));
+    for season_id in scopes {
+        let current = snapshots.remove(&season_id).unwrap_or_default();
         if previous.keys().any(|id| !current.contains_key(id)) {
             return Err(incomplete());
         }
         for (id, snapshot) in &current {
             snapshot.validate(
-                season.id,
+                season_id,
                 id,
                 previous.get(id).map(|s| &s.rating),
                 &default,
@@ -266,10 +280,11 @@ impl Snapshot {
             self.chain.as_ref().map_or((initial, initial, 0, 0), |c| {
                 (c.first, c.last, c.games, c.wins)
             });
-        if rating.season_start_score != Some(start)
+        if rating.season_start_score != (season_id > 0).then_some(start)
             || rating.previous_final_score != previous_final
             || rating.inherited_from_season != inherited_from
-            || rating.season_net_delta != Some(last.score.saturating_sub(start))
+            || rating.season_net_delta
+                != (season_id > 0).then_some(last.score.saturating_sub(start))
             || first != initial
             || last != final_skill
             || final_skill.sigma <= 0.0

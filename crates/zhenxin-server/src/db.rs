@@ -26,11 +26,13 @@ impl Database {
         tx.execute_batch(include_str!("../migrations/003_client_accounts.sql"))?;
         tx.execute_batch(include_str!("../migrations/004_timeline_backfill.sql"))?;
         tx.execute_batch(include_str!("../migrations/005_seasons.sql"))?;
+        tx.execute_batch(include_str!("../migrations/006_auto_recalculation.sql"))?;
         crate::publication::bootstrap(&tx)?;
         tx.execute("UPDATE rating_runs SET status='failed', error='服务重启，需重新试算', finished_at=?1 WHERE status IN ('queued','running')", [now()])?;
         tx.commit()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::seasons::advance(&tx, now())?;
+        crate::recalculation::recover(&tx)?;
         tx.commit()?;
         let writer = Arc::new(Mutex::new(db));
         let reader = if path == Path::new(":memory:") {
@@ -63,6 +65,28 @@ impl Database {
                 .await
                 {
                     tracing::warn!(%error, "赛季定时任务失败，将在下一次检查重试");
+                }
+            }
+        });
+    }
+
+    pub(crate) fn schedule_recalculations(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let writer = Arc::downgrade(&self.writer);
+        let reader = Arc::downgrade(&self.reader);
+        runtime.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let (Some(writer), Some(reader)) = (writer.upgrade(), reader.upgrade()) else {
+                    break;
+                };
+                let db = Self { writer, reader };
+                if let Err(error) = crate::recalculation::process_due(&db, now()).await {
+                    tracing::warn!(%error, "自动重算队列检查失败，将在下次检查时重试");
                 }
             }
         });
@@ -324,16 +348,24 @@ fn roster_for(db: &Connection, requested: Option<i64>) -> Result<RosterResponse>
             .then_with(|| b.rating.mu.total_cmp(&a.rating.mu))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let pending_puuids = rows(
+    let additions = rows(
         db,
-        "SELECT a.puuid FROM roster_accounts a
+        "SELECT a.puuid,EXISTS(SELECT 1 FROM automatic_changes WHERE change_key='profile:'||a.player_id) FROM roster_accounts a
          WHERE NOT EXISTS (
              SELECT 1 FROM subject_accounts s WHERE s.run_id=?1 AND s.puuid=a.puuid
          )
          ORDER BY a.puuid",
         [&p.id],
-        |r| r.get::<_, String>(0),
+        |r| Ok((r.get::<_, String>(0)?,r.get::<_,bool>(1)?)),
     )?;
+    let (mut pending_puuids, mut recalculating_puuids) = (Vec::new(), Vec::new());
+    for (puuid, automatic) in additions {
+        if automatic {
+            recalculating_puuids.push(puuid)
+        } else {
+            pending_puuids.push(puuid)
+        }
+    }
     let (total_matches, valid_matches) = if let Some(season) = season {
         (season.total_matches, season.rated_matches)
     } else {
@@ -344,6 +376,8 @@ fn roster_for(db: &Connection, requested: Option<i64>) -> Result<RosterResponse>
         )?
     };
     Ok(RosterResponse {
+        auto_recalculation: Some(crate::recalculation::status(db)?.auto_recalculation),
+        recalculating_puuids,
         config,
         seasons,
         season_id,

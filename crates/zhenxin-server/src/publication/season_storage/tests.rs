@@ -43,6 +43,7 @@ fn fixture() -> Connection {
         include_str!("../../../migrations/003_client_accounts.sql"),
         include_str!("../../../migrations/004_timeline_backfill.sql"),
         include_str!("../../../migrations/005_seasons.sql"),
+        include_str!("../../../migrations/006_auto_recalculation.sql"),
     ] {
         db.execute_batch(sql).unwrap();
     }

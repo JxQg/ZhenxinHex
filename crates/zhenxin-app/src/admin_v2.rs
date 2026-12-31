@@ -15,8 +15,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use zhenxin_core::{
-    is_v3, rule_algorithm, AuditEntry, GuestSummary, MatchDetailResponse, MatchOverrideRequest,
-    RatingAlgorithm, RatingRuleVersion, RatingRun, ReviewItem, RunDiff, ScoringConfig,
+    is_v3, rule_algorithm, AuditEntry, GuestSummary, MatchDetailResponse, RatingAlgorithm,
+    RatingRuleVersion, RatingRun, RatingStatusResponse, ReviewItem, RunDiff, ScoringConfig,
     RATING_PROTOCOL, SEASON_PROTOCOL,
 };
 
@@ -86,6 +86,39 @@ pub(crate) fn has_reason(detail: &MatchDetailResponse, code: &str) -> bool {
     detail.decision.reason_codes.iter().any(|c| c == code)
 }
 
+#[derive(Clone, Debug)]
+struct DecisionBase {
+    run_id: String,
+    roster_revision: i64,
+    review_revision: i64,
+}
+
+impl DecisionBase {
+    fn from_detail(supported: bool, detail: &MatchDetailResponse) -> Option<Self> {
+        supported.then_some(())?;
+        Some(Self {
+            run_id: detail.run_id.clone(),
+            roster_revision: detail.roster_revision,
+            review_revision: detail.review_revision?,
+        })
+    }
+}
+
+fn decision_body(
+    decision: Option<bool>,
+    reason: &str,
+    base: Option<&DecisionBase>,
+) -> serde_json::Value {
+    match base {
+        Some(base) => json!({
+            "manualOverride": decision, "reason": reason, "autoApply": true,
+            "runId": base.run_id, "rosterRevision": base.roster_revision,
+            "reviewRevision": base.review_revision,
+        }),
+        None => json!({"manualOverride": decision, "reason": reason}),
+    }
+}
+
 pub(crate) fn stable_guest_puuid(id: &str) -> Option<&str> {
     let puuid = id.strip_prefix("guest:")?;
     (!puuid.is_empty() && !puuid.contains(':')).then_some(puuid)
@@ -95,7 +128,8 @@ pub(crate) fn stable_guest_puuid(id: &str) -> Option<&str> {
 enum Op {
     List(Tab),
     Match(Game),
-    Decision(Game, Option<bool>, String),
+    Decision(Game, Option<bool>, String, Option<DecisionBase>),
+    RetryRating(String),
     Identity(Game, i32, Option<String>, String),
     PrepareV3,
     Start(Option<ScoringConfig>, String),
@@ -147,6 +181,8 @@ enum Reply {
     Audit(Vec<AuditEntry>),
     Match(Box<MatchDetailResponse>),
     Staged(Game, String),
+    DecisionQueued(Game, String, RatingStatusResponse),
+    RatingRetried(RatingStatusResponse),
     PreparedV3(ScoringConfig),
     Run(Box<RatingRun>),
     Diff(String, RunDiff),
@@ -297,7 +333,10 @@ async fn start_rating_run(
 }
 
 fn validate_staged_decision(game: &Game, detail: &MatchDetailResponse) -> Result<(), ApiError> {
-    if !game.matches(detail) || !has_reason(detail, "PENDING_HISTORY") {
+    if !game.matches(detail)
+        || detail.auto_recalculation.is_some()
+        || !has_reason(detail, "PENDING_HISTORY")
+    {
         return Err(ApiError::other("未确认待发布判定，请刷新对局核实"));
     }
     Ok(())
@@ -321,11 +360,8 @@ async fn request(client: &ServerClient, op: Op) -> Result<Reply, ApiError> {
             }
             Reply::Match(Box::new(detail))
         }
-        Op::Decision(game, manual_override, reason) => {
-            let body = MatchOverrideRequest {
-                manual_override,
-                reason,
-            };
+        Op::Decision(game, manual_override, reason, base) => {
+            let body = decision_body(manual_override, &reason, base.as_ref());
             let detail: MatchDetailResponse = client
                 .request_json(
                     Method::PATCH,
@@ -334,14 +370,47 @@ async fn request(client: &ServerClient, op: Op) -> Result<Reply, ApiError> {
                     true,
                 )
                 .await?;
-            validate_staged_decision(&game, &detail)?;
             let action = match manual_override {
                 Some(true) => "确认内战",
                 Some(false) => "排除",
                 None => "恢复自动判定",
             };
             let summary = format!("{} / {} · {action}", game.0, game.1);
-            Reply::Staged(game, summary)
+            if let Some(task) = detail.auto_recalculation.as_ref().filter(|task| {
+                base.is_some()
+                    && game.matches(&detail)
+                    && !task.task_id.is_empty()
+                    && (task.is_pending() || task.status == "failed")
+            }) {
+                Reply::DecisionQueued(
+                    game,
+                    summary,
+                    RatingStatusResponse {
+                        run_id: detail.run_id,
+                        roster_revision: detail.roster_revision,
+                        auto_recalculation: task.clone(),
+                    },
+                )
+            } else {
+                // 只有明确确认保存为草稿时才进入手动流程。
+                validate_staged_decision(&game, &detail)?;
+                Reply::Staged(game, summary)
+            }
+        }
+        Op::RetryRating(task) => {
+            let status: RatingStatusResponse = client
+                .request_json(
+                    Method::POST,
+                    &format!("{API}/rating-status/retry"),
+                    Some(&json!({"taskId": task})),
+                    true,
+                )
+                .await?;
+            if status.auto_recalculation.task_id != task || !status.auto_recalculation.is_pending()
+            {
+                return Err(ApiError::other("未确认任务已重试，请刷新自动重算状态"));
+            }
+            Reply::RatingRetried(status)
         }
         Op::Identity(game, slot, subject, reason) => {
             let path = format!("{}/participants/{slot}/identity", game.path());
@@ -552,6 +621,7 @@ impl Change {
 pub(crate) enum Action {
     Go(Tab),
     Refresh,
+    RetryRating(String),
     Verify,
     Page(usize),
     LoadRule(ScoringConfig),
@@ -651,6 +721,7 @@ pub(crate) struct AdminV2 {
     pub guests: Vec<GuestSummary>,
     pub audit: Vec<AuditEntry>,
     pub detail: Option<Box<MatchDetailResponse>>,
+    detail_target: Option<Game>,
     pub detail_fresh: bool,
     pub slot: Option<i32>,
     pub focus: Option<Focus>,
@@ -695,6 +766,7 @@ impl AdminV2 {
             guests: vec![],
             audit: vec![],
             detail: None,
+            detail_target: None,
             detail_fresh: false,
             slot: None,
             focus: None,
@@ -730,6 +802,7 @@ impl AdminV2 {
         self.focus = None;
         self.confirm = None;
         self.detail = None;
+        self.detail_target = None;
         self.detail_fresh = false;
         self.slot = None;
         self.projection = None;
@@ -809,6 +882,41 @@ impl AdminV2 {
 }
 
 impl ZhenxinApp {
+    pub(crate) fn automatic_review(&self, detail: &MatchDetailResponse) -> bool {
+        self.roster.supports_auto_recalculation() && detail.review_revision.is_some()
+    }
+
+    pub(crate) fn invalidate_admin_match(&mut self) {
+        let s = &mut self.admin_v2;
+        s.detail = None;
+        s.detail_fresh = false;
+        s.slot = None;
+        if matches!(s.confirm, Some(Change::Decision(..) | Change::Identity(..))) {
+            s.confirm = None;
+            self.admin_feedback = Some((false, "正式批次已变化，请重新核对对局。".into()));
+        }
+        if s.tab == Tab::Reviews && !s.submitting {
+            s.loading = false;
+            s.last_id = 0;
+        }
+    }
+
+    pub(crate) fn reload_admin_reviews(&mut self) {
+        if self.active_tab != NavTab::Admin
+            || self.admin_v2.tab != Tab::Reviews
+            || self.admin_v2.submitting
+            || self.admin_v2.confirm.is_some()
+        {
+            return;
+        }
+        let op = self
+            .admin_v2
+            .detail_target
+            .clone()
+            .map_or(Op::List(Tab::Reviews), Op::Match);
+        self.send_admin(op);
+    }
+
     fn admin_verified(&self) -> bool {
         self.admin_auth.verified && !self.admin_auth.checking
     }
@@ -864,7 +972,8 @@ impl ZhenxinApp {
         self.admin_v2.last_id = id;
         self.admin_v2.loading = true;
         self.admin_v2.submitting = op.writes();
-        if matches!(op, Op::Match(_)) {
+        if let Op::Match(game) = &op {
+            self.admin_v2.detail_target = Some(game.clone());
             self.admin_v2.detail_fresh = false;
         }
         if let Op::List(tab) = &op {
@@ -947,6 +1056,12 @@ impl ZhenxinApp {
         }
         self.admin_v2.check_target(change)
             && match change {
+                Change::Decision(_, decision) => self.admin_v2.detail.as_deref().is_some_and(|d| {
+                    d.auto_recalculation.is_none()
+                        && !(decision.is_none()
+                            && self.automatic_review(d)
+                            && has_reason(d, "INGEST_CONFLICT"))
+                }),
                 Change::Identity(_, _, subject, _) => valid_subject(
                     subject.as_deref(),
                     &self.roster.players,
@@ -995,7 +1110,11 @@ impl ZhenxinApp {
                 self.admin_v2.projection = None;
                 Op::SeasonChange(change, reason)
             }
-            Change::Decision(game, decision) => Op::Decision(game, decision, reason),
+            Change::Decision(game, decision) => {
+                let detail = self.admin_v2.detail.as_deref().ok_or("请重新核对对局")?;
+                let base = DecisionBase::from_detail(self.automatic_review(detail), detail);
+                Op::Decision(game, decision, reason, base)
+            }
             Change::Identity(game, slot, subject, _) => Op::Identity(game, slot, subject, reason),
             Change::Unbind(puuid, player_id, _) => {
                 if !self
@@ -1059,19 +1178,30 @@ impl ZhenxinApp {
                 if self.admin_v2.loading {
                     return Ok(());
                 }
+                self.runtime.send(AppCommand::RefreshRatingStatus);
+                self.refresh_published_roster();
                 if let Some(f) = &mut self.admin_v2.focus {
                     f.diff = None;
                     let id = f.run.id.clone();
                     self.send_admin(Op::Inspect(id));
-                } else if let Some(d) = &self.admin_v2.detail {
+                } else if let Some(game) = self.admin_v2.detail_target.clone() {
                     self.admin_v2.slot = None;
-                    self.send_admin(Op::Match(Game(
-                        d.match_data.platform_id.clone(),
-                        d.match_data.game_id,
-                    )));
+                    self.send_admin(Op::Match(game));
                 } else {
                     self.admin_tab(self.admin_v2.tab);
                 }
+            }
+            Action::RetryRating(task_id) => {
+                if !self.server.connected
+                    || self.admin_v2.loading
+                    || !self.roster.rating_task().is_some_and(|task| {
+                        !task_id.is_empty() && task.task_id == task_id && task.status == "failed"
+                    })
+                {
+                    return Err("任务状态已变化，请刷新后重试".into());
+                }
+                self.admin_feedback = None;
+                self.send_admin(Op::RetryRating(task_id));
             }
             Action::Verify => self.reverify_admin(window, cx),
             Action::Page(n) => self.admin_v2.page = n,
@@ -1275,7 +1405,7 @@ impl ZhenxinApp {
             Ok(reply) => reply,
             Err(err) => {
                 let hint = if err.is_conflict() {
-                    "；数据已变更，请刷新并重新试算"
+                    "；请刷新数据并重新核对后再操作"
                 } else if writing {
                     "；请先刷新核实提交结果，不要重复操作"
                 } else {
@@ -1292,6 +1422,9 @@ impl ZhenxinApp {
                     }
                     self.admin_v2.detail_fresh = false;
                 }
+                if err.is_conflict() {
+                    self.runtime.send(AppCommand::RefreshRatingStatus);
+                }
                 if self.admin_v2.tab == Tab::Reviews {
                     self.admin_v2.slot = None;
                 }
@@ -1299,6 +1432,9 @@ impl ZhenxinApp {
                 return;
             }
         };
+        if writing {
+            self.runtime.send(AppCommand::RefreshRatingStatus);
+        }
         match reply {
             Reply::Runs(runs) => {
                 self.admin_v2.runs = runs;
@@ -1382,6 +1518,26 @@ impl ZhenxinApp {
                 self.admin_v2.slot = None;
                 self.send_admin(Op::Match(game));
             }
+            Reply::DecisionQueued(game, summary, status) => {
+                let label =
+                    crate::state::RatingWork::automatic(Some(&status.auto_recalculation)).label();
+                self.admin_feedback = Some((
+                    true,
+                    format!("{summary} · 已提交自动重算。{label}，正式评分以发布结果为准。"),
+                ));
+                self.apply_rating_task(status);
+                self.admin_v2.slot = None;
+                if !self.roster.awaiting_rating_publication() && !self.admin_v2.loading {
+                    self.send_admin(Op::Match(game));
+                }
+            }
+            Reply::RatingRetried(status) => {
+                self.admin_feedback = Some((true, "已重新排队，等待服务端自动重算并发布。".into()));
+                self.apply_rating_task(status);
+                if !self.roster.awaiting_rating_publication() && !self.admin_v2.loading {
+                    self.reload_admin_reviews();
+                }
+            }
             Reply::Run(run) => {
                 let id = run.id.clone();
                 if writing {
@@ -1421,6 +1577,10 @@ impl ZhenxinApp {
                 }
             }
             Reply::Published(run) => {
+                if self.roster.run_id != run.id {
+                    self.roster.expected_run = Some(run.id.clone());
+                }
+                self.invalidate_publication_views();
                 let tab = if self.admin_v2.tab == Tab::Seasons {
                     Tab::Seasons
                 } else {
@@ -1556,13 +1716,100 @@ mod tests {
         assert!(validate_staged_decision(&Game("CN".into(), 43), &detail).is_err());
         assert_eq!(detail.manual_override, Some(false));
         assert_eq!(
-            serde_json::to_value(MatchOverrideRequest {
-                manual_override: None,
-                reason: reason.into()
-            })
-            .unwrap(),
+            decision_body(None, reason, None),
             json!({"manualOverride": null, "reason": reason})
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_review_and_retry_use_checked_revisions_and_exact_task() {
+        use axum::{
+            extract::State,
+            routing::{patch, post},
+            Json, Router,
+        };
+        use zhenxin_core::AutoRecalculation;
+
+        let task = AutoRecalculation {
+            task_id: "synthetic-task".into(),
+            status: "queued".into(),
+            pending_count: 1,
+            ..Default::default()
+        };
+        let mut detail = synthetic_game();
+        detail.run_id = "synthetic-run".into();
+        detail.roster_revision = 8;
+        assert!(DecisionBase::from_detail(true, &detail).is_none());
+        detail.review_revision = Some(19);
+        assert!(DecisionBase::from_detail(false, &detail).is_none());
+        let router = Router::new()
+            .route(
+                "/api/v2/admin/matches/CN/42/decision",
+                patch(
+                    |State((mut detail, task)): State<(MatchDetailResponse, AutoRecalculation)>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        if body.get("autoApply").is_some() {
+                            assert_eq!(
+                                body,
+                                json!({"manualOverride":true, "reason":"核对原报", "autoApply":true,
+                            "runId":"synthetic-run", "rosterRevision":8, "reviewRevision":19})
+                            );
+                            detail.auto_recalculation = Some(task);
+                        } else {
+                            assert_eq!(
+                                body,
+                                json!({"manualOverride":null, "reason":"恢复自动判定"})
+                            );
+                            detail.decision.reason_codes.push("PENDING_HISTORY".into());
+                        }
+                        Json(detail)
+                    },
+                ),
+            )
+            .route(
+                "/api/v2/admin/rating-status/retry",
+                post(
+                    |State((detail, task)): State<(MatchDetailResponse, AutoRecalculation)>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(body, json!({"taskId":"synthetic-task"}));
+                        Json(RatingStatusResponse {
+                            run_id: detail.run_id,
+                            roster_revision: detail.roster_revision,
+                            auto_recalculation: task,
+                        })
+                    },
+                ),
+            )
+            .with_state((detail.clone(), task));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = ServerClient::loopback(addr);
+        let game = Game("CN".into(), 42);
+        let base = DecisionBase::from_detail(true, &detail);
+        let queued = request(
+            &client,
+            Op::Decision(game.clone(), Some(true), "核对原报".into(), base),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(queued, Reply::DecisionQueued(key, _, status) if key == game && status.auto_recalculation.task_id == "synthetic-task")
+        );
+        let staged = request(
+            &client,
+            Op::Decision(game.clone(), None, "恢复自动判定".into(), None),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(staged, Reply::Staged(key, _) if key == game));
+        let retried = request(&client, Op::RetryRating("synthetic-task".into()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(retried, Reply::RatingRetried(status) if status.auto_recalculation.is_pending())
+        );
+        server.abort();
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! 战绩主视图：服务端能力档案、单局贡献与能力趋势、历史战绩列表。
 
-use crate::state::{RecordViewState, SummonerSnapshot};
+use crate::state::{RatingWork, RecordViewState, RosterState, SummonerSnapshot};
 use crate::theme::{DensityMetrics, Palette};
-use crate::ui::{badge_pill_sized, confidence_badge, format_duration, format_timestamp};
+use crate::ui::{
+    badge_pill_sized, confidence_badge, format_duration, format_timestamp, rating_work_badge,
+};
 use crate::views::honors;
 use crate::views::match_detail::{
     captured_stat, contribution_text, contribution_value, kda_text, status_badge, V3_MEDAL_NOTE,
@@ -28,8 +30,8 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zhenxin_core::{
-    is_v3, ChampionCount, PlayerMatchSummary, PlayerProfile, PlayerRating, PlayerRecordResponse,
-    PlayerStats, RatingEntry, RatingStatus,
+    is_v3, AutoRecalculation, ChampionCount, PlayerMatchSummary, PlayerRating,
+    PlayerRecordResponse, PlayerStats, RatingEntry, RatingStatus,
 };
 use zhenxin_lcu::GameAssetCatalog;
 
@@ -54,11 +56,10 @@ pub fn render_record_view(
     insights: &crate::insights::Insights,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
-    roster_players: &[PlayerProfile],
+    roster: &RosterState,
     lcu_summoner: Option<&SummonerSnapshot>,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
     cb: RecordCallbacks,
@@ -88,7 +89,8 @@ pub fn render_record_view(
         let unenrolled_self = if !state.loading_record && state.selected_player_id.is_none() {
             lcu_summoner.filter(|me| {
                 !me.puuid.is_empty()
-                    && !roster_players
+                    && !roster
+                        .players
                         .iter()
                         .any(|p| p.accounts.iter().any(|a| a.puuid == me.puuid))
             })
@@ -98,7 +100,7 @@ pub fn render_record_view(
         if let Some(me) = unenrolled_self {
             let on_add_self = cb.on_add_self.clone();
             let is_enrolling = enrolling_puuids.contains(me.puuid.as_str());
-            let is_pending = pending_puuids.contains(me.puuid.as_str());
+            let work = roster.enrollment_status(me.puuid.as_str());
             return root.child(
                 card(palette, density)
                     .py_10()
@@ -132,13 +134,8 @@ pub fn render_record_view(
                                         palette.accent,
                                         badge_fs,
                                     ))
-                                } else if is_pending {
-                                    el.child(badge_pill_sized(
-                                        "已提交 · 待管理员发布",
-                                        palette.amber_soft,
-                                        palette.amber,
-                                        badge_fs,
-                                    ))
+                                } else if let Some(work) = work {
+                                    el.child(rating_work_badge(work, palette, badge_fs))
                                 } else {
                                     el.child(action_btn(
                                         "rec-enroll-self",
@@ -271,6 +268,7 @@ pub fn render_record_view(
     root = root.child(render_match_list(
         state,
         record,
+        roster.rating_task(),
         icon_cache,
         catalog,
         palette,
@@ -904,6 +902,7 @@ fn collect_champion_counts(record: &PlayerRecordResponse) -> Vec<&ChampionCount>
 fn render_match_list(
     state: &RecordViewState,
     record: &PlayerRecordResponse,
+    task: Option<&AutoRecalculation>,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
     palette: Palette,
@@ -1279,6 +1278,7 @@ fn render_match_list(
                 render_match_row(
                     i,
                     m,
+                    task,
                     v3,
                     is_sel,
                     icon_cache,
@@ -1367,6 +1367,7 @@ fn render_match_list(
 fn render_match_row(
     idx: usize,
     m: &PlayerMatchSummary,
+    task: Option<&AutoRecalculation>,
     v3: bool,
     is_selected: bool,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
@@ -1382,6 +1383,7 @@ fn render_match_row(
         (true, false) => ("失败", palette.red),
     };
     let fields = match_rating_fields(m);
+    let work = RatingWork::for_summary(m.recalculating, task);
     let (delta_text, delta_color) = delta_display(fields.delta, palette);
     let (kda, ratio) = kda_text(p);
     let damage = captured_stat(
@@ -1476,9 +1478,12 @@ fn render_match_row(
                                         badge_fs,
                                     ))
                                 })
-                                .when(m.season_id != Some(crate::seasons::PRESEASON), |el| {
-                                    el.child(status_badge(m.rating_status, palette, badge_fs))
-                                })
+                                .when(
+                                    m.season_id != Some(crate::seasons::PRESEASON)
+                                        && (!m.recalculating
+                                            || m.rating_status != RatingStatus::Review),
+                                    |el| el.child(status_badge(m.rating_status, palette, badge_fs)),
+                                )
                                 .when_some(fields.badge, |el, badge| {
                                     let (bg, fg) = match badge {
                                         "MVP" => (palette.amber_soft, palette.amber),
@@ -1494,11 +1499,13 @@ fn render_match_row(
                                     &m.honors,
                                     palette,
                                 ))
+                                .when_some(work, |el, work| {
+                                    el.child(rating_work_badge(work, palette, badge_fs))
+                                })
                                 .when(fields.pending_publication, |el| {
-                                    el.child(badge_pill_sized(
-                                        "历史变更待发布",
-                                        palette.amber_soft,
-                                        palette.amber,
+                                    el.child(rating_work_badge(
+                                        RatingWork::AwaitingPublication,
+                                        palette,
                                         badge_fs,
                                     ))
                                 })
@@ -1634,7 +1641,7 @@ fn pick_stats(record: &PlayerRecordResponse, limit: usize) -> Option<&PlayerStat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zhenxin_core::{StatSampleCounts, StatsSample};
+    use zhenxin_core::{PlayerProfile, StatSampleCounts, StatsSample};
 
     #[test]
     fn missing_sample_never_substitutes_unfiltered_totals() {
@@ -1716,6 +1723,33 @@ mod tests {
             (fields.badge, fields.delta, fields.score_after),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn automatic_queue_keeps_personal_match_settlement_and_manual_draft_separate() {
+        let mut row = PlayerMatchSummary {
+            rating_status: RatingStatus::Rated,
+            pending_publication: true,
+            recalculating: true,
+            delta: Some(12),
+            ..Default::default()
+        };
+        let task = AutoRecalculation {
+            status: "failed".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            RatingWork::for_summary(row.recalculating, Some(&task)),
+            Some(RatingWork::Failed)
+        );
+        assert!(match_rating_fields(&row).pending_publication);
+        assert_eq!(match_rating_fields(&row).delta, Some(12));
+        row.recalculating = false;
+        assert_eq!(
+            RatingWork::for_summary(row.recalculating, Some(&task)),
+            None
+        );
+        assert!(match_rating_fields(&row).pending_publication);
     }
 
     #[test]

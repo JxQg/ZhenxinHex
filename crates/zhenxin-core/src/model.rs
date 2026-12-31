@@ -200,6 +200,8 @@ pub struct PlayerStats {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recalculation: Option<AutoRecalculation>,
     #[serde(default)]
     pub pending_review: bool,
     pub id: String,
@@ -292,6 +294,8 @@ pub struct IngestRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recalculation: Option<AutoRecalculation>,
     pub pending_review: usize,
     pub conflicts: usize,
     pub received: usize,
@@ -303,9 +307,38 @@ pub struct IngestResponse {
     pub recomputed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRecalculation {
+    pub task_id: String,
+    pub status: String,
+    pub pending_count: usize,
+    pub last_success_at: Option<i64>,
+    pub error: Option<String>,
+    pub failures: usize,
+}
+
+impl AutoRecalculation {
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "running" | "retrying")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RatingStatusResponse {
+    pub run_id: String,
+    pub roster_revision: i64,
+    pub auto_recalculation: AutoRecalculation,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RosterResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recalculation: Option<AutoRecalculation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recalculating_puuids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seasons: Vec<crate::SeasonSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,6 +430,8 @@ pub struct StatsSample {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerMatchSummary {
+    #[serde(default)]
+    pub recalculating: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season_id: Option<i64>,
     pub rating_status: RatingStatus,
@@ -467,6 +502,11 @@ pub struct ParticipantRatingDelta {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchDetailResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recalculation: Option<AutoRecalculation>,
+    /// 管理员核对的输入版本，防止确认尚未看到的补报冲突。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_revision: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

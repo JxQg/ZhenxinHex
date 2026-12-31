@@ -6,7 +6,7 @@ use crate::postgame::{self, PostgameInput};
 use crate::state::AppEvent;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use zhenxin_core::{LobbyMemberQuery, MatchDetailResponse, RoomIdentity};
+use zhenxin_core::{AutoRecalculation, LobbyMemberQuery, MatchDetailResponse, RoomIdentity};
 
 struct Tasks {
     room: watch::Sender<RoomInput>,
@@ -139,7 +139,7 @@ impl WorkerState {
         let game = PostgameInput {
             puuid: me.puuid.clone(),
             platform_id,
-            auto_sync: self.auto_sync,
+            auto_sync: self.auto_sync && self.server_connected,
             phase: self.lcu.phase.clone(),
             uploader_name: if self.uploader_name.is_empty() {
                 me.full_name()
@@ -163,6 +163,7 @@ impl WorkerState {
         let (commands, rx) = mpsc::unbounded_channel();
         let (room_tx, mut updates) = mpsc::unbounded_channel();
         let (report_tx, mut reports) = mpsc::unbounded_channel();
+        let (upload_tx, mut uploads) = mpsc::unbounded_channel();
         let generation = state.generation;
         let itx = self.internal_tx.clone();
         let room_task = tokio::spawn(crate::room_session::run(
@@ -171,12 +172,13 @@ impl WorkerState {
             rx,
             room_tx,
         ));
-        let postgame_task = tokio::spawn(postgame::run(client, game_rx, report_tx));
+        let postgame_task = tokio::spawn(postgame::run(client, game_rx, report_tx, upload_tx));
         let relay = tokio::spawn(async move {
             loop {
                 let msg = tokio::select! {
                     Some(update) = updates.recv() => InternalMsg::RoomUpdate(generation,update),
                     Some(report) = reports.recv() => InternalMsg::Report(generation,Box::new(report)),
+                    Some(status) = uploads.recv() => InternalMsg::PostgameUploaded(generation, status),
                     else => break,
                 };
                 if itx.send(msg).is_err() {
@@ -220,5 +222,11 @@ impl WorkerState {
             puuid: self.collaboration.input.identity.member.puuid.clone(),
             detail,
         });
+    }
+
+    pub(super) fn postgame_uploaded(&mut self, generation: u64, status: Option<AutoRecalculation>) {
+        if generation == self.collaboration.generation {
+            self.rating_after_write(status.as_ref());
+        }
     }
 }

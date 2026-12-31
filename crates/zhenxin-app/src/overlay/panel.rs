@@ -1,4 +1,5 @@
 use super::{logic::position, OfferBoard, Palette, TeamBoard};
+use crate::state::RatingWork;
 use crate::views::{asset_icon_slot, honors, match_detail, roster::delta_display};
 use gpui::{
     div, px, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
@@ -29,6 +30,7 @@ pub(super) enum Content {
 #[derive(PartialEq)]
 pub(super) struct Report {
     pub detail: MatchDetailResponse,
+    pub rating_work: Option<RatingWork>,
     pub seconds: u64,
     pub paused: bool,
     pub me: String,
@@ -312,6 +314,11 @@ impl Panel {
             RatingStatus::Review => "待审核",
             RatingStatus::Archived => "未计分",
         };
+        let status = match r.rating_work {
+            Some(work) if rating_status != RatingStatus::Rated => work.label().into(),
+            Some(work) => format!("{status} · {}", work.label()),
+            None => status.into(),
+        };
         let season = detail
             .season_id
             .filter(|id| *id > 0)
@@ -339,7 +346,11 @@ impl Panel {
         );
         let mut list = div().id("results").min_h_0().flex_1().overflow_y_scroll();
         if rating_status != RatingStatus::Rated {
-            let reason = decision.explanation();
+            let reason = match r.rating_work {
+                Some(RatingWork::Recalculating) => "服务端正在处理本局，发布后更新评分。".into(),
+                Some(RatingWork::Failed) => "本局自动重算失败，管理员可在评分管理中重试。".into(),
+                _ => decision.explanation(),
+            };
             list = list.child(
                 div()
                     .px(px(10.))

@@ -13,7 +13,7 @@ use crate::state::{
 };
 use crate::updater::{self, UpdateCheckOutcome};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -22,18 +22,23 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::{interval, MissedTickBehavior};
 use zhenxin_core::{
-    AuthRole, BindAccountRequest, ClientAccount, CreatePlayerRequest, IngestRequest,
-    IngestResponse, KnownIdsRequest, LobbyMemberQuery, LobbyRegistration, LobbyResolveRequest,
-    LobbyResolveResponse, MatchIngestPayload, RosterResponse, UpdatePlayerRequest,
-    COLLECTOR_VERSION,
+    AuthRole, AutoRecalculation, BindAccountRequest, ClientAccount, CreatePlayerRequest,
+    IngestRequest, IngestResponse, KnownIdsRequest, LobbyMemberQuery, LobbyRegistration,
+    LobbyResolveRequest, LobbyResolveResponse, MatchIngestPayload, RatingStatusResponse,
+    RosterResponse, UpdatePlayerRequest, COLLECTOR_VERSION,
 };
 use zhenxin_lcu::{
     get_current_platform_id, get_current_summoner, get_custom_lobby_members, get_friends,
     get_match_ingest_payload, get_phase, get_recent_game_ids, get_summoner_by_name, AssetManager,
-    Friend, GameAssetCatalog, Summoner,
+    Friend, GameAssetCatalog, LcuError, Summoner,
 };
 
 mod collaboration;
+mod rating_poll;
+mod sync_queue;
+
+use rating_poll::{recalculation_notice, RatingPoll};
+use sync_queue::{AccountSave, ActiveSync, SyncAccount};
 
 const PENDING_HISTORY_NOTICE: &str = "已提交历史变更，待管理员试算并发布";
 const POLL_INTERVAL_SECS: u64 = 5;
@@ -138,12 +143,6 @@ enum UpdateTaskKind {
     Installing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SyncKind {
-    SelfOnly,
-    Roster,
-}
-
 enum ProbeMode {
     ShowProgress,
     Silent,
@@ -152,11 +151,19 @@ enum ProbeMode {
 enum InternalMsg {
     RoomUpdate(u64, crate::community::RoomUpdate),
     Report(u64, Box<zhenxin_core::MatchDetailResponse>),
+    PostgameUploaded(u64, Option<AutoRecalculation>),
+    IngestAccepted(u64, u64, Option<AutoRecalculation>),
     RosterFetched {
         config_gen: u64,
         req_id: u64,
+        rating_observation: u64,
         server_url: String,
         result: Result<RosterResponse, ApiError>,
+    },
+    RatingStatusFetched {
+        config_gen: u64,
+        observation: u64,
+        result: Result<RatingStatusResponse, ApiError>,
     },
     RefreshRosterOnly {
         config_gen: u64,
@@ -195,12 +202,13 @@ enum InternalMsg {
         retryable: bool,
         status: ServerStatus,
     },
-    SyncFinished {
+    AccountSaved {
         config_gen: u64,
-        kind: SyncKind,
-        should_refresh_roster: bool,
-        ok: bool,
-        is_server_conn_err: bool,
+        account_gen: u64,
+        account: SyncAccount,
+        status: Option<AutoRecalculation>,
+        pending_review: bool,
+        feedback: AccountSave,
     },
     UpdateCheckFinished {
         task_id: u64,
@@ -298,18 +306,23 @@ struct WorkerState {
     internal_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
     cached_roster: Option<RosterResponse>,
     online_publication: Option<RosterPublication>,
+    rating_poll: RatingPoll,
     enroll_in_flight: HashSet<String>,
     lcu: LcuStatus,
     last_puuid: Option<String>,
     last_phase: String,
     roster_req_id: u64,
+    roster_in_flight: bool,
     lobby_req_id: u64,
     last_lobby_check_id: u64,
     custom_lobby_observed: bool,
     lobby_scoring: Option<(u64, RosterPublication, Vec<LobbyMemberQuery>)>,
     registration_watch: Option<(u64, String)>,
     registration_poll_in_flight: bool,
-    sync_busy: bool,
+    active_sync: Option<ActiveSync>,
+    backfill_queue: VecDeque<SyncAccount>,
+    account_gen: u64,
+    sync_owner: Option<String>,
     pending_self_sync: bool,
     sync_retry_budget: u8,
     auto_check_update: bool,
@@ -366,18 +379,23 @@ impl WorkerState {
             internal_tx,
             cached_roster,
             online_publication: None,
+            rating_poll: RatingPoll::default(),
             enroll_in_flight: HashSet::new(),
             lcu: LcuStatus::default(),
             last_puuid: None,
             last_phase: String::new(),
             roster_req_id: 0,
+            roster_in_flight: false,
             lobby_req_id: 0,
             last_lobby_check_id: 0,
             custom_lobby_observed: false,
             lobby_scoring: None,
             registration_watch: None,
             registration_poll_in_flight: false,
-            sync_busy: false,
+            active_sync: None,
+            backfill_queue: VecDeque::new(),
+            account_gen: 0,
+            sync_owner: None,
             pending_self_sync: false,
             sync_retry_budget: 0,
             auto_check_update: cfg.auto_check_update,
@@ -538,17 +556,19 @@ impl WorkerState {
         if !connected {
             self.online_publication = None;
             self.lobby_scoring = None;
+            self.pause_sync_for_disconnect();
         }
         self.emit(AppEvent::ServerStatusUpdated {
             config_gen,
             probe_seq,
             status,
         });
+        self.update_collaboration();
         if connected {
             self.next_reconnect_probe_at = None;
             self.reconnect_probe_backoff_secs = 5;
             self.sync_retry_budget = 1;
-            self.maybe_trigger_pending_self_sync();
+            self.drive_auto_sync();
         } else if retryable && self.needs_reconnect_probe() {
             self.schedule_reconnect_probe(Instant::now());
         }
@@ -562,9 +582,9 @@ impl WorkerState {
     }
 
     fn needs_reconnect_probe(&self) -> bool {
-        self.lcu.connected
-            && self.is_configured()
-            && ((self.pending_self_sync && self.auto_sync) || self.lcu.logged_in().is_some())
+        self.is_configured()
+            && (self.lcu.logged_in().is_some()
+                || (self.auto_sync && self.lcu.connected && self.pending_self_sync))
     }
 
     fn should_trigger_reconnect_probe(&self, now: Instant) -> bool {
@@ -578,21 +598,6 @@ impl WorkerState {
         if self.should_trigger_reconnect_probe(now) {
             self.next_reconnect_probe_at = None;
             self.spawn_server_probe(ProbeMode::Silent);
-        }
-    }
-
-    fn maybe_trigger_pending_self_sync(&mut self) {
-        if self.server_connected
-            && self.pending_self_sync
-            && self.sync_retry_budget > 0
-            && self.auto_sync
-            && self.lcu.connected
-            && self.is_configured()
-            && !self.sync_busy
-        {
-            self.pending_self_sync = false;
-            self.sync_retry_budget = self.sync_retry_budget.saturating_sub(1);
-            self.spawn_sync_self();
         }
     }
 
@@ -745,8 +750,10 @@ impl WorkerState {
         self.roster_req_id = self.roster_req_id.wrapping_add(1);
         let req_id = self.roster_req_id;
         let config_gen = self.config_gen;
+        let rating_observation = self.rating_poll.observation;
         let server_url = self.server_url.clone();
         let Some(client) = self.client.clone() else {
+            self.roster_in_flight = false;
             self.online_publication = None;
             if let Some(cache) = self.cached_roster.clone() {
                 self.emit(AppEvent::RosterUpdated {
@@ -762,28 +769,30 @@ impl WorkerState {
             }
             return;
         };
+        self.roster_in_flight = true;
         let itx = self.internal_tx.clone();
         tokio::spawn(async move {
             let result = client.get_roster().await;
             let _ = itx.send(InternalMsg::RosterFetched {
                 config_gen,
                 req_id,
+                rating_observation,
                 server_url,
                 result,
             });
         });
     }
 
-    async fn poll_lcu(&mut self) {
+    fn on_lcu_polled(&mut self, result: Result<(SummonerSnapshot, String, String), LcuError>) {
         let prev_puuid = self.last_puuid.clone();
         let prev_phase = self.last_phase.clone();
 
-        let summoner_res = get_current_summoner().await;
-        let Ok(me) = summoner_res else {
+        let Ok((snapshot, phase, platform_id)) = result else {
             self.client_report = None;
+            self.pause_sync_for_lcu_disconnect();
             self.lcu = LcuStatus {
                 connected: false,
-                last_error: summoner_res.err().map(|e| e.to_string()),
+                last_error: result.err().map(|e| e.to_string()),
                 ..LcuStatus::default()
             };
             self.last_puuid = None;
@@ -796,19 +805,11 @@ impl WorkerState {
             return;
         };
 
-        if prev_puuid.as_deref() != Some(me.puuid.as_str()) {
+        if prev_puuid.as_deref() != Some(snapshot.puuid.as_str()) {
             self.client_report = None;
         }
-        let phase = get_phase().await.unwrap_or_default();
-        let platform_id = if self.lcu.platform_id.is_empty()
-            || prev_puuid.as_deref() != Some(me.puuid.as_str())
-        {
-            get_current_platform_id().await.unwrap_or_default()
-        } else {
-            self.lcu.platform_id.clone()
-        };
-        let snapshot = to_snapshot(&me);
         let puuid = snapshot.puuid.clone();
+        self.observe_sync_owner(&puuid);
         let connected_changed = prev_puuid.is_none();
         let switched_account = prev_puuid.as_deref() != Some(puuid.as_str());
         let ended_game = is_end_of_game_phase(&phase) && !is_end_of_game_phase(&prev_phase);
@@ -843,13 +844,11 @@ impl WorkerState {
             self.spawn_load_asset_catalog();
         }
 
-        if self.auto_sync
-            && self.is_configured()
-            && !self.sync_busy
-            && (connected_changed || switched_account || ended_game)
-        {
-            self.spawn_sync_self();
+        if self.auto_sync && (connected_changed || switched_account || ended_game) {
+            self.pending_self_sync = true;
+            self.sync_retry_budget = 1;
         }
+        self.drive_auto_sync();
     }
 
     fn spawn_load_friends(&self) {
@@ -890,6 +889,7 @@ impl WorkerState {
     fn spawn_enroll_task(&mut self, scope: FeedbackScope, req: CreatePlayerRequest) {
         let puuid = req.puuid.trim().to_string();
         let config_gen = self.config_gen;
+        let account_gen = self.account_gen;
         let fail = |message: &str| {
             self.emit(AppEvent::EnrollFinished {
                 config_gen,
@@ -913,10 +913,22 @@ impl WorkerState {
         tokio::spawn(async move {
             let name = &req.display_name;
             let (ok, pending_review, message) = match client.create_player(&req).await {
-                Ok(profile) if profile.pending_review => {
-                    (true, true, PENDING_HISTORY_NOTICE.into())
+                Ok(profile) => {
+                    let _ = itx.send(InternalMsg::AccountSaved {
+                        config_gen,
+                        account_gen,
+                        account: SyncAccount::new(
+                            puuid,
+                            req.platform_id,
+                            &req.game_name,
+                            &req.tag_line,
+                        ),
+                        status: profile.auto_recalculation,
+                        pending_review: profile.pending_review,
+                        feedback: AccountSave::Enrollment(scope, format!("已将「{name}」加入名单")),
+                    });
+                    return;
                 }
-                Ok(_) => (true, false, format!("已将「{name}」加入名单")),
                 Err(err) if err.is_conflict() => {
                     // 409 也可能是其他冲突；仅在名单或待发布列表中确有相同账号时转为对应提示。
                     match client.get_roster().await {
@@ -928,7 +940,23 @@ impl WorkerState {
                         {
                             (true, false, format!("「{name}」已在名单中"))
                         }
-                        Ok(roster) if roster.pending_puuids.iter().any(|p| p == &puuid) => (
+                        Ok(roster) if roster.recalculating_puuids.contains(&puuid) => {
+                            let _ = itx.send(InternalMsg::AccountSaved {
+                                config_gen,
+                                account_gen,
+                                account: SyncAccount::new(
+                                    puuid,
+                                    req.platform_id,
+                                    &req.game_name,
+                                    &req.tag_line,
+                                ),
+                                status: roster.auto_recalculation,
+                                pending_review: false,
+                                feedback: AccountSave::Enrollment(scope, "该账号已提交入册".into()),
+                            });
+                            return;
+                        }
+                        Ok(roster) if roster.pending_puuids.contains(&puuid) => (
                             true,
                             true,
                             "该账号已提交加入名单，正在等待管理员试算并发布".into(),
@@ -1176,203 +1204,6 @@ impl WorkerState {
             });
             self.spawn_refresh_roster();
         }
-    }
-
-    fn on_sync_finished(
-        &mut self,
-        config_gen: u64,
-        kind: SyncKind,
-        should_refresh_roster: bool,
-        ok: bool,
-        is_server_conn_err: bool,
-    ) {
-        self.sync_busy = false;
-        if config_gen == self.config_gen {
-            if kind == SyncKind::SelfOnly {
-                if ok {
-                    // 手动同步也可能在离线期间成功。只结束战绩重试，探活计时由 whoami 管理。
-                    self.pending_self_sync = false;
-                } else if is_server_conn_err {
-                    self.pending_self_sync = true;
-                    if self.sync_retry_budget == 0 || !self.server_connected {
-                        self.server_connected = false;
-                        self.client_report = None;
-                        if !self.server_probe_in_flight {
-                            self.schedule_reconnect_probe(Instant::now());
-                        }
-                    }
-                }
-            }
-            if should_refresh_roster {
-                self.spawn_refresh_roster();
-            }
-        }
-        self.maybe_trigger_pending_self_sync();
-    }
-
-    fn spawn_sync_self(&mut self) {
-        if self.sync_busy {
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            self.emit_feedback(
-                FeedbackScope::Global,
-                false,
-                "请先在设置中配置服务端地址与访问令牌",
-            );
-            return;
-        };
-        let Some(me) = self.lcu.summoner.clone() else {
-            self.emit_feedback(
-                FeedbackScope::Global,
-                false,
-                "未检测到正在运行的 LOL 客户端",
-            );
-            return;
-        };
-        let accounts = vec![(
-            me.puuid.clone(),
-            self.lcu.platform_id.clone(),
-            me.full_name(),
-        )];
-        self.start_sync(
-            client,
-            SyncKind::SelfOnly,
-            accounts,
-            "本人战绩",
-            SELF_SYNC_PAGES,
-        );
-    }
-
-    fn spawn_sync_roster(&mut self) {
-        if self.sync_busy {
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            self.emit_feedback(
-                FeedbackScope::Roster,
-                false,
-                "请先在设置中配置服务端地址与访问令牌",
-            );
-            return;
-        };
-        let Some(roster) = self.cached_roster.clone() else {
-            self.emit_feedback(FeedbackScope::Roster, false, "请先刷新名单后再同步全名单");
-            return;
-        };
-        let mut accounts = Vec::new();
-        let mut seen = HashSet::new();
-        for p in roster.players {
-            for a in p.accounts {
-                if !a.puuid.is_empty() && seen.insert(a.puuid.clone()) {
-                    accounts.push((
-                        a.puuid,
-                        a.platform_id,
-                        format!("{}#{}", a.game_name, a.tag_line),
-                    ));
-                }
-            }
-        }
-        if accounts.is_empty() {
-            self.emit_feedback(FeedbackScope::Roster, false, "名单中暂无可同步账号");
-            return;
-        }
-        self.start_sync(
-            client,
-            SyncKind::Roster,
-            accounts,
-            "全名单",
-            ROSTER_SYNC_PAGES,
-        );
-    }
-
-    fn start_sync(
-        &mut self,
-        client: ServerClient,
-        kind: SyncKind,
-        accounts: Vec<(String, String, String)>,
-        label: &'static str,
-        max_pages: usize,
-    ) {
-        self.sync_busy = true;
-        let config_gen = self.config_gen;
-        let uploader = self.current_uploader();
-        let tx = self.event_tx.clone();
-        let itx = self.internal_tx.clone();
-        let total = accounts.len();
-        self.emit(AppEvent::SyncUpdated {
-            config_gen,
-            status: SyncStatus {
-                running: true,
-                label: label.to_string(),
-                done: 0,
-                total,
-                ..SyncStatus::default()
-            },
-            inserted_matches: 0,
-        });
-        tokio::spawn(async move {
-            let report = sync_accounts(
-                config_gen, &client, accounts, label, max_pages, uploader, &tx,
-            )
-            .await;
-            let mut status = SyncStatus {
-                running: false,
-                label: label.to_string(),
-                done: total,
-                total,
-                last_sync_at: Some(now_secs()),
-                ..SyncStatus::default()
-            };
-            let (should_refresh_roster, ok, is_server_conn_err) = if report.failed_accounts == 0 {
-                status.last_summary = Some(report.summary.clone());
-                let _ = tx.send(AppEvent::SyncUpdated {
-                    config_gen,
-                    status,
-                    inserted_matches: report.inserted_or_updated,
-                });
-                let _ = tx.send(AppEvent::ActionFeedback {
-                    config_gen,
-                    scope: FeedbackScope::Global,
-                    ok: true,
-                    message: report.summary,
-                });
-                (report.inserted_or_updated > 0, true, false)
-            } else {
-                let err_msg = report
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| report.summary.clone());
-                if report.inserted_or_updated > 0 {
-                    status.last_summary = Some(report.summary);
-                }
-                status.last_error = Some(err_msg.clone());
-                status.last_error_is_server_conn = report.has_retryable_server_err;
-                let _ = tx.send(AppEvent::SyncUpdated {
-                    config_gen,
-                    status,
-                    inserted_matches: report.inserted_or_updated,
-                });
-                let _ = tx.send(AppEvent::ActionFeedback {
-                    config_gen,
-                    scope: FeedbackScope::Global,
-                    ok: false,
-                    message: err_msg,
-                });
-                (
-                    report.inserted_or_updated > 0,
-                    false,
-                    report.has_retryable_server_err,
-                )
-            };
-            let _ = itx.send(InternalMsg::SyncFinished {
-                config_gen,
-                kind,
-                should_refresh_roster,
-                ok,
-                is_server_conn_err,
-            });
-        });
     }
 
     fn spawn_load_asset_catalog(&self) {
@@ -1625,6 +1456,8 @@ impl WorkerState {
                 let endpoint_changed = self.server_url != next_url
                     || self.token != next_token
                     || self.admin_token != next_admin;
+                let generation_changed = config_gen != self.config_gen;
+                let retry_self = self.pending_self_sync || self.active_self_sync();
                 self.client_report = None;
                 self.config_gen = config_gen;
                 self.admin_verified = false;
@@ -1633,6 +1466,16 @@ impl WorkerState {
                 self.admin_token = next_admin;
                 self.auto_sync = auto_sync;
                 self.uploader_name = uploader_name.trim().to_string();
+                if endpoint_changed || generation_changed {
+                    self.reset_sync();
+                    self.rating_poll = RatingPoll::default();
+                    self.enroll_in_flight.clear();
+                    self.pending_self_sync = auto_sync
+                        && self.lcu.logged_in().is_some()
+                        && (endpoint_changed || retry_self);
+                } else if !auto_sync {
+                    self.stop_automatic_sync();
+                }
                 if endpoint_changed {
                     self.collaboration.stop();
                     self.cached_roster = load_roster_cache(&self.server_url);
@@ -1644,10 +1487,7 @@ impl WorkerState {
                     self.server_probe_in_flight = false;
                     self.next_reconnect_probe_at = None;
                     self.reconnect_probe_backoff_secs = 5;
-                    self.pending_self_sync =
-                        self.auto_sync && self.lcu.connected && self.is_configured();
                     self.sync_retry_budget = 1;
-                    self.enroll_in_flight.clear();
                 }
                 let effective_token = if self.token.is_empty() {
                     self.admin_token.as_str()
@@ -1670,11 +1510,14 @@ impl WorkerState {
                 self.uploader_name = uploader_name.trim().to_string();
                 self.update_collaboration();
                 if turned_on {
-                    self.maybe_trigger_pending_self_sync();
+                    self.drive_auto_sync();
+                } else if !auto_sync {
+                    self.stop_automatic_sync();
                 }
             }
             AppCommand::TestServerConnection => {
                 // 手动测试可在服务端升级后重新确认，无需切号。
+                self.reprobe_rating_endpoint();
                 if self
                     .client_report
                     .as_ref()
@@ -1687,7 +1530,8 @@ impl WorkerState {
             }
             AppCommand::VerifyAdminKey => self.spawn_verify_admin(),
             AppCommand::RefreshRoster => self.spawn_refresh_roster(),
-            AppCommand::SyncSelfMatches => self.spawn_sync_self(),
+            AppCommand::RefreshRatingStatus => self.refresh_rating_status(),
+            AppCommand::SyncSelfMatches => self.spawn_sync_self(false),
             AppCommand::SyncRosterMatches => self.spawn_sync_roster(),
             AppCommand::LoadFriends => self.spawn_load_friends(),
             AppCommand::LoadStandings {
@@ -2049,6 +1893,7 @@ impl WorkerState {
                     return;
                 };
                 let config_gen = self.config_gen;
+                let account_gen = self.account_gen;
                 let verify_seq = self.admin_verify_seq;
                 let tx = self.event_tx.clone();
                 let itx = self.internal_tx.clone();
@@ -2062,18 +1907,19 @@ impl WorkerState {
                 tokio::spawn(async move {
                     match client.bind_account(&player_id, &req).await {
                         Ok(profile) => {
-                            let _ = tx.send(AppEvent::AdminActionFeedback {
+                            let _ = itx.send(InternalMsg::AccountSaved {
                                 config_gen,
-                                verify_seq,
-                                ok: true,
-                                message: if profile.pending_review {
-                                    PENDING_HISTORY_NOTICE
-                                } else {
-                                    "账号已绑定"
-                                }
-                                .into(),
+                                account_gen,
+                                account: SyncAccount::new(
+                                    req.puuid.trim().into(),
+                                    req.platform_id,
+                                    &req.game_name,
+                                    &req.tag_line,
+                                ),
+                                status: profile.auto_recalculation,
+                                pending_review: profile.pending_review,
+                                feedback: AccountSave::Binding(verify_seq),
                             });
-                            let _ = itx.send(InternalMsg::RefreshRosterOnly { config_gen });
                         }
                         Err(err) => {
                             notify_admin_err(&tx, &itx, config_gen, verify_seq, err);
@@ -2213,32 +2059,28 @@ async fn run_loop(
             let _ = itx.send(InternalMsg::AutoCheckUpdateTimer);
         });
     }
-    tokio::select! {
-        _ = &mut quit => return,
-        _ = state.poll_lcu() => {}
-    }
-
     let mut tick = interval(Duration::from_secs(POLL_INTERVAL_SECS));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // 消费立即触发的首个 tick，避免启动瞬间重复轮询 LCU。
-    tick.tick().await;
-    // 赛季在服务端切换。没有新战报或 LCU 登录时，也要取得新批次并使旧方案失效。
-    let mut season_tick = interval(Duration::from_secs(30));
-    season_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    season_tick.tick().await;
-
+    let mut lcu_task = None;
     loop {
+        let rating_wake = state.rating_poll.wake().filter(|_| state.server_connected);
         tokio::select! {
             _ = &mut quit => break,
-            _ = season_tick.tick() => {
-                if state.server_connected {
-                    state.spawn_refresh_roster();
+            _ = async { tokio::time::sleep_until(rating_wake.unwrap()).await }, if rating_wake.is_some() =>
+                state.poll_rating_or_roster(),
+            result = async { (&mut state.active_sync.as_mut().unwrap().task).await }, if state.active_sync.is_some() =>
+                state.on_sync_finished(result),
+            result = async { lcu_task.as_mut().unwrap().await }, if lcu_task.is_some() => {
+                lcu_task = None;
+                match result {
+                    Ok(result) => state.on_lcu_polled(result),
+                    Err(err) => tracing::warn!(%err, "LCU 轮询任务异常退出"),
                 }
             }
             _ = tick.tick() => {
-                tokio::select! {
-                    _ = &mut quit => break,
-                    _ = state.poll_lcu() => {}
+                if lcu_task.is_none() {
+                    // LCU 请求可能超时，不能阻塞 2 秒评分状态轮询或切服命令。
+                    lcu_task = Some(tokio::spawn(read_lcu(state.last_puuid.clone(), state.lcu.platform_id.clone())));
                 }
                 state.maybe_schedule_reconnect_probe(Instant::now());
             }
@@ -2250,17 +2092,28 @@ async fn run_loop(
                 match msg {
                     InternalMsg::RoomUpdate(generation, update) => state.room_update(generation, update),
                     InternalMsg::Report(generation, detail) => state.report_ready(generation, detail),
+                    InternalMsg::PostgameUploaded(generation, status) => state.postgame_uploaded(generation, status),
+                    InternalMsg::IngestAccepted(config_gen, account_gen, status) => {
+                        if config_gen == state.config_gen && account_gen == state.account_gen {
+                            state.rating_after_write(status.as_ref());
+                        }
+                    }
+                    InternalMsg::RatingStatusFetched { config_gen, observation, result } => {
+                        state.on_rating_status_fetched(config_gen, observation, result);
+                    }
                     InternalMsg::RosterFetched {
                         config_gen,
                         req_id,
+                        rating_observation,
                         server_url,
                         result,
                     } => {
                         if config_gen != state.config_gen || req_id != state.roster_req_id {
                             continue;
                         }
+                        state.roster_in_flight = false;
                         match result {
-                            Ok(roster) => {
+                            Ok(mut roster) => {
                                 if state.online_publication.as_ref().is_some_and(|p| p.roster_revision > roster.roster_revision) {
                                     state.emit(AppEvent::RosterError {config_gen, error: "服务端名单版本落后于当前发布，请刷新后重试".into()});
                                     state.online_publication = None;
@@ -2273,6 +2126,9 @@ async fn run_loop(
                                 }
                                 state.cached_roster = Some(roster.clone());
                                 state.online_publication = Some(RosterPublication::from(&roster));
+                                // 状态请求可能后发先回，避免较旧名单将界面状态回拨。
+                                state.rating_poll.keep_newer_status(rating_observation, &mut roster.auto_recalculation);
+                                state.rating_poll.observe_roster(rating_observation, roster.auto_recalculation.as_ref());
                                 state.emit(AppEvent::RosterUpdated {
                                     config_gen,
                                     roster,
@@ -2338,13 +2194,11 @@ async fn run_loop(
                     InternalMsg::ServerProbeFinished { config_gen, probe_seq, retryable, status } => {
                         state.on_server_probe_finished(config_gen, probe_seq, retryable, status);
                     }
-                    InternalMsg::SyncFinished {
-                        config_gen,
-                        kind,
-                        should_refresh_roster,
-                        ok,
-                        is_server_conn_err,
-                    } => state.on_sync_finished(config_gen, kind, should_refresh_roster, ok, is_server_conn_err),
+                    InternalMsg::AccountSaved { config_gen, account_gen, account, status, pending_review, feedback } => {
+                        if config_gen == state.config_gen {
+                            state.on_account_saved(account_gen, account, status, pending_review, feedback);
+                        }
+                    }
                     InternalMsg::UpdateCheckFinished {
                         task_id,
                         mirror_gen,
@@ -2526,7 +2380,25 @@ async fn run_loop(
             else => break,
         }
     }
+    if let Some(task) = lcu_task {
+        task.abort();
+    }
+    drop(state.active_sync.take());
     state.collaboration.shutdown().await;
+}
+
+async fn read_lcu(
+    previous_puuid: Option<String>,
+    previous_platform: String,
+) -> Result<(SummonerSnapshot, String, String), LcuError> {
+    let me = get_current_summoner().await?;
+    let phase = get_phase().await.unwrap_or_default();
+    let platform = if previous_platform.is_empty() || previous_puuid.as_deref() != Some(&me.puuid) {
+        get_current_platform_id().await.unwrap_or_default()
+    } else {
+        previous_platform
+    };
+    Ok((to_snapshot(&me), phase, platform))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2549,7 +2421,9 @@ struct AccountSyncAccumulator {
 impl AccountSyncAccumulator {
     fn record_lcu_error(&mut self, account_label: &str, err: impl std::fmt::Display) {
         self.failed = true;
-        self.last_error = Some(format!("{account_label}: {err}"));
+        self.last_error = Some(format!(
+            "无法从 LOL 客户端读取 {account_label} 的战绩：{err}"
+        ));
     }
 
     fn record_server_error(&mut self, account_label: &str, err: &ApiError) {
@@ -2603,11 +2477,11 @@ fn finalize_sync_report(
         format!("同步失败：{clamped_failed}/{total_accounts} 个账号未完成")
     } else if clamped_failed > 0 {
         format!(
-            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}，失败 {clamped_failed} 个账号"
+            "同步完成：新增 {total_inserted} 局（服务端判定有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}，失败 {clamped_failed} 个账号"
         )
     } else {
         format!(
-            "同步完成：新增 {total_inserted} 局（有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}"
+            "同步完成：新增 {total_inserted} 局（服务端判定有效内战 {total_valid}）{updated_part}，跳过 {total_skipped}"
         )
     };
     SyncRunReport {
@@ -2621,26 +2495,26 @@ fn finalize_sync_report(
 }
 
 async fn sync_accounts(
-    config_gen: u64,
+    (config_gen, account_gen): (u64, u64),
     client: &ServerClient,
-    accounts: Vec<(String, String, String)>,
+    accounts: Vec<SyncAccount>,
     label: &'static str,
     max_pages: usize,
     uploader: Option<String>,
-    tx: &Sender<AppEvent>,
+    (tx, itx): (&Sender<AppEvent>, &tokio_mpsc::UnboundedSender<InternalMsg>),
 ) -> SyncRunReport {
     let total = accounts.len();
-    let mut total_inserted = 0_usize;
-    let mut total_updated = 0_usize;
-    let mut total_valid = 0_usize;
-    let mut total_skipped = 0_usize;
-    let mut pending_review = 0;
-    let mut conflicts = 0;
+    let mut uploaded = UploadSummary::default();
     let mut failed_accounts = 0_usize;
     let mut last_err: Option<String> = None;
     let mut has_retryable_server_err = false;
 
-    for (idx, (puuid, fallback_platform, account_label)) in accounts.into_iter().enumerate() {
+    for (idx, account) in accounts.into_iter().enumerate() {
+        let SyncAccount {
+            puuid,
+            platform_id: fallback_platform,
+            label: account_label,
+        } = account;
         let _ = tx.send(AppEvent::SyncUpdated {
             config_gen,
             status: SyncStatus {
@@ -2672,7 +2546,16 @@ async fn sync_accounts(
         } else {
             fallback_platform
         };
-        if platform_id.is_empty() || game_ids.is_empty() {
+        if game_ids.is_empty() {
+            continue;
+        }
+        if platform_id.is_empty() {
+            account_outcome.record_lcu_error(&account_label, "战绩缺少大区 ID");
+            account_outcome.commit_into(
+                &mut failed_accounts,
+                &mut last_err,
+                &mut has_retryable_server_err,
+            );
             continue;
         }
 
@@ -2699,41 +2582,27 @@ async fn sync_accounts(
         // 服务端按采集器能力决定哪些旧局仍需补采。
         let needed_ids = game_ids.into_iter().filter(|id| !known_set.contains(id));
         let mut batch: Vec<MatchIngestPayload> = Vec::with_capacity(INGEST_BATCH_SIZE);
+        let mut flush = |result| match result {
+            Ok(resp) => {
+                let status = uploaded.record(resp);
+                let _ = itx.send(InternalMsg::IngestAccepted(config_gen, account_gen, status));
+            }
+            Err(err) => account_outcome.record_server_error(&account_label, &err),
+        };
+        let mut skipped_details = 0;
         for game_id in needed_ids {
-            if let Ok(payload) = get_match_ingest_payload(game_id, &platform_id).await {
-                batch.push(payload);
-                if batch.len() >= INGEST_BATCH_SIZE {
-                    match flush_ingest(client, &mut batch, uploader.clone()).await {
-                        Ok(resp) => {
-                            total_inserted += resp.inserted;
-                            total_updated += resp.updated_existing;
-                            total_valid += resp.valid_custom;
-                            total_skipped += resp.skipped_existing;
-                            pending_review += resp.pending_review;
-                            conflicts += resp.conflicts;
-                        }
-                        Err(err) => {
-                            account_outcome.record_server_error(&account_label, &err);
-                        }
-                    }
-                }
+            match get_match_ingest_payload(game_id, &platform_id).await {
+                Ok(payload) => batch.push(payload),
+                Err(_) => skipped_details += 1,
+            }
+            if batch.len() >= INGEST_BATCH_SIZE {
+                flush(flush_ingest(client, &mut batch, uploader.clone()).await);
             }
         }
         if !batch.is_empty() {
-            match flush_ingest(client, &mut batch, uploader.clone()).await {
-                Ok(resp) => {
-                    total_inserted += resp.inserted;
-                    total_updated += resp.updated_existing;
-                    total_valid += resp.valid_custom;
-                    total_skipped += resp.skipped_existing;
-                    pending_review += resp.pending_review;
-                    conflicts += resp.conflicts;
-                }
-                Err(err) => {
-                    account_outcome.record_server_error(&account_label, &err);
-                }
-            }
+            flush(flush_ingest(client, &mut batch, uploader.clone()).await);
         }
+        uploaded.skipped_details += skipped_details;
         account_outcome.commit_into(
             &mut failed_accounts,
             &mut last_err,
@@ -2743,20 +2612,63 @@ async fn sync_accounts(
 
     let mut report = finalize_sync_report(
         total,
-        total_inserted,
-        total_updated,
-        total_valid,
-        total_skipped,
+        uploaded.inserted,
+        uploaded.updated,
+        uploaded.valid,
+        uploaded.skipped,
         failed_accounts,
         last_err,
         has_retryable_server_err,
     );
-    if pending_review > 0 || conflicts > 0 {
-        report
-            .summary
-            .push_str(&format!("，待审核 {pending_review}，冲突 {conflicts}"));
-    }
+    uploaded.append_notice(&mut report.summary);
     report
+}
+
+#[derive(Default)]
+struct UploadSummary {
+    inserted: usize,
+    updated: usize,
+    valid: usize,
+    skipped: usize,
+    pending_review: usize,
+    conflicts: usize,
+    skipped_details: usize,
+    recalculation_pending: bool,
+    recalculation_failed: bool,
+}
+
+impl UploadSummary {
+    fn record(&mut self, response: IngestResponse) -> Option<AutoRecalculation> {
+        self.inserted += response.inserted;
+        self.updated += response.updated_existing;
+        self.valid += response.valid_custom;
+        self.skipped += response.skipped_existing;
+        self.pending_review += response.pending_review;
+        self.conflicts += response.conflicts;
+        if let Some(status) = &response.auto_recalculation {
+            self.recalculation_pending |= status.is_pending();
+            self.recalculation_failed |= status.status == "failed";
+        }
+        response.auto_recalculation
+    }
+
+    fn append_notice(&self, summary: &mut String) {
+        if self.pending_review > 0 || self.conflicts > 0 {
+            summary.push_str(&format!(
+                "，待审核 {}，冲突 {}",
+                self.pending_review, self.conflicts
+            ));
+        }
+        if self.skipped_details > 0 {
+            summary.push_str(&format!(
+                "，{} 局无法从 LOL 客户端读取详情",
+                self.skipped_details
+            ));
+        }
+        if self.recalculation_pending || self.recalculation_failed {
+            summary.push_str("；上传时服务端仍有未完成的自动重算，评分以发布结果为准");
+        }
+    }
 }
 
 async fn flush_ingest(
@@ -2887,7 +2799,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    fn synthetic_worker(
+    pub(super) fn synthetic_worker(
         cache: Option<RosterResponse>,
     ) -> (
         WorkerState,
@@ -3221,10 +3133,18 @@ mod tests {
             pending_review: true,
             ..Default::default()
         };
-        let (client, server) = json_server(vec![(
-            "POST /api/v2/roster/players HTTP/1.1",
-            serde_json::to_value(profile).unwrap(),
-        )])
+        let (client, server) = http_server(vec![
+            (
+                "POST /api/v2/roster/players HTTP/1.1",
+                "200 OK",
+                serde_json::to_value(profile).unwrap(),
+            ),
+            (
+                "GET /api/v2/rating-status HTTP/1.1",
+                "404 Not Found",
+                serde_json::Value::Null,
+            ),
+        ])
         .await;
         let (mut worker, events, mut internal) = synthetic_worker(None);
         worker.client = Some(client);
@@ -3243,18 +3163,19 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let InternalMsg::EnrollTaskFinished {
-            puuid,
-            scope,
-            ok,
+        let InternalMsg::AccountSaved {
+            account_gen,
+            account,
+            status,
             pending_review,
-            message,
+            feedback,
             ..
         } = msg
         else {
             panic!("expected enrollment completion");
         };
-        worker.on_enroll_finished(puuid, scope, ok, pending_review, message);
+        worker.auto_sync = false;
+        worker.on_account_saved(account_gen, account, status, pending_review, feedback);
         assert!(matches!(
             events.try_recv().unwrap(),
             AppEvent::EnrollFinished { scope: FeedbackScope::Room, ok: true, pending_review: true, message, .. }
@@ -3262,6 +3183,200 @@ mod tests {
         ));
         assert_eq!(worker.roster_req_id, 0);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rating_poll_uses_lightweight_status_until_completion_then_refreshes_roster() {
+        const STATUS: &str = "GET /api/v2/rating-status HTTP/1.1";
+        let json = |revision, state| {
+            serde_json::json!({
+                "runId": "same-run", "rosterRevision": revision,
+                "autoRecalculation": {"taskId":"task", "status":state, "pendingCount":1, "failures":0}
+            })
+        };
+        let (client, server) = json_server(vec![
+            (STATUS, json(1, "running")),
+            (STATUS, json(1, "retrying")),
+            (STATUS, json(1, "idle")),
+            (
+                "GET /api/v2/roster HTTP/1.1",
+                serde_json::to_value(synthetic_roster(1)).unwrap(),
+            ),
+        ])
+        .await;
+        let (mut worker, events, mut internal) = synthetic_worker(None);
+        worker.client = Some(client);
+        worker.online_publication = Some(RosterPublication::from(&synthetic_roster(1)));
+        worker.rating_poll.observe_roster(
+            0,
+            Some(&AutoRecalculation {
+                status: "queued".into(),
+                ..Default::default()
+            }),
+        );
+        worker.poll_rating_or_roster();
+        for state in ["running", "retrying", "idle"] {
+            let InternalMsg::RatingStatusFetched {
+                config_gen,
+                observation,
+                result,
+            } = next_message(&mut internal).await
+            else {
+                panic!("应收到轻量状态查询结果");
+            };
+            worker.on_rating_status_fetched(config_gen, observation, result);
+            assert!(
+                matches!(events.try_recv().unwrap(), AppEvent::RatingStatus { status, .. } if status.auto_recalculation.status == state)
+            );
+            let until_next = worker.rating_poll.wake().unwrap() - tokio::time::Instant::now();
+            if state != "idle" {
+                assert_eq!(worker.roster_req_id, 0);
+                assert!(until_next <= Duration::from_secs(2));
+                worker.poll_rating_or_roster();
+            } else {
+                assert!(until_next > Duration::from_secs(2));
+                assert_eq!(worker.roster_req_id, 1);
+            }
+        }
+        assert!(matches!(
+            next_message(&mut internal).await,
+            InternalMsg::RosterFetched { result: Ok(_), .. }
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rating_status_404_silently_falls_back_to_roster_even_after_a_write() {
+        let (client, server) = http_server(vec![
+            (
+                "GET /api/v2/rating-status HTTP/1.1",
+                "404 Not Found",
+                serde_json::Value::Null,
+            ),
+            (
+                "GET /api/v2/roster HTTP/1.1",
+                "200 OK",
+                serde_json::to_value(synthetic_roster(1)).unwrap(),
+            ),
+        ])
+        .await;
+        let (mut worker, events, mut internal) = synthetic_worker(None);
+        worker.client = Some(client);
+        worker.handle_command(AppCommand::RefreshRatingStatus);
+        let InternalMsg::RatingStatusFetched {
+            config_gen,
+            observation,
+            result,
+        } = next_message(&mut internal).await
+        else {
+            panic!("应收到旧服 404");
+        };
+        assert_eq!(result.as_ref().unwrap_err().status, Some(404));
+        worker.on_rating_status_fetched(config_gen, observation, result);
+        let queued = AutoRecalculation {
+            status: "queued".into(),
+            ..Default::default()
+        };
+        worker.rating_after_write(Some(&queued));
+        assert!(worker.rating_poll.wake().is_some());
+        worker.poll_rating_or_roster();
+        assert!(matches!(
+            next_message(&mut internal).await,
+            InternalMsg::RosterFetched { result: Ok(_), .. }
+        ));
+        assert!(events.try_recv().is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_reply_in_flight_before_upload_cannot_clear_new_recalculation() {
+        let (client, server) = json_server(vec![
+            ("GET /api/v2/rating-status HTTP/1.1", serde_json::json!({
+                "runId":"same-run", "rosterRevision":1,
+                "autoRecalculation":{"taskId":"", "status":"idle", "pendingCount":0, "failures":0}
+            })),
+            ("GET /api/v2/rating-status HTTP/1.1", serde_json::json!({
+                "runId":"same-run", "rosterRevision":1,
+                "autoRecalculation":{"taskId":"task", "status":"queued", "pendingCount":1, "failures":0}
+            })),
+        ]).await;
+        let (mut worker, events, mut internal) = synthetic_worker(None);
+        worker.client = Some(client);
+        worker.online_publication = Some(RosterPublication::from(&synthetic_roster(1)));
+        worker.handle_command(AppCommand::RefreshRatingStatus);
+        worker.rating_after_write(Some(&AutoRecalculation {
+            status: "queued".into(),
+            ..Default::default()
+        }));
+        for _ in 0..2 {
+            let InternalMsg::RatingStatusFetched {
+                config_gen,
+                observation,
+                result,
+            } = next_message(&mut internal).await
+            else {
+                panic!("应在上传后再次查询状态");
+            };
+            worker.on_rating_status_fetched(config_gen, observation, result);
+        }
+        assert!(
+            matches!(events.try_recv().unwrap(), AppEvent::RatingStatus { status, .. } if status.auto_recalculation.is_pending())
+        );
+        assert!(events.try_recv().is_err());
+        assert_eq!(worker.roster_req_id, 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rating_poll_detects_a_new_publication_while_work_remains() {
+        let (client, server) = json_server(vec![(
+            "GET /api/v2/roster HTTP/1.1",
+            serde_json::to_value(synthetic_roster(2)).unwrap(),
+        )])
+        .await;
+        let (mut worker, _events, mut internal) = synthetic_worker(None);
+        worker.client = Some(client);
+        worker.online_publication = Some(RosterPublication::from(&synthetic_roster(1)));
+        worker.on_rating_status_fetched(
+            worker.config_gen,
+            0,
+            Ok(RatingStatusResponse {
+                run_id: "same-run".into(),
+                roster_revision: 2,
+                auto_recalculation: AutoRecalculation {
+                    status: "running".into(),
+                    ..Default::default()
+                },
+            }),
+        );
+        assert!(
+            matches!(next_message(&mut internal).await, InternalMsg::RosterFetched { result: Ok(roster), .. } if roster.roster_revision == 2)
+        );
+        assert!(
+            worker.rating_poll.wake().unwrap() - tokio::time::Instant::now()
+                <= Duration::from_secs(2)
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn upload_feedback_distinguishes_review_conflicts_and_unpublished_recalculation() {
+        let mut summary = UploadSummary::default();
+        summary.record(IngestResponse {
+            pending_review: 1,
+            conflicts: 2,
+            auto_recalculation: Some(AutoRecalculation {
+                status: "retrying".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        summary.record(IngestResponse::default());
+        let mut text = String::new();
+        summary.append_notice(&mut text);
+        assert!(text.contains("待审核 1，冲突 2"));
+        assert!(text.contains("未完成的自动重算"));
+        assert!(!text.contains("已发布"));
     }
 
     #[tokio::test]
@@ -3589,10 +3704,9 @@ mod tests {
             if !connected {
                 let deadline = worker.next_reconnect_probe_at.unwrap();
                 let backoff = worker.reconnect_probe_backoff_secs;
-                // 用户在失败探活与下一次探活之间手动同步本人战绩，不能取消上报恢复。
-                worker.sync_busy = true;
-                worker.on_sync_finished(worker.config_gen, SyncKind::SelfOnly, false, true, false);
-                assert!(!worker.sync_busy && !worker.pending_self_sync);
+                // 战绩同步结束不能取消上报恢复。
+                worker.drive_auto_sync();
+                assert!(worker.active_sync.is_none() && !worker.pending_self_sync);
                 assert_eq!(worker.next_reconnect_probe_at, Some(deadline));
                 assert_eq!(worker.reconnect_probe_backoff_secs, backoff);
                 worker.maybe_schedule_reconnect_probe(deadline);
@@ -3606,7 +3720,7 @@ mod tests {
             next_message(&mut internal).await,
             InternalMsg::RosterFetched { result: Ok(_), .. }
         ));
-        assert!(!worker.sync_busy && worker.server_connected);
+        assert!(worker.active_sync.is_none() && worker.server_connected);
         server.await.unwrap();
     }
 

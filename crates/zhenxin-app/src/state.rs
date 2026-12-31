@@ -6,10 +6,10 @@
 use crate::config::GithubMirrorPreset;
 use std::collections::{HashMap, HashSet};
 use zhenxin_core::{
-    AuthRole, BalanceConstraints, BalanceRequest, BalanceResponse, LobbyMemberQuery,
-    LobbyRegistration, LobbyResolveResponse, MatchDetailResponse, PlayerProfile,
-    PlayerRecordResponse, RegistrationRequest, ResolvedLobbyMember, RosterResponse, ScoringConfig,
-    TeamPlan,
+    AuthRole, AutoRecalculation, BalanceConstraints, BalanceRequest, BalanceResponse,
+    LobbyMemberQuery, LobbyRegistration, LobbyResolveResponse, MatchDetailResponse, PlayerProfile,
+    PlayerRecordResponse, RatingStatusResponse, RegistrationRequest, ResolvedLobbyMember,
+    RosterResponse, ScoringConfig, TeamPlan,
 };
 
 /// 融合顶栏主导航页面。
@@ -374,6 +374,10 @@ pub struct RosterState {
     pub config: ScoringConfig,
     pub players: Vec<PlayerProfile>,
     pub pending_puuids: HashSet<String>,
+    pub recalculating_puuids: HashSet<String>,
+    pub auto_recalculation: Option<AutoRecalculation>,
+    pub(crate) rating_status: Option<RatingStatusResponse>,
+    pub(crate) expected_run: Option<String>,
     pub client_puuids: HashSet<String>,
     pub total_matches: usize,
     pub valid_matches: usize,
@@ -385,6 +389,54 @@ pub struct RosterState {
 }
 
 impl RosterState {
+    pub fn supports_auto_recalculation(&self) -> bool {
+        !self.from_offline_cache && self.auto_recalculation.is_some()
+    }
+
+    pub fn rating_task(&self) -> Option<&AutoRecalculation> {
+        if !self.supports_auto_recalculation() {
+            return None;
+        }
+        self.rating_status
+            .as_ref()
+            .map(|s| &s.auto_recalculation)
+            .or(self.auto_recalculation.as_ref())
+    }
+
+    pub fn apply_rating_status(&mut self, status: RatingStatusResponse) -> bool {
+        if self.from_offline_cache
+            || status.run_id.is_empty()
+            || status.roster_revision < self.roster_revision
+            || self
+                .rating_status
+                .as_ref()
+                .is_some_and(|old| old == &status || status.roster_revision < old.roster_revision)
+        {
+            return false;
+        }
+        self.rating_status = Some(status);
+        true
+    }
+
+    pub fn awaiting_rating_publication(&self) -> bool {
+        self.expected_run.is_some()
+            || self.rating_status.as_ref().is_some_and(|s| {
+                s.run_id != self.run_id || s.roster_revision != self.roster_revision
+            })
+    }
+
+    pub fn enrollment_status(&self, puuid: &str) -> Option<RatingWork> {
+        if self.recalculating_puuids.contains(puuid) {
+            Some(RatingWork::automatic(
+                self.rating_task().or(self.auto_recalculation.as_ref()),
+            ))
+        } else if self.pending_puuids.contains(puuid) {
+            Some(RatingWork::AwaitingPublication)
+        } else {
+            None
+        }
+    }
+
     pub fn matches_publication(
         &self,
         run_id: &str,
@@ -392,6 +444,7 @@ impl RosterState {
         roster_revision: i64,
     ) -> bool {
         !self.from_offline_cache
+            && !self.awaiting_rating_publication()
             && !run_id.is_empty()
             && !rule_version.is_empty()
             && self.run_id == run_id
@@ -400,15 +453,33 @@ impl RosterState {
     }
 
     pub fn publication(&self) -> Option<RosterPublication> {
-        (!self.from_offline_cache && !self.run_id.is_empty()).then(|| RosterPublication {
-            run_id: self.run_id.clone(),
-            rule_version: self.rule_version.clone(),
-            roster_revision: self.roster_revision,
-            season_id: self.season_id,
-        })
+        (!self.from_offline_cache && !self.awaiting_rating_publication() && !self.run_id.is_empty())
+            .then(|| RosterPublication {
+                run_id: self.run_id.clone(),
+                rule_version: self.rule_version.clone(),
+                roster_revision: self.roster_revision,
+                season_id: self.season_id,
+            })
     }
 
     pub fn apply_response(&mut self, resp: RosterResponse, from_cache: bool) {
+        if !from_cache
+            && self.expected_run.as_ref().is_some_and(|run| {
+                run == &resp.run_id || resp.roster_revision > self.roster_revision
+            })
+        {
+            self.expected_run = None;
+        }
+        if from_cache
+            || resp.auto_recalculation.is_none()
+            || self.rating_status.as_ref().is_some_and(|s| {
+                resp.roster_revision > s.roster_revision
+                    || (resp.roster_revision == s.roster_revision
+                        && (resp.run_id == s.run_id || resp.run_id != self.run_id))
+            })
+        {
+            self.rating_status = None;
+        }
         self.run_id = resp.run_id;
         self.rule_version = resp.rule_version;
         self.roster_revision = resp.roster_revision;
@@ -418,12 +489,60 @@ impl RosterState {
         self.players = resp.players;
         self.client_puuids = resp.client_puuids.into_iter().collect();
         self.pending_puuids = resp.pending_puuids.into_iter().collect();
+        self.recalculating_puuids = resp.recalculating_puuids.into_iter().collect();
+        self.auto_recalculation = resp.auto_recalculation;
         self.total_matches = resp.total_matches;
         self.valid_matches = resp.valid_matches;
         self.updated_at = resp.updated_at;
         self.from_offline_cache = from_cache;
         self.loading = false;
         self.error = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RatingWork {
+    Recalculating,
+    Failed,
+    AwaitingPublication,
+}
+
+impl RatingWork {
+    pub fn automatic(task: Option<&AutoRecalculation>) -> Self {
+        if task.is_some_and(|task| task.status == "failed") {
+            Self::Failed
+        } else {
+            Self::Recalculating
+        }
+    }
+
+    pub fn for_match(
+        task: Option<&AutoRecalculation>,
+        current: Option<&AutoRecalculation>,
+        pending_publication: bool,
+    ) -> Option<Self> {
+        if let Some(task) = task {
+            let task = current
+                .filter(|current| current.task_id == task.task_id)
+                .unwrap_or(task);
+            Some(Self::automatic(Some(task)))
+        } else if pending_publication {
+            Some(Self::AwaitingPublication)
+        } else {
+            None
+        }
+    }
+
+    pub fn for_summary(recalculating: bool, task: Option<&AutoRecalculation>) -> Option<Self> {
+        recalculating.then(|| Self::automatic(task))
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recalculating => "自动重算中",
+            Self::Failed => "自动重算失败",
+            Self::AwaitingPublication => "待管理员发布",
+        }
     }
 }
 
@@ -1063,6 +1182,10 @@ pub enum AppEvent {
         roster: RosterResponse,
         from_offline_cache: bool,
     },
+    RatingStatus {
+        config_gen: u64,
+        status: RatingStatusResponse,
+    },
     RosterError {
         config_gen: u64,
         error: String,
@@ -1199,6 +1322,7 @@ pub enum AppCommand {
     TestServerConnection,
     VerifyAdminKey,
     RefreshRoster,
+    RefreshRatingStatus,
     SyncSelfMatches,
     SyncRosterMatches,
     LoadFriends,
@@ -1723,5 +1847,128 @@ mod tests {
 
         roster.apply_response(RosterResponse::default(), false);
         assert!(roster.pending_puuids.is_empty());
+    }
+
+    #[test]
+    fn rating_status_keeps_unpublished_work_separate_and_waits_for_new_roster() {
+        let task = AutoRecalculation {
+            task_id: "task".into(),
+            status: "running".into(),
+            ..Default::default()
+        };
+        let snapshot = RosterResponse {
+            run_id: "old".into(),
+            rule_version: "rating-v2.1".into(),
+            roster_revision: 4,
+            auto_recalculation: Some(task.clone()),
+            recalculating_puuids: vec!["auto".into()],
+            pending_puuids: vec!["manual".into()],
+            ..Default::default()
+        };
+        let mut roster = RosterState::default();
+        roster.apply_response(snapshot.clone(), false);
+        assert_eq!(
+            roster.enrollment_status("auto"),
+            Some(RatingWork::Recalculating)
+        );
+        assert_eq!(
+            roster.enrollment_status("manual"),
+            Some(RatingWork::AwaitingPublication)
+        );
+        let failed = RatingStatusResponse {
+            run_id: "old".into(),
+            roster_revision: 4,
+            auto_recalculation: AutoRecalculation {
+                status: "failed".into(),
+                ..task
+            },
+        };
+        assert!(roster.apply_rating_status(failed.clone()));
+        assert!(!roster.apply_rating_status(failed.clone()));
+        assert_eq!(roster.enrollment_status("auto"), Some(RatingWork::Failed));
+        assert!(roster.matches_publication("old", "rating-v2.1", 4));
+        let published = RatingStatusResponse {
+            run_id: "new".into(),
+            roster_revision: 5,
+            auto_recalculation: AutoRecalculation {
+                status: "idle".into(),
+                ..Default::default()
+            },
+        };
+        assert!(roster.apply_rating_status(published.clone()));
+        assert!(!roster.apply_rating_status(failed));
+        roster.apply_response(snapshot.clone(), false);
+        assert!(roster.awaiting_rating_publication());
+        assert!(!roster.matches_publication("old", "rating-v2.1", 4));
+        assert!(roster.publication().is_none());
+        roster.apply_response(
+            RosterResponse {
+                run_id: published.run_id,
+                roster_revision: published.roster_revision,
+                auto_recalculation: Some(published.auto_recalculation),
+                recalculating_puuids: vec![],
+                ..snapshot
+            },
+            false,
+        );
+        assert!(roster.matches_publication("new", "rating-v2.1", 5));
+        assert_eq!(roster.enrollment_status("auto"), None);
+        assert_eq!(
+            roster.enrollment_status("manual"),
+            Some(RatingWork::AwaitingPublication)
+        );
+    }
+
+    #[test]
+    fn match_queue_uses_live_state_only_for_the_same_task() {
+        let queued = AutoRecalculation {
+            task_id: "a".into(),
+            status: "queued".into(),
+            ..Default::default()
+        };
+        let mut failed = AutoRecalculation {
+            task_id: "b".into(),
+            status: "failed".into(),
+            ..Default::default()
+        };
+        assert_eq!(RatingWork::for_match(None, Some(&failed), false), None);
+        assert_eq!(
+            RatingWork::for_match(None, Some(&failed), true),
+            Some(RatingWork::AwaitingPublication)
+        );
+        assert_eq!(
+            RatingWork::for_match(Some(&queued), Some(&failed), false),
+            Some(RatingWork::Recalculating)
+        );
+        failed.task_id = "a".into();
+        assert_eq!(
+            RatingWork::for_match(Some(&queued), Some(&failed), false),
+            Some(RatingWork::Failed)
+        );
+    }
+
+    #[test]
+    fn manual_publish_receipt_invalidates_legacy_views_until_new_roster() {
+        let old = RosterResponse {
+            run_id: "old".into(),
+            rule_version: "rating-v2.1".into(),
+            roster_revision: 7,
+            ..Default::default()
+        };
+        let mut roster = RosterState::default();
+        roster.apply_response(old.clone(), false);
+        assert!(!roster.supports_auto_recalculation());
+        roster.expected_run = Some("published".into());
+        roster.apply_response(old.clone(), false);
+        assert!(!roster.matches_publication("old", "rating-v2.1", 7));
+        roster.apply_response(
+            RosterResponse {
+                run_id: "published".into(),
+                roster_revision: 8,
+                ..old
+            },
+            false,
+        );
+        assert!(roster.matches_publication("published", "rating-v2.1", 8));
     }
 }

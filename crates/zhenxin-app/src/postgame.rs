@@ -7,8 +7,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Instant};
 use zhenxin_core::{
-    valid_capture_account, IngestRequest, KnownIdsRequest, MatchDetailResponse, MatchIngestPayload,
-    COLLECTOR_VERSION,
+    valid_capture_account, AutoRecalculation, IngestRequest, IngestResponse, KnownIdsRequest,
+    MatchDetailResponse, MatchIngestPayload, COLLECTOR_VERSION,
 };
 
 const INTERVAL: Duration = Duration::from_secs(3);
@@ -195,11 +195,12 @@ impl Tracker {
         found
     }
 
-    async fn poll(
+    async fn poll_with_uploads(
         &mut self,
         source: &(impl Source + Sync),
         account: &PostgameInput,
         input: &watch::Receiver<PostgameInput>,
+        uploads: &mpsc::UnboundedSender<Option<AutoRecalculation>>,
     ) -> Option<MatchDetailResponse> {
         if self.game_id.is_none()
             && (self.phase == Some(Phase::Playing)
@@ -227,9 +228,10 @@ impl Tracker {
         // 先查详情：known-ids 只表示是否需要采集，不能用来跳过他人上传的战报。
         match source.detail(account, id).await {
             Ok(detail) => {
-                return self
-                    .matches(account, &detail.match_data, id)
-                    .then_some(detail)
+                // 即使返回了旧批次的详情，也不提前弹出受自动重算影响的战报。
+                return (detail.auto_recalculation.is_none()
+                    && self.matches(account, &detail.match_data, id))
+                .then_some(detail);
             }
             Err(DetailError::Unavailable) => return None,
             Err(DetailError::Missing) => {}
@@ -264,7 +266,9 @@ impl Tracker {
             && matches!(Phase::from_str(&current.phase), Phase::Ending | Phase::Idle)
         {
             self.attempted_uploads.insert(id);
-            source.upload(game, &current.uploader_name).await;
+            if let Some(response) = source.upload(game, &current.uploader_name).await {
+                let _ = uploads.send(response.auto_recalculation);
+            }
         }
         None
     }
@@ -292,7 +296,11 @@ trait Source {
     ) -> impl Future<Output = Result<MatchDetailResponse, DetailError>> + Send;
     fn known(&self, account: &PostgameInput, id: i64) -> impl Future<Output = Option<bool>> + Send;
     fn enrich_timeline(&self, game: &mut MatchIngestPayload) -> impl Future<Output = ()> + Send;
-    fn upload(&self, game: MatchIngestPayload, name: &str) -> impl Future<Output = ()> + Send;
+    fn upload(
+        &self,
+        game: MatchIngestPayload,
+        name: &str,
+    ) -> impl Future<Output = Option<IngestResponse>> + Send;
 }
 
 impl Source for ServerClient {
@@ -347,14 +355,14 @@ impl Source for ServerClient {
         zhenxin_lcu::enrich_match_ingest_timeline(game).await;
     }
 
-    async fn upload(&self, game: MatchIngestPayload, name: &str) {
+    async fn upload(&self, game: MatchIngestPayload, name: &str) -> Option<IngestResponse> {
         let name = name.trim();
-        let _ = self
-            .ingest_matches(&IngestRequest {
-                matches: vec![game],
-                uploaded_by: (!name.is_empty()).then(|| name.to_owned()),
-            })
-            .await;
+        self.ingest_matches(&IngestRequest {
+            matches: vec![game],
+            uploaded_by: (!name.is_empty()).then(|| name.to_owned()),
+        })
+        .await
+        .ok()
     }
 }
 
@@ -363,14 +371,16 @@ pub async fn run(
     client: ServerClient,
     input: watch::Receiver<PostgameInput>,
     output: mpsc::UnboundedSender<MatchDetailResponse>,
+    uploads: mpsc::UnboundedSender<Option<AutoRecalculation>>,
 ) {
-    run_with(client, input, output).await;
+    run_with(client, input, output, uploads).await;
 }
 
 async fn run_with(
     source: impl Source + Sync,
     mut input: watch::Receiver<PostgameInput>,
     output: mpsc::UnboundedSender<MatchDetailResponse>,
+    uploads: mpsc::UnboundedSender<Option<AutoRecalculation>>,
 ) {
     let mut account = input.borrow_and_update().clone();
     account.platform_id = account.platform_id.trim().to_ascii_uppercase();
@@ -438,7 +448,7 @@ async fn run_with(
                     biased;
                     _ = output.closed() => return,
                     _ = changes.wait_for(|value| !value.same_account(&account) || Phase::from_str(&value.phase) != phase) => continue,
-                    result = time::timeout_at(budget, tracker.poll(&source, &account, &input)) => result,
+                    result = time::timeout_at(budget, tracker.poll_with_uploads(&source, &account, &input, &uploads)) => result,
                 };
                 if let Ok(Some(detail)) = result {
                     if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -471,6 +481,18 @@ mod tests {
     use zhenxin_core::{FieldQuality, IngestParticipant, MatchTimeline, RatingStatus};
 
     const END: i64 = 1_000_000;
+
+    impl Tracker {
+        async fn poll(
+            &mut self,
+            source: &(impl Source + Sync),
+            account: &PostgameInput,
+            input: &watch::Receiver<PostgameInput>,
+        ) -> Option<MatchDetailResponse> {
+            self.poll_with_uploads(source, account, input, &mpsc::unbounded_channel().0)
+                .await
+        }
+    }
 
     fn account(phase: &str, auto_sync: bool) -> PostgameInput {
         PostgameInput {
@@ -566,10 +588,11 @@ mod tests {
             game.timeline.clone_from(&self.timeline);
         }
 
-        async fn upload(&self, game: MatchIngestPayload, name: &str) {
+        async fn upload(&self, game: MatchIngestPayload, name: &str) -> Option<IngestResponse> {
             self.calls.lock().unwrap().push(("upload", game.game_id));
             self.uploaded.lock().unwrap().push(game);
             self.uploaded_by.lock().unwrap().push(name.into());
+            Some(IngestResponse::default())
         }
     }
 
@@ -664,6 +687,39 @@ mod tests {
                 [("session", 0), ("detail", 8)]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn affected_report_waits_until_recalculation_marker_is_absent() {
+        let account = account("EndOfGame", true);
+        let (_tx, rx) = watch::channel(account.clone());
+        let mut source = Fake {
+            session: Some(8),
+            known: Some(false),
+            ..Default::default()
+        };
+        let mut tracker = pending(Phase::Ending, None);
+        let detail = MatchDetailResponse {
+            match_data: game(8, END),
+            ..Default::default()
+        };
+        for state in ["queued", "running", "retrying", "failed", "idle"] {
+            source.details.insert(
+                8,
+                MatchDetailResponse {
+                    auto_recalculation: Some(AutoRecalculation {
+                        status: state.into(),
+                        ..Default::default()
+                    }),
+                    ..detail.clone()
+                },
+            );
+            assert!(tracker.poll(&source, &account, &rx).await.is_none());
+            assert!(tracker.pending.is_some());
+        }
+        assert!(source.uploaded.get_mut().unwrap().is_empty());
+        source.details.insert(8, detail.clone());
+        assert_eq!(tracker.poll(&source, &account, &rx).await, Some(detail));
     }
 
     #[tokio::test]
@@ -766,7 +822,12 @@ mod tests {
             ..Default::default()
         };
         let mut tracker = pending(Phase::Ending, None);
-        assert!(tracker.poll(&source, &account, &rx).await.is_none());
+        let (uploads, mut uploaded) = mpsc::unbounded_channel();
+        assert!(tracker
+            .poll_with_uploads(&source, &account, &rx, &uploads)
+            .await
+            .is_none());
+        assert!(matches!(uploaded.try_recv(), Ok(None)));
         assert_eq!(
             *source.calls.get_mut().unwrap(),
             [
@@ -828,7 +889,12 @@ mod tests {
         let account = account("EndOfGame", false);
         let (tx, rx) = watch::channel(account.clone());
         let (out, mut results) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run_with(Fake::default(), rx, out));
+        let task = tokio::spawn(run_with(
+            Fake::default(),
+            rx,
+            out,
+            mpsc::unbounded_channel().0,
+        ));
         tokio::task::yield_now().await;
         assert!(!task.is_finished());
         tx.send_replace(PostgameInput {
@@ -856,6 +922,7 @@ mod tests {
             },
             rx,
             out,
+            mpsc::unbounded_channel().0,
         ));
         time::sleep(Duration::from_millis(20)).await;
         tx.send_replace(PostgameInput::default());

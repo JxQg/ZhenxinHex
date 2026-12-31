@@ -129,6 +129,40 @@ pub async fn roster(app: &Router) -> RosterResponse {
     get(app, ROSTER).await
 }
 
+pub fn queued(upload: &IngestResponse) -> &AutoRecalculation {
+    let task = upload
+        .auto_recalculation
+        .as_ref()
+        .expect("战报未加入自动重算");
+    assert!(task.is_pending(), "{task:?}");
+    assert!(task.pending_count > 0);
+    assert!(!task.task_id.is_empty());
+    task
+}
+
+pub async fn await_recalculation(app: &Router, task_id: &str) -> RatingStatusResponse {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let status: RatingStatusResponse = get(app, "/api/v2/rating-status").await;
+            let task = &status.auto_recalculation;
+            match task.status.as_str() {
+                "idle" => {
+                    assert_eq!(task.pending_count, 0);
+                    assert!(task.last_success_at.is_some(), "{task_id}: {status:?}");
+                    return status;
+                }
+                "queued" | "running" | "retrying" => {
+                    assert_eq!(task.task_id, task_id);
+                    sleep(Duration::from_millis(25)).await;
+                }
+                _ => panic!("自动重算异常：{status:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等待自动重算 {task_id} 超时"))
+}
+
 pub async fn standings(app: &Router, id: i64) -> RosterResponse {
     let board: RosterResponse = get(app, &format!("{SEASONS}/{id}/standings")).await;
     assert_eq!(board.season_id, Some(id));

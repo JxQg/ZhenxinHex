@@ -255,7 +255,15 @@ pub fn custom_matches(db: &Connection, query: CustomMatchQuery) -> Result<Custom
         let game: MatchIngestPayload = serde_json::from_str(&raw)?;
         let decision: MatchDecision = serde_json::from_str(&row.get::<_, String>(2)?)?;
         let names: HashMap<i32, String> = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        matches.push(summary(game, decision.status, names, row.get(4)?));
+        let recalculating =
+            crate::recalculation::game_pending(db, &game.platform_id, game.game_id)?;
+        matches.push(summary(
+            game,
+            decision.status,
+            names,
+            row.get(4)?,
+            recalculating,
+        ));
     }
     Ok(CustomMatchesResponse {
         season_id: if all_seasons { Some(-1) } else { season_id },
@@ -274,6 +282,7 @@ fn summary(
     status: RatingStatus,
     mut names: HashMap<i32, String>,
     season_id: Option<i64>,
+    recalculating: bool,
 ) -> CustomMatchSummary {
     let mut blue = Vec::new();
     let mut red = Vec::new();
@@ -310,6 +319,7 @@ fn summary(
         winning_team = None;
     }
     CustomMatchSummary {
+        recalculating,
         season_id,
         platform_id: game.platform_id,
         game_id: game.game_id,
@@ -335,6 +345,7 @@ mod tests {
             include_str!("../migrations/002_rating_v2.sql"),
             include_str!("../migrations/003_client_accounts.sql"),
             include_str!("../migrations/005_seasons.sql"),
+            include_str!("../migrations/006_auto_recalculation.sql"),
         ] {
             db.execute_batch(migration).unwrap();
         }

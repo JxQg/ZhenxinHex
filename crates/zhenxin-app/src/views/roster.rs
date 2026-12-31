@@ -1,9 +1,9 @@
 //! 排行榜视图：按服务端发布的名次拆分正式榜与未入榜区域，内置实时搜索框，
 //! 支持快捷添加抽屉、一键同步全名单、展开绑定账号明细与联动右侧好友栏。
 
-use crate::state::{LookupState, RosterState, SummonerSnapshot};
+use crate::state::{LookupState, RatingWork, RosterState, SummonerSnapshot};
 use crate::theme::{DensityMetrics, Palette};
-use crate::ui::{badge_pill_sized, confidence_badge};
+use crate::ui::{badge_pill_sized, confidence_badge, rating_work_badge};
 use crate::views::match_detail::contribution_text;
 use crate::views::{action_btn, card, kda_average_text, section_title, ActionCb, StrCb};
 use gpui::component::input::{Input, InputState};
@@ -183,6 +183,13 @@ pub fn render_roster_view(
                             )),
                     )
                 })
+                .when(!historical, |el| {
+                    el.children(roster.rating_task().and_then(|task| {
+                        (task.is_pending() || task.status == "failed").then(|| {
+                            rating_work_badge(RatingWork::automatic(Some(task)), palette, badge_fs)
+                        })
+                    }))
+                })
                 .when(!roster.run_id.is_empty(), |el| {
                     let tip = format!(
                         "评分规则 {}\n发布批次 {}",
@@ -315,7 +322,7 @@ pub fn render_roster_view(
             current_lcu,
             &roster_puuids,
             enrolling_puuids,
-            &roster.pending_puuids,
+            roster,
             inputs.add_display_name,
             inputs.add_note,
             inputs.add_riot_query,
@@ -833,7 +840,7 @@ fn render_add_member_drawer(
     current_lcu: Option<&SummonerSnapshot>,
     roster_puuids: &HashSet<&str>,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
+    roster: &RosterState,
     display_name: &Entity<InputState>,
     note: &Entity<InputState>,
     riot_query: &Entity<InputState>,
@@ -847,7 +854,8 @@ fn render_add_member_drawer(
     let on_add_self = cb.on_add_current_lcu.clone();
     let on_open_friends = cb.on_open_friends_dock.clone();
     let on_close = cb.on_toggle_add_drawer.clone();
-    let self_pending = current_lcu.is_some_and(|s| pending_puuids.contains(s.puuid.trim()));
+    let self_work = current_lcu.and_then(|s| roster.enrollment_status(s.puuid.trim()));
+    let self_pending = self_work.is_some();
     let can_add_self = current_lcu.is_some_and(|s| {
         !s.puuid.is_empty() && !roster_puuids.contains(s.puuid.as_str()) && !self_pending
     });
@@ -856,10 +864,11 @@ fn render_add_member_drawer(
         .result
         .as_ref()
         .is_some_and(|s| enrolling_puuids.contains(s.puuid.as_str()));
-    let lookup_pending = lookup
+    let lookup_work = lookup
         .result
         .as_ref()
-        .is_some_and(|s| pending_puuids.contains(s.puuid.trim()));
+        .and_then(|s| roster.enrollment_status(s.puuid.trim()));
+    let lookup_pending = lookup_work.is_some();
     let can_commit_lookup = !lookup.loading
         && !lookup_enrolling
         && !lookup_pending
@@ -930,46 +939,47 @@ fn render_add_member_drawer(
                 },
             )
         })
-        .child(if lookup_pending && lookup_query_matches {
-            badge_pill_sized("待管理员发布", palette.amber_soft, palette.amber, badge_fs)
+        .child(
+            if let Some(work) = lookup_work.filter(|_| lookup_query_matches) {
+                rating_work_badge(work, palette, badge_fs).into_any_element()
+            } else {
+                action_btn(
+                    "ros-create-btn",
+                    if lookup_enrolling {
+                        "加入中..."
+                    } else {
+                        "新增并绑定"
+                    },
+                    if can_commit_lookup {
+                        palette.accent
+                    } else {
+                        palette.bg_elevated
+                    },
+                    if can_commit_lookup {
+                        palette.accent_fg
+                    } else {
+                        palette.text_muted
+                    },
+                    if can_commit_lookup {
+                        palette.accent_hover
+                    } else {
+                        palette.bg_elevated
+                    },
+                    if can_commit_lookup {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                    density,
+                    move |w, cx| {
+                        if !lookup_enrolling && !lookup_pending {
+                            on_create(w, cx);
+                        }
+                    },
+                )
                 .into_any_element()
-        } else {
-            action_btn(
-                "ros-create-btn",
-                if lookup_enrolling {
-                    "加入中..."
-                } else {
-                    "新增并绑定"
-                },
-                if can_commit_lookup {
-                    palette.accent
-                } else {
-                    palette.bg_elevated
-                },
-                if can_commit_lookup {
-                    palette.accent_fg
-                } else {
-                    palette.text_muted
-                },
-                if can_commit_lookup {
-                    palette.accent_hover
-                } else {
-                    palette.bg_elevated
-                },
-                if can_commit_lookup {
-                    palette.accent
-                } else {
-                    palette.border
-                },
-                density,
-                move |w, cx| {
-                    if !lookup_enrolling && !lookup_pending {
-                        on_create(w, cx);
-                    }
-                },
-            )
-            .into_any_element()
-        })
+            },
+        )
         .when(can_add_self, |el| {
             if self_enrolling {
                 el.child(badge_pill_sized(
@@ -994,13 +1004,8 @@ fn render_add_member_drawer(
                 ))
             }
         })
-        .when(current_lcu.is_some() && self_pending, |el| {
-            el.child(badge_pill_sized(
-                "待管理员发布",
-                palette.amber_soft,
-                palette.amber,
-                badge_fs,
-            ))
+        .when_some(self_work, |el, work| {
+            el.child(rating_work_badge(work, palette, badge_fs))
         })
         .when(
             current_lcu.is_some() && !can_add_self && !self_pending,

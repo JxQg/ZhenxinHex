@@ -7,9 +7,9 @@ use zhenxin_core::{
 };
 use zhenxin_server::{
     capture::{merge, verified_timeline, MergeResult},
-    db::{active, scoring, Database},
+    db::{active, now, scoring, Database},
     error::{ApiError, Result},
-    publication, rating_jobs, service,
+    publication, rating_jobs, recalculation, service,
 };
 
 fn report(game_id: i64) -> MatchIngestPayload {
@@ -189,6 +189,31 @@ async fn ingest(db: &Database, matches: Vec<MatchIngestPayload>) -> Result<Inges
     .await
 }
 
+async fn finish_recalculation(db: &Database) {
+    recalculation::process_due(db, now() + 12_000)
+        .await
+        .unwrap();
+}
+
+fn queued_backfill(response: &IngestResponse) -> &str {
+    assert_eq!(
+        (
+            response.updated_existing,
+            response.pending_review,
+            response.recomputed
+        ),
+        (1, 0, false)
+    );
+    let task = response
+        .auto_recalculation
+        .as_ref()
+        .expect("评分补传未排队");
+    assert_eq!(task.status, "queued");
+    assert!(task.pending_count > 0);
+    assert!(!task.task_id.is_empty());
+    &task.task_id
+}
+
 async fn known(db: &Database, collector_version: u32, game_ids: &[i64]) -> Vec<i64> {
     let req = KnownIdsRequest {
         collector_version,
@@ -307,14 +332,15 @@ async fn backfill_budgets_are_independent_and_only_uploads_consume_timeline_atte
     }
     assert!(stored(&db, 1).await.timeline.is_none());
     // 自动补采停了，仍可接受用户主动补传有效证据。
-    assert_eq!(ingest(&db, vec![with_timeline(1)]).await?.pending_review, 1);
+    queued_backfill(&ingest(&db, vec![with_timeline(1)]).await?);
     assert_eq!(attempts(&db, 1).await, (3, 3));
+    finish_recalculation(&db).await;
+    assert!(verified_timeline(&stored(&db, 1).await).is_some());
     Ok(())
 }
 
 #[tokio::test]
-async fn stages_scoring_evidence_through_review_and_publish_without_overwriting_active_input(
-) -> Result<()> {
+async fn queues_scoring_evidence_without_overwriting_active_input() -> Result<()> {
     let db = Database::open(Path::new(":memory:"))?;
     db.run(|c| {
         for slot in [1, 2, 3, 6, 7, 8] {
@@ -337,14 +363,15 @@ async fn stages_scoring_evidence_through_review_and_publish_without_overwriting_
         .await?;
     assert_eq!(ingest(&db, vec![report(1)]).await?.valid_custom, 1);
     let current = db.read(active).await?;
+    let id = preview(&db, None).await?;
     let repaired = with_timeline(1);
-    assert_eq!(ingest(&db, vec![repaired.clone()]).await?.pending_review, 1);
+    let first = ingest(&db, vec![repaired.clone()]).await?;
+    let task_id = queued_backfill(&first);
     assert_eq!(attempts(&db, 1).await, (0, 1));
     assert_eq!(known(&db, COLLECTOR_VERSION, &[1]).await, [1]);
     assert_eq!(stored(&db, 1).await, report(1));
     assert_eq!(db.read(active).await?.id, current.id);
 
-    let id = preview(&db, None).await?;
     assert_eq!(
         ingest(&db, vec![repaired.clone(), report(1)])
             .await?
@@ -352,23 +379,35 @@ async fn stages_scoring_evidence_through_review_and_publish_without_overwriting_
         2
     );
     assert_eq!(attempts(&db, 1).await, (0, 1));
-    // 补齐真正的控制字段会更新待审修订并使旧候选失效。替代控制字段不能开通计分。
+    // 同一任务合并后续证据。替代控制字段不能开通计分。
     let mut supplemented = report(1);
     supplemented.participants[0].capture.time_ccing_others = Some(0);
     supplemented.participants[0]
         .capture
         .total_time_crowd_control_dealt = Some(42);
-    assert_eq!(ingest(&db, vec![supplemented]).await?.pending_review, 1);
+    assert_eq!(
+        queued_backfill(&ingest(&db, vec![supplemented]).await?),
+        task_id
+    );
+    assert!(matches!(
+        preview(&db, None).await,
+        Err(ApiError::Conflict | ApiError::ConflictMsg(_))
+    ));
     assert!(matches!(
         db.run(move |c| rating_jobs::publish(c, &id, "过期候选", Some(3)))
             .await,
-        Err(ApiError::Conflict)
+        Err(ApiError::Conflict | ApiError::ConflictMsg(_))
     ));
     assert_eq!(stored(&db, 1).await, report(1));
 
-    // 后续顺序新局照常结算，不能夹带补采草稿。
-    assert_eq!(ingest(&db, vec![report(2)]).await?.valid_custom, 1);
-    assert_ne!(db.read(active).await?.id, current.id);
+    // 已有自动重算积压时，后续顺序新局应等待同一批次。
+    let next = ingest(&db, vec![report(2)]).await?;
+    assert_eq!(
+        (next.valid_custom, next.pending_review, next.recomputed),
+        (1, 0, false)
+    );
+    assert_eq!(next.auto_recalculation.unwrap().task_id, task_id);
+    assert_eq!(db.read(active).await?.id, current.id);
     assert_eq!(stored(&db, 1).await, report(1));
     let decision = db
         .read(|c| Ok(service::detail(c, "CN", 1, AuthRole::Admin)?.decision))
@@ -378,9 +417,12 @@ async fn stages_scoring_evidence_through_review_and_publish_without_overwriting_
         .iter()
         .any(|r| r == "TIMELINE_UNAVAILABLE"));
 
-    let id = preview(&db, None).await?;
-    db.run(move |c| rating_jobs::publish(c, &id, "批准补采", Some(3)))
-        .await?;
+    finish_recalculation(&db).await;
+    assert_ne!(db.read(active).await?.id, current.id);
+    assert!(
+        db.read(|c| Ok(service::detail(c, "CN", 2, AuthRole::Admin)?.is_valid_custom))
+            .await?
+    );
     let approved = stored(&db, 1).await;
     assert!(verified_timeline(&approved).is_some());
     assert_eq!(approved.game_ended_in_surrender, Some(false));
@@ -437,10 +479,7 @@ async fn conflicting_evidence_is_idempotent_and_blocks_further_backfill() -> Res
 
     let mut surrender = report(3);
     surrender.game_ended_in_surrender = Some(true);
-    assert_eq!(
-        ingest(&db, vec![surrender.clone()]).await?.pending_review,
-        1
-    );
+    queued_backfill(&ingest(&db, vec![surrender.clone()]).await?);
     assert_eq!(known(&db, COLLECTOR_VERSION, &[3]).await, [3]);
     surrender.game_ended_in_surrender = Some(false);
     assert_eq!(ingest(&db, vec![surrender]).await?.conflicts, 1);
@@ -478,8 +517,10 @@ async fn failed_ingest_rolls_back_attempt_and_revision_together() -> Result<()> 
         Ok(())
     })
     .await?;
-    assert_eq!(ingest(&db, vec![with_timeline(1)]).await?.pending_review, 1);
+    queued_backfill(&ingest(&db, vec![with_timeline(1)]).await?);
     assert_eq!(attempts(&db, 1).await, (0, 1));
+    finish_recalculation(&db).await;
+    assert!(verified_timeline(&stored(&db, 1).await).is_some());
     Ok(())
 }
 
@@ -517,6 +558,87 @@ async fn migration_is_repeatable_and_preserves_approved_inputs_and_v2_budget() -
         assert!(c.query_row("SELECT EXISTS(SELECT 1 FROM match_revisions WHERE game_id=1 AND payload_json=?1)", params![raw], |r| r.get::<_, bool>(0))?);
         Ok(())
     }).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_backlog_migration_preserves_old_revisions_and_can_be_retried() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old-backlog.sqlite3");
+    let db = Database::open(&path)?;
+    ingest(&db, vec![report(1), report(2)]).await?;
+    let before = db.read(active).await?;
+    db.run(|c| {
+        c.execute(
+            "DELETE FROM auto_recalculation_migrations WHERE version=6",
+            [],
+        )?;
+        for id in 1..=2 {
+            // 构造 v0.7.0 待管理员发布的评分补传，不调用新版上传来伪造旧队列。
+            let MergeResult::ScoringChange(revision) = merge(&report(id), &with_timeline(id))
+            else {
+                panic!("旧积压夹具必须是可合并的评分证据");
+            };
+            let revision_id = c.query_row(
+                "INSERT INTO match_revisions(platform_id,game_id,payload_json,created_at)
+                 VALUES('CN',?1,?2,?3) RETURNING id",
+                params![id, serde_json::to_string(&revision)?, now()],
+                |r| r.get(0),
+            )?;
+            publication::stage(
+                c,
+                publication::Change::Revision(("CN".into(), id), revision_id),
+                "system",
+                "补传影响历史评分或参赛身份的证据",
+            )?;
+        }
+        c.execute_batch(
+            "CREATE TRIGGER test_fail_backlog_migration BEFORE INSERT ON auto_recalculation_items
+             WHEN EXISTS(SELECT 1 FROM auto_recalculation_items)
+             BEGIN SELECT RAISE(ABORT,'synthetic backlog migration fault'); END;",
+        )?;
+        Ok(())
+    })
+    .await?;
+    drop(db);
+
+    assert!(matches!(Database::open(&path), Err(ApiError::Sql(err))
+        if err.to_string().contains("synthetic backlog migration fault")));
+    let storage = Connection::open(&path)?;
+    let counts: (i64, i64, i64, i64) = storage.query_row(
+        "SELECT (SELECT count(*) FROM auto_recalculation_migrations),
+                (SELECT count(*) FROM auto_recalculations),
+                (SELECT count(*) FROM auto_recalculation_items),
+                (SELECT count(*) FROM rating_change_sets WHERE published_run IS NULL)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(counts, (0, 0, 0, 2));
+    assert_eq!(active(&storage)?.id, before.id);
+    storage.execute_batch("DROP TRIGGER test_fail_backlog_migration")?;
+    drop(storage);
+
+    let db = Database::open(&path)?;
+    let migrated = db.read(recalculation::status).await?;
+    assert_eq!(migrated.run_id, before.id);
+    assert_eq!(migrated.auto_recalculation.status, "queued");
+    assert_eq!(migrated.auto_recalculation.pending_count, 2);
+    assert_eq!(stored(&db, 1).await, report(1));
+    drop(db);
+    let reopened = Database::open(&path)?;
+    assert_eq!(reopened.read(recalculation::status).await?, migrated);
+    finish_recalculation(&reopened).await;
+    assert_eq!(
+        reopened
+            .read(recalculation::status)
+            .await?
+            .auto_recalculation
+            .status,
+        "idle"
+    );
+    for id in 1..=2 {
+        assert!(verified_timeline(&stored(&reopened, id).await).is_some());
+    }
     Ok(())
 }
 

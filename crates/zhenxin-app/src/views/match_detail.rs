@@ -10,9 +10,9 @@
 //! 6. 输出 / 承伤 / 治疗占比进度条
 //! 7. 能力分差、变动轨迹与结算说明
 
-use crate::state::ParticipantAddTarget;
+use crate::state::{ParticipantAddTarget, RatingWork, RosterState};
 use crate::theme::{DensityMetrics, Palette};
-use crate::ui::{badge_pill_sized, format_duration, format_timestamp};
+use crate::ui::{badge_pill_sized, format_duration, format_timestamp, rating_work_badge};
 use crate::views::honors;
 use crate::views::roster::delta_display;
 use crate::views::{action_btn, asset_icon_slot, ActionCb, OverrideCb, StrCb};
@@ -43,6 +43,22 @@ pub(crate) fn status_badge(status: RatingStatus, palette: Palette, fs: f32) -> D
         RatingStatus::Archived => ("未计分", palette.bg_elevated, palette.text_secondary),
     };
     badge_pill_sized(label, bg, fg, fs)
+}
+
+pub(crate) fn rating_explanation(decision: &MatchDecision) -> String {
+    // 自动任务的状态由状态徽章展示，不能沿用战报中的静态“正在重算”。
+    if !decision
+        .reason_codes
+        .iter()
+        .any(|code| code == "AUTO_RECALCULATING")
+    {
+        return decision.explanation();
+    }
+    let mut decision = decision.clone();
+    decision
+        .reason_codes
+        .retain(|code| code != "AUTO_RECALCULATING");
+    decision.explanation()
 }
 
 fn quality_label(quality: ContributionQuality, v3: bool) -> &'static str {
@@ -693,11 +709,10 @@ pub fn render_match_detail_stage(
     drawer_h: f32,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
-    roster_players: &[PlayerProfile],
+    roster: &RosterState,
     is_admin: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
     palette: Palette,
     density: DensityMetrics,
     on_close: ActionCb,
@@ -716,7 +731,9 @@ pub fn render_match_detail_stage(
             density,
             move |w, cx| on_close(w, cx),
         );
-        let status_text = if loading {
+        let status_text = if roster.awaiting_rating_publication() {
+            "正式批次已更新，正在同步对局详情…"
+        } else if loading {
             "正在加载对局详情..."
         } else {
             "未获取到对局详情"
@@ -845,6 +862,11 @@ pub fn render_match_detail_stage(
     let v3 = is_v3(&detail.rule_version);
     let validity_badge = status_badge(decision.status, palette, badge_fs);
     let pending_publication = decision.reason_codes.iter().any(|r| r == "PENDING_HISTORY");
+    let work = RatingWork::for_match(
+        detail.auto_recalculation.as_ref(),
+        roster.rating_task(),
+        false,
+    );
 
     // 此入口只打开管理页，在那里选择计入、排除或恢复自动并说明理由。
     let admin_controls = (is_admin && !loading && !preseason).then(|| {
@@ -852,7 +874,7 @@ pub fn render_match_detail_stage(
         let gid = m.game_id;
         action_btn(
             "mds-ov-propose",
-            "提议变更计分",
+            "核对对局判定",
             palette.accent_soft,
             palette.accent,
             palette.bg_hover,
@@ -898,7 +920,11 @@ pub fn render_match_detail_stage(
                             palette.accent,
                             badge_fs,
                         ))
-                        .child(validity_badge)
+                        .when(
+                            detail.auto_recalculation.is_none()
+                                || decision.status != RatingStatus::Review,
+                            |el| el.child(validity_badge),
+                        )
                         .when_some(detail.season_id, |el, id| {
                             el.child(badge_pill_sized(
                                 crate::seasons::season_label(id),
@@ -907,11 +933,13 @@ pub fn render_match_detail_stage(
                                 badge_fs,
                             ))
                         })
+                        .when_some(work, |el, work| {
+                            el.child(rating_work_badge(work, palette, badge_fs))
+                        })
                         .when(pending_publication, |el| {
-                            el.child(badge_pill_sized(
-                                "历史变更待发布",
-                                palette.amber_soft,
-                                palette.amber,
+                            el.child(rating_work_badge(
+                                RatingWork::AwaitingPublication,
+                                palette,
                                 badge_fs,
                             ))
                         })
@@ -941,7 +969,7 @@ pub fn render_match_detail_stage(
                                 )),
                             decision.blue_roster,
                             decision.red_roster,
-                            decision.explanation()
+                            rating_explanation(decision)
                         )),
                 ),
         )
@@ -991,13 +1019,12 @@ pub fn render_match_detail_stage(
             v3,
             &delta_map,
             &honors_by_slot,
-            roster_players,
+            roster,
             icon_cache,
             catalog,
             is_admin,
             can_add_member,
             enrolling_puuids,
-            pending_puuids,
             palette,
             on_open_player.clone(),
             on_add_participant.clone(),
@@ -1046,13 +1073,12 @@ fn render_team_block(
     v3: bool,
     delta_map: &HashMap<i32, &ParticipantRatingDelta>,
     honors_by_slot: &HashMap<i32, Vec<MatchHonor>>,
-    roster_players: &[PlayerProfile],
+    roster: &RosterState,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
     is_admin: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
     palette: Palette,
     on_open_player: StrCb,
     on_add_participant: ParticipantAddCb,
@@ -1211,13 +1237,12 @@ fn render_team_block(
                 honors_by_slot
                     .get(&p.participant_id)
                     .map_or(&[], Vec::as_slice),
-                roster_players,
+                roster,
                 icon_cache,
                 catalog,
                 is_admin,
                 can_add_member,
                 enrolling_puuids,
-                pending_puuids,
                 palette,
                 on_open_player.clone(),
                 on_add_participant.clone(),
@@ -1259,20 +1284,19 @@ fn render_participant_row(
     v3: bool,
     delta: Option<&ParticipantRatingDelta>,
     honors: &[MatchHonor],
-    roster_players: &[PlayerProfile],
+    roster: &RosterState,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
     is_admin: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
     palette: Palette,
     on_open_player: StrCb,
     on_add_participant: ParticipantAddCb,
 ) -> Div {
     let champ_name = catalog.champion_name(p.champion_id);
     let quality = decision.contribution_quality;
-    let (roster_id, name) = resolved_identity(delta, roster_players);
+    let (roster_id, name) = resolved_identity(delta, &roster.players);
     let is_roster = delta.is_some_and(|d| d.is_roster_member);
     let is_guest = delta.is_some_and(|d| !d.is_roster_member);
     let account_label = match (p.game_name.trim(), p.tag_line.trim()) {
@@ -1348,11 +1372,12 @@ fn render_participant_row(
     let can_show_add = is_guest
         && can_add_member
         && !p.puuid.trim().is_empty()
-        && !roster_players
+        && !roster
+            .players
             .iter()
             .any(|rp| rp.accounts.iter().any(|a| a.puuid == p.puuid));
     let is_enrolling = enrolling_puuids.contains(p.puuid.as_str());
-    let is_pending = pending_puuids.contains(p.puuid.trim());
+    let work = roster.enrollment_status(p.puuid.trim());
     let target_plat = if !p.platform_id.trim().is_empty() {
         p.platform_id.trim().to_string()
     } else {
@@ -1364,22 +1389,8 @@ fn render_participant_row(
                 badge_pill_sized("加入中", palette.accent_soft, palette.accent, sub_fs)
                     .into_any_element(),
             )
-        } else if is_pending {
-            Some(
-                div()
-                    .id(add_el_id)
-                    .flex_shrink_0()
-                    .tooltip(|w, cx| {
-                        Tooltip::new("该账号已提交加入名单，等待管理员试算并发布").build(w, cx)
-                    })
-                    .child(badge_pill_sized(
-                        "待发布",
-                        palette.amber_soft,
-                        palette.amber,
-                        sub_fs,
-                    ))
-                    .into_any_element(),
-            )
+        } else if let Some(work) = work {
+            Some(rating_work_badge(work, palette, sub_fs).into_any_element())
         } else {
             let add_display_name = if player_label == "未知账号" && !p.puuid.trim().is_empty() {
                 let short: String = p.puuid.trim().chars().take(8).collect();

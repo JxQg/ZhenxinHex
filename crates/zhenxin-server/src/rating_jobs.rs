@@ -124,7 +124,10 @@ impl Job {
             return Ok(());
         }
         publication::store(db, &self.id, input, output, false)?;
-        if matches!(self.kind, "automatic" | "rollback" | "season") {
+        if matches!(
+            self.kind,
+            "automatic" | "rollback" | "season" | "recalculation"
+        ) {
             // 补录局未通过审核，不进重放，也不能丢掉登记命中、待审原因等正式信息。
             db.execute(
                 "INSERT INTO match_decisions
@@ -132,7 +135,8 @@ impl Job {
                         d.registered,d.overrides_json,0
                  FROM match_decisions d
                  JOIN rating_change_sets s ON s.change_key='history:'||d.platform_id||':'||d.game_id
-                 WHERE d.run_id=?2 AND d.rated=0 AND s.published_run IS NULL",
+                 WHERE d.run_id=?2 AND d.rated=0 AND s.published_run IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM match_decisions n WHERE n.run_id=?1 AND n.platform_id=d.platform_id AND n.game_id=d.game_id)",
                 params![self.id, current.id],
             )?;
             if !input.seasons.is_empty() {
@@ -275,6 +279,7 @@ pub async fn queue_with_seasons(
     let (job, queued) = db
         .run(move |c| {
             let enabled = check_season_protocol(c, season_protocol, rollback.as_deref())?;
+            crate::recalculation::require_idle(c)?;
             let job = if let Some(id) = rollback {
                 let job = rollback_job(c, id, &reason)?;
                 check_protocol(c, protocol, job.config.algorithm == RatingAlgorithm::V3)?;
@@ -366,6 +371,7 @@ pub fn publish_with_seasons(
     season_protocol: Option<u32>,
 ) -> Result<RatingRun> {
     check_season_protocol(db, season_protocol, Some(id))?;
+    crate::recalculation::require_idle(db)?;
     let rule = get(db, id)?.rule_version;
     check_protocol(
         db,
@@ -395,6 +401,19 @@ pub(crate) fn season_run(
 /// 上传与自动结算要么一起提交，要么可以原样重试。WAL 读连接在此期间仍可提供上一版榜单。
 pub fn automatic(db: &Connection) -> Result<()> {
     automatic_reason(db, "按开局顺序结算新战绩")
+}
+
+/// 输入版本在调用前已在同一写事务内复核。后台计算阶段不创建可被管理员发布的候选。
+pub(crate) fn publish_recalculation(
+    db: &Connection,
+    input: &Snapshot,
+    output: &ReplayOutput,
+    reason: &str,
+) -> Result<String> {
+    let job = Job::create(db, "recalculation", input.config.clone(), reason, None)?;
+    job.finish(db, input, output)?;
+    publication::activate(db, &job.id, reason)?;
+    Ok(job.id)
 }
 
 pub(crate) fn automatic_reason(db: &Connection, reason: &str) -> Result<()> {

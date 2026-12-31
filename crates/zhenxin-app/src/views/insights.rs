@@ -1,7 +1,8 @@
 //! 两个列表共用主舞台滚动、分页和详情。所有比例均为服务端给出的登录账号胜率。
 use super::{action_btn, card, match_detail::status_badge, percent_text, section_title};
+use crate::state::RatingWork;
 use crate::theme::{DensityMetrics, Palette};
-use crate::ui::{badge_pill_sized, format_duration, format_timestamp};
+use crate::ui::{badge_pill_sized, format_duration, format_timestamp, rating_work_badge};
 use crate::{NavTab, ZhenxinApp};
 use gpui::component::input::Input;
 use gpui::prelude::FluentBuilder as _;
@@ -9,9 +10,19 @@ use gpui::{
     div, px, Context, Div, FontWeight, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
 };
-use zhenxin_core::{CustomMatchQuery, MatchupStats, PlayerMatchup, RatingStatus};
+use zhenxin_core::{
+    AutoRecalculation, CustomMatchQuery, CustomMatchSummary, MatchupStats, PlayerMatchup,
+    RatingStatus,
+};
 
 const PEER_PAGE_SIZE: usize = 20;
+
+fn custom_match_work(
+    m: &CustomMatchSummary,
+    task: Option<&AutoRecalculation>,
+) -> Option<RatingWork> {
+    RatingWork::for_summary(m.recalculating, task)
+}
 
 fn stats_text(stats: &MatchupStats) -> String {
     format!(
@@ -509,8 +520,14 @@ impl ZhenxinApp {
                                     ))
                                 })
                                 .when(
-                                    !preseason && m.season_id != Some(crate::seasons::PRESEASON),
+                                    !preseason
+                                        && m.season_id != Some(crate::seasons::PRESEASON)
+                                        && (!m.recalculating || m.status != RatingStatus::Review),
                                     |el| el.child(status_badge(m.status, p, d.fs_xs)),
+                                )
+                                .when_some(
+                                    custom_match_work(m, self.roster.rating_task()),
+                                    |el, work| el.child(rating_work_badge(work, p, d.fs_xs)),
                                 )
                                 .child(format!(
                                     "{} · {} · {}",
@@ -550,5 +567,35 @@ impl ZhenxinApp {
                 Self::load_custom_matches,
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_queued_custom_matches_show_the_global_failure() {
+        let mut old: CustomMatchSummary = serde_json::from_value(serde_json::json!({
+            "platformId":"CN", "gameId":42, "gameCreationMs":0, "gameDuration":1000,
+            "gameMode":"ARAM", "status":"review", "blue":[], "red":[]
+        }))
+        .unwrap();
+        let failed = AutoRecalculation {
+            status: "failed".into(),
+            ..Default::default()
+        };
+        assert!(!old.recalculating);
+        assert_eq!(custom_match_work(&old, Some(&failed)), None);
+        old.recalculating = true;
+        assert_eq!(
+            custom_match_work(&old, None),
+            Some(RatingWork::Recalculating)
+        );
+        assert_eq!(
+            custom_match_work(&old, Some(&failed)),
+            Some(RatingWork::Failed)
+        );
+        assert_eq!(old.status, RatingStatus::Review);
     }
 }

@@ -8,7 +8,7 @@ use crate::community::{Community, TeamBoard};
 use crate::insights::Insights;
 use crate::state::{RoomMode, RoomViewState, RosterState, MAX_SCORE_NUDGE, SCORE_NUDGE_STEP};
 use crate::theme::{DensityMetrics, Palette};
-use crate::ui::{badge_pill_sized, confidence_badge};
+use crate::ui::{badge_pill_sized, confidence_badge, rating_work_badge};
 use crate::views::{
     action_btn, card, section_title, ActionCb, BoolUsizeCb, I32Cb, StrBoolCb, StrCb, StrI32Cb,
     StrI8Cb, UsizeCb,
@@ -394,7 +394,7 @@ pub fn render_room_view(
             &members,
             can_add_member,
             enrolling_puuids,
-            &roster.pending_puuids,
+            roster,
             palette,
             density,
             &cb,
@@ -705,7 +705,7 @@ fn render_pool_panel(
     members: &[ResolvedLobbyMember],
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
+    roster: &RosterState,
     palette: Palette,
     density: DensityMetrics,
     cb: &RoomCallbacks,
@@ -756,7 +756,7 @@ fn render_pool_panel(
                     m,
                     can_add_member,
                     enrolling_puuids,
-                    pending_puuids,
+                    roster,
                     palette,
                     density,
                     cb,
@@ -781,7 +781,7 @@ fn render_pool_row(
     m: &ResolvedLobbyMember,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
+    roster: &RosterState,
     palette: Palette,
     density: DensityMetrics,
     cb: &RoomCallbacks,
@@ -1001,13 +1001,8 @@ fn render_pool_row(
                                     palette.accent,
                                     badge_fs,
                                 ))
-                            } else if pending_puuids.contains(m.puuid.trim()) {
-                                el.child(badge_pill_sized(
-                                    "待发布",
-                                    palette.amber_soft,
-                                    palette.amber,
-                                    badge_fs,
-                                ))
+                            } else if let Some(work) = roster.enrollment_status(m.puuid.trim()) {
+                                el.child(rating_work_badge(work, palette, badge_fs))
                             } else {
                                 el.child(mini_btn(
                                     ("rm-add", idx),

@@ -325,6 +325,8 @@ fn season_audit_replays_the_approved_chain_and_detects_a_corrupt_opening() {
         .unwrap();
     conn.execute_batch(include_str!("../migrations/005_seasons.sql"))
         .unwrap();
+    conn.execute_batch(include_str!("../migrations/006_auto_recalculation.sql"))
+        .unwrap();
     publication::bootstrap(&conn).unwrap();
     let v3 = publication::rule_id(&conn, &ScoringConfig::v3()).unwrap();
     conn.execute("UPDATE rating_runs SET rule_version=?1", [v3])

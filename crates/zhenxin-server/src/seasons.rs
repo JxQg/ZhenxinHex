@@ -186,6 +186,7 @@ pub(crate) fn track_changes(db: &Connection, before: &str, after: &str, kind: &s
             let reason = match kind {
                 "season" if index + 1 < plan.len() => "赛季结算",
                 "season" => "调整赛季计划",
+                "recalculation" => "历史战绩或成员变更自动重算",
                 "automatic" if plan.len() > old.len() => "定时换季",
                 "automatic" if index + 1 < plan.len() => "迟到战报联动重算",
                 "automatic" => "自动结算",
@@ -292,6 +293,7 @@ pub(crate) fn wrong_assignments(db: &Connection, run: &str) -> Result<usize> {
 
 fn check_request(db: &Connection, req: &SeasonRequest) -> Result<Vec<Season>> {
     publication::check_reason(&req.reason)?;
+    crate::recalculation::require_idle(db)?;
     if req.season_protocol != SEASON_PROTOCOL || req.rating_protocol != RATING_PROTOCOL {
         return Err(ApiError::Bad("请使用支持赛季管理的客户端".into()));
     }

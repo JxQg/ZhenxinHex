@@ -3,9 +3,9 @@
 //! 提供实时自定义房间识别与 LOL 好友一键添加两个页签。
 
 use crate::community::{Community, RoomAction};
-use crate::state::{DockTab, FriendSnapshot, RoomViewState};
+use crate::state::{DockTab, FriendSnapshot, RoomViewState, RosterState};
 use crate::theme::{DensityMetrics, Palette};
-use crate::ui::badge_pill_sized;
+use crate::ui::{badge_pill_sized, rating_work_badge};
 use crate::views::{action_btn, ActionCb};
 use gpui::component::scroll::ScrollableElement as _;
 use gpui::prelude::FluentBuilder as _;
@@ -16,8 +16,8 @@ use gpui::{
 use std::collections::HashSet;
 use std::rc::Rc;
 use zhenxin_core::{
-    LobbyMemberQuery, PlayerProfile, ResolvedLobbyMember, RoomInfo, RoomOfferReply, RoomPhase,
-    RoomQueueEntry, RoomRest,
+    LobbyMemberQuery, ResolvedLobbyMember, RoomInfo, RoomOfferReply, RoomPhase, RoomQueueEntry,
+    RoomRest,
 };
 
 pub type DockTabCb = Rc<dyn Fn(DockTab, &mut Window, &mut App)>;
@@ -42,7 +42,7 @@ pub fn render_dock(
     active_tab: DockTab,
     room: &RoomViewState,
     insights: &crate::insights::Insights,
-    roster_players: &[PlayerProfile],
+    roster: &RosterState,
     friends: &[FriendSnapshot],
     friends_loading: bool,
     friends_error: Option<&str>,
@@ -50,7 +50,6 @@ pub fn render_dock(
     lcu_connected: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
     search_keyword: &str,
     palette: Palette,
     density: DensityMetrics,
@@ -139,7 +138,7 @@ pub fn render_dock(
             ))
             .child(directory(community, palette, density, &cb.on_room_action)),
         DockTab::Friends => render_friends_pane(
-            roster_players,
+            roster,
             friends,
             friends_loading,
             friends_error,
@@ -147,7 +146,6 @@ pub fn render_dock(
             lcu_connected,
             can_add_member,
             enrolling_puuids,
-            pending_puuids,
             search_keyword,
             palette,
             density,
@@ -736,7 +734,7 @@ const FRIENDS_INITIAL_LIMIT: usize = 60;
 
 #[allow(clippy::too_many_arguments)]
 fn render_friends_pane(
-    roster_players: &[PlayerProfile],
+    roster: &RosterState,
     friends: &[FriendSnapshot],
     friends_loading: bool,
     friends_error: Option<&str>,
@@ -744,7 +742,6 @@ fn render_friends_pane(
     lcu_connected: bool,
     can_add_member: bool,
     enrolling_puuids: &HashSet<String>,
-    pending_puuids: &HashSet<String>,
     search_keyword: &str,
     palette: Palette,
     density: DensityMetrics,
@@ -753,7 +750,8 @@ fn render_friends_pane(
     on_add_friend: DockFriendCb,
 ) -> Div {
     let kw = search_keyword.trim().to_lowercase();
-    let roster_puuids: HashSet<&str> = roster_players
+    let roster_puuids: HashSet<&str> = roster
+        .players
         .iter()
         .flat_map(|p| p.accounts.iter().map(|a| a.puuid.as_str()))
         .filter(|s| !s.is_empty())
@@ -862,7 +860,7 @@ fn render_friends_pane(
         filtered.into_iter().take(limit).enumerate().map(|(fi, f)| {
             let in_roster = roster_puuids.contains(f.puuid.as_str());
             let is_enrolling = enrolling_puuids.contains(f.puuid.as_str());
-            let is_pending = pending_puuids.contains(f.puuid.trim());
+            let work = roster.enrollment_status(f.puuid.trim());
             let status_color = match f.availability.as_str() {
                 "chat" => palette.green,
                 "dnd" => palette.amber,
@@ -911,9 +909,8 @@ fn render_friends_pane(
                 } else if is_enrolling {
                     badge_pill_sized("加入中...", palette.accent_soft, palette.accent, sub_fs)
                         .into_any_element()
-                } else if is_pending {
-                    badge_pill_sized("待发布", palette.amber_soft, palette.amber, sub_fs)
-                        .into_any_element()
+                } else if let Some(work) = work {
+                    rating_work_badge(work, palette, sub_fs).into_any_element()
                 } else if can_add_member && !f.puuid.trim().is_empty() {
                     action_btn(
                         ("dock-friend-add", fi),

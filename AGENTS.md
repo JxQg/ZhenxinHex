@@ -1,6 +1,6 @@
 # ZhenxinHex 代理开发规范
 
-本文件面向参与 ZhenxinHex 开发的编码代理。当前仓库版本为 **v0.7.0**，采用 Rust edition 2021 的 4-crate Workspace，业务接口统一为 `/api/v2`，健康检查为 `/api/health`，最低兼容客户端版本为 `0.3.0`。旧版业务路由返回 `426 CLIENT_UPGRADE_REQUIRED`。
+本文件面向参与 ZhenxinHex 开发的编码代理。当前仓库版本为 **v0.7.1**，采用 Rust edition 2021 的 4-crate Workspace，业务接口统一为 `/api/v2`，健康检查为 `/api/health`，最低兼容客户端版本为 `0.3.0`。旧版业务路由返回 `426 CLIENT_UPGRADE_REQUIRED`。
 
 [评分 V3（第五版）](docs/RATING_V3.md) 是可选的服务端规则，契约扩展见 `crates/zhenxin-core/src/v3.rs`。缺少算法标记的旧规则仍按 V2；新库及升级均不得自动启用 V3。涉及 V3 的试算、发布和回退要求管理端声明 `ratingProtocol: 3`。
 
@@ -24,7 +24,7 @@
 
 - **契约联动**：修改 REST DTO、枚举或路由时，同步核对 `crates/zhenxin-core/src/{model,v2,rooms}.rs`、`crates/zhenxin-server/src/routes.rs`、`crates/zhenxin-server/src/rooms/mod.rs` 和 `crates/zhenxin-app/src/api.rs`。
 - **端侧边界**：`zhenxin-app` 只采集、上传、展示和缓存数据。不要在客户端本地计算贡献分、奖章、能力值、排名、胜率或分组。连接客户端、切号和登记房间均不自动入册。
-- **评分与发布**：评分函数保持纯函数，不读系统时间、数据库或网络。日常顺序新局自动发布；补录、身份修正、资格与规则变更须走管理员试算、核对差异再发布。候选数据不得污染正式批次。唯一的历史自动重算例外是启用[赛季模式](docs/SEASONS.md)后首次同步、无冲突且合格的已结束正式季新局。
+- **评分与发布**：评分函数保持纯函数，不读系统时间、数据库或网络。[自动重算](docs/ARCHITECTURE.md#自动重算与单局判定)只消费限定变更，不得纳入手工草案。争议保留原报。单局身份纠正、规则和其他待审变更走管理员试算、核对差异再发布。新版单局判定须用管理员详情版本显式申请自动重算，旧端继续 stage。有积压时阻止手工历史试算、发布和手动赛季操作，不阻断定时换季。
 - **赛季**：仅已发布的 V3 可启用，管理写入另需 `seasonProtocol: 1`。服务端 `seasons.rs` 管理日程，`scoring/seasons.rs` 按推算结束时间归季，`publication/season_storage.rs` 校验继承与事件链。已发生的边界不可修改，历史视图不得替换当前分队数据。
 - **共享房间边界**：房间目录、方案、队列和会话只保存在服务端单进程内存中，不写入 SQLite。除签发会话接口外，房间请求除 Bearer Token 外还须携带 `X-Room-Session`。
 - **隐私与密钥红线**：禁止提交 `.env`、`data/`、`target/`、`*.sqlite3*`、图标缓存、真实玩家标识、生产快照或口令。`UPDATE_SIGNING_KEY` 只存 GitHub Actions Secret，不得写入仓库、命令行参数或日志。

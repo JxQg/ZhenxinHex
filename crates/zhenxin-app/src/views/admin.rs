@@ -3,9 +3,9 @@ use crate::admin_v2::{
     editable_rule, fields, has_reason, stable_guest_puuid, unique_slot, Action, Change, Focus,
     Game, Tab, RULE_LABELS,
 };
-use crate::state::{LookupState, RosterState};
+use crate::state::{LookupState, RatingWork, RosterState};
 use crate::theme::{DensityMetrics, Palette};
-use crate::ui::{badge_pill_sized, format_duration, format_timestamp};
+use crate::ui::{badge_pill_sized, format_duration, format_timestamp, rating_work_badge};
 use crate::views::match_detail::v3_settlement_text;
 use crate::views::{action_btn, card, section_title, ActionCb, StrBoolCb, StrCb, StrPairCb};
 use crate::ZhenxinApp;
@@ -71,6 +71,9 @@ pub(crate) fn render(
     if app.roster.from_offline_cache {
         bar = bar.child(ui.warn("离线名单快照，请联网刷新后核对身份"));
     }
+    if app.roster.awaiting_rating_publication() {
+        bar = bar.child(ui.muted("正在同步新的正式批次…"));
+    }
     if !s.submitting && s.confirm.is_none() {
         bar = bar
             .when(!s.loading, |row| {
@@ -79,6 +82,44 @@ pub(crate) fn render(
             .child(ui.btn("adm-auth", "重新校验密钥", Action::Verify));
     }
     root = root.child(bar);
+    if let Some(task) = app.roster.rating_task() {
+        let label = match task.status.as_str() {
+            "queued" => "已排队",
+            "running" => "正在重算",
+            "retrying" => "等待自动重试",
+            "failed" => "重算失败",
+            "idle" => "暂无任务",
+            _ => "状态未知",
+        };
+        root = root.child(
+            ui.panel(format!("自动重算 · {label}"))
+                .child(ui.muted(format!(
+                    "{} 项变更待处理 · 失败 {} 次",
+                    task.pending_count, task.failures
+                )))
+                .when_some(task.last_success_at, |el, at| {
+                    el.child(ui.muted(format!("上次发布：{}", format_timestamp(at))))
+                })
+                .when_some(task.error.as_ref(), |el, error| {
+                    el.child(ui.warn(error.clone()))
+                })
+                .when(
+                    task.status == "failed"
+                        && !task.task_id.is_empty()
+                        && app.server.connected
+                        && !s.loading
+                        && !s.submitting
+                        && s.confirm.is_none(),
+                    |el| {
+                        el.child(ui.row().child(ui.primary(
+                            "adm-retry-rating",
+                            "重试自动重算",
+                            Action::RetryRating(task.task_id.clone()),
+                        )))
+                    },
+                ),
+        );
+    }
     if let Some((ok, msg)) = &app.admin_feedback {
         root = root.child(
             card(p, d)
@@ -160,10 +201,12 @@ fn run_status(r: &RatingRun) -> &str {
 fn conflict_confirmation(
     detail: &MatchDetailResponse,
     decision: Option<bool>,
+    automatic: bool,
 ) -> Option<&'static str> {
-    has_reason(detail, "INGEST_CONFLICT").then_some(match decision {
-        Some(_) => "有未结的补传冲突。本次提交不会结束冲突审核；只有发布包含这次明确确认或排除的批次后才结束审核。原战报保留，不会被补传覆盖。",
-        None => "有未结的补传冲突。恢复自动判定不会结束冲突审核，即使发布也是如此。原战报保留，不会被补传覆盖。",
+    has_reason(detail, "INGEST_CONFLICT").then_some(match (decision, automatic) {
+        (Some(_), true) => "有未结的补传冲突。包含这次判定的批次自动发布后才会结束审核，原战报保留，不会被补传覆盖。",
+        (Some(_), false) => "有未结的补传冲突。本次提交不会结束冲突审核；只有发布包含这次明确确认或排除的批次后才结束审核。原战报保留，不会被补传覆盖。",
+        (None, _) => "有未结的补传冲突。恢复自动判定不会结束冲突审核，即使发布也是如此。原战报保留，不会被补传覆盖。",
     })
 }
 
@@ -326,6 +369,13 @@ impl Workbench<'_> {
     }
     fn confirmation(&self, change: &Change) -> Div {
         let mut panel = self.panel("核对操作").child(change.label());
+        let automatic = matches!(change, Change::Decision(..))
+            && self
+                .app
+                .admin_v2
+                .detail
+                .as_deref()
+                .is_some_and(|detail| self.app.automatic_review(detail));
         if let Change::Start(Some(cfg)) | Change::StartV3(cfg) = change {
             panel = panel.child(self.muted(rule_text(cfg)));
         }
@@ -365,6 +415,9 @@ impl Workbench<'_> {
                 }
             }
             panel = panel.child(self.warn("确认后将切换正式榜，所有客户端都会同步。"));
+        } else if automatic {
+            panel = panel
+                .child(self.muted("提交后由服务端自动重算并发布。发布前，正式榜仍使用当前评分。"));
         } else if change.requires_reason() && !matches!(change, Change::Season(_)) {
             panel = panel.child(
                 self.muted("仅提交候选，不会切换正式榜。请在历史试算中核对差异并单独发布。"),
@@ -373,7 +426,7 @@ impl Workbench<'_> {
         if let Some(detail) = &self.app.admin_v2.detail {
             match change {
                 Change::Decision(_, decision) => {
-                    if let Some(notice) = conflict_confirmation(detail, *decision) {
+                    if let Some(notice) = conflict_confirmation(detail, *decision, automatic) {
                         panel = panel.child(div().text_color(self.p.amber).child(notice));
                     }
                 }
@@ -397,6 +450,9 @@ impl Workbench<'_> {
                 _ => {}
             }
         }
+        if matches!(change, Change::Delete(..) | Change::Unbind(..)) {
+            panel = panel.child(self.muted("仅提交待发布变更，请试算、核对差异后手动发布。"));
+        }
         if change.requires_reason() {
             panel = panel.child(Input::new(&self.app.admin_v2.reason).h(px(self.d.input_h)));
         }
@@ -407,6 +463,7 @@ impl Workbench<'_> {
             Change::Season(change) => Self::season_confirmation_label(change),
             Change::Delete(..) => "确认删除",
             Change::Unbind(..) => "确认解绑",
+            Change::Decision(..) if automatic => "提交自动重算",
             _ => "提交候选",
         };
         panel.child(
@@ -694,7 +751,7 @@ impl Workbench<'_> {
     fn reviews(&self) -> Div {
         let s = &self.app.admin_v2;
         self.panel("待审内战")
-            .child(self.muted("列表包含资格待审、历史变更待发布及补传冲突。审核提交后可能仍在列表中，请打开对局核实。"))
+            .child(self.muted("列表包含资格待审、历史变更待发布及补传冲突。已提交的对局可能暂留此列表，请打开对局查看状态。"))
             .child(
                 self.row()
                     .child(cfg_field("大区", &s.platform, 98., self.p, self.d))
@@ -727,6 +784,8 @@ impl Workbench<'_> {
     fn detail(&self, d: &MatchDetailResponse) -> Div {
         let m = &d.match_data;
         let key = Game(m.platform_id.clone(), m.game_id);
+        let automatic = self.app.automatic_review(d);
+        let conflict = has_reason(d, "INGEST_CONFLICT");
         let choices = [
             (Some(true), "确认内战"),
             (Some(false), "排除计分"),
@@ -736,6 +795,7 @@ impl Workbench<'_> {
             .into_iter()
             .enumerate()
             .filter(|(_, (v, _))| d.season_id != Some(0) || *v != Some(true))
+            .filter(|(_, (v, _))| !automatic || !conflict || v.is_some())
             .map(|(i, (v, label))| {
                 self.btn(
                     ("adm-decision", i),
@@ -751,7 +811,12 @@ impl Workbench<'_> {
             None => "当前判定：自动",
         };
         let pending = has_reason(d, "PENDING_HISTORY");
-        let conflict = has_reason(d, "INGEST_CONFLICT");
+        let work = RatingWork::for_match(
+            d.auto_recalculation.as_ref(),
+            self.app.roster.rating_task(),
+            pending,
+        );
+        let automatic_work = matches!(work, Some(RatingWork::Recalculating | RatingWork::Failed));
         let can_edit = self.app.admin_v2.detail_fresh
             && !self.app.admin_v2.loading
             && self
@@ -772,7 +837,8 @@ impl Workbench<'_> {
             )
             .child(
                 self.row()
-                    .child(self.badge(status))
+                    .when(!automatic_work || d.decision.status != RatingStatus::Review, |row| row.child(self.badge(status)))
+                    .when(automatic_work, |row| row.children(work.map(|work| self.warn(work.label()))))
                     .when(pending, |row| row.child(self.warn("历史变更待发布")))
                     .when(conflict, |row| row.child(self.warn("补传冲突待审核 · 原战报保留")))
                     .child(self.muted(stored_override))
@@ -782,15 +848,19 @@ impl Workbench<'_> {
                     )))
             )
             .child(self.muted(format!("快照批次：{}", d.run_id)))
-            .child(self.muted(d.decision.explanation()))
+            .child(self.muted(super::match_detail::rating_explanation(&d.decision)))
             .when(conflict, |panel| {
-                panel.child(self.muted("请明确确认内战或排除计分，并发布包含该判定的批次，才会结束本次补传冲突审核。恢复自动判定或纠正身份都不会结束审核；补传不会覆盖原战报。"))
+                panel.child(self.muted(if automatic {
+                    "请明确确认内战或排除计分。包含该判定的批次自动发布后才会结束冲突审核，原战报不会被覆盖。"
+                } else {
+                    "请明确确认内战或排除计分，并发布包含该判定的批次，才会结束本次补传冲突审核。恢复自动判定或纠正身份都不会结束审核；补传不会覆盖原战报。"
+                }))
             })
             .when(pending, |panel| {
                 panel.child(self.muted("再次提交相同判定项或同一槽位的身份，会替换该项尚未发布的选择。"))
             })
             .child(self.muted(hint))
-            .when(can_edit, |panel| panel.child(self.row().children(buttons)))
+            .when(can_edit && !automatic_work, |panel| panel.child(self.row().children(buttons)))
             .when(!self.app.admin_v2.loading && !can_edit, |panel| {
                 panel.child(self.warn("请先刷新对局、核实待发布状态，再继续操作。"))
             });
@@ -969,9 +1039,13 @@ impl Workbench<'_> {
             edit_name: &app.admin_edit_name,
             edit_note: &app.admin_edit_note,
         };
-        let mut body = div().flex().flex_col().gap_2().child(
-            self.muted("名单或绑定影响历史计分时，请创建试算并核对身份变更，发布后同步正式榜。"),
-        );
+        let mut body = div().flex().flex_col().gap_2().child(self.muted(
+            if app.roster.supports_auto_recalculation() {
+                "新增玩家和绑定账号会自动重算。删除、解绑和身份修正仍需试算并手动发布。"
+            } else {
+                "名单或绑定影响历史计分时，请创建试算并核对身份变更，发布后同步正式榜。"
+            },
+        ));
         if let Some(guest) = &app.admin_v2.expected_guest {
             body = body.child(
                 self.row()
@@ -1023,7 +1097,13 @@ fn render_players_card(
 ) -> Div {
     let on_lookup = cb.on_lookup_riot.clone();
     let badge_fs = (density.fs_xs - 0.5).max(10.0);
-    let can_commit_lookup = !lookup.loading && lookup.result.is_some() && lookup_query_matches;
+    let lookup_work = lookup
+        .result
+        .as_ref()
+        .filter(|_| lookup_query_matches)
+        .and_then(|account| roster.enrollment_status(account.puuid.trim()));
+    let can_commit_lookup =
+        !lookup.loading && lookup.result.is_some() && lookup_query_matches && lookup_work.is_none();
     let kw = search_keyword.trim().to_lowercase();
     let players: Vec<&PlayerProfile> = roster
         .players
@@ -1122,6 +1202,9 @@ fn render_players_card(
                     snap.puuid
                 )),
         );
+    }
+    if let Some(work) = lookup_work {
+        box_div = box_div.child(rating_work_badge(work, palette, badge_fs));
     }
     if let Some(err) = &lookup.error {
         box_div = box_div.child(
@@ -1482,16 +1565,18 @@ mod tests {
     fn conflict_notice_requires_explicit_decision_and_publication() {
         let mut detail = MatchDetailResponse::default();
         detail.decision.reason_codes.push("PENDING_HISTORY".into());
-        assert!(conflict_confirmation(&detail, Some(true)).is_none());
+        assert!(conflict_confirmation(&detail, Some(true), false).is_none());
 
         detail.decision.reason_codes.push("INGEST_CONFLICT".into());
         for decision in [true, false] {
-            let notice = conflict_confirmation(&detail, Some(decision)).unwrap();
+            let notice = conflict_confirmation(&detail, Some(decision), false).unwrap();
             assert!(notice.contains("本次提交不会结束"));
             assert!(notice.contains("只有发布"));
             assert!(notice.contains("原战报保留"));
         }
-        let automatic = conflict_confirmation(&detail, None).unwrap();
+        let notice = conflict_confirmation(&detail, Some(true), true).unwrap();
+        assert!(notice.contains("自动发布后才会结束审核"));
+        let automatic = conflict_confirmation(&detail, None, false).unwrap();
         assert!(automatic.contains("不会结束冲突审核，即使发布也是如此"));
         assert!(automatic.contains("原战报保留"));
     }
