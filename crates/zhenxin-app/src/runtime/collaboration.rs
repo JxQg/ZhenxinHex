@@ -125,6 +125,7 @@ impl WorkerState {
         if let Some(p) = self.online_publication.as_ref() {
             input.run_id.clone_from(&p.run_id);
             input.roster_revision = p.roster_revision;
+            input.season_id = p.season_id;
             if state.settlement.as_ref().is_some_and(|(run, rev)| {
                 (run == &p.run_id && *rev == p.roster_revision) || p.roster_revision > *rev
             }) {
@@ -133,6 +134,7 @@ impl WorkerState {
             }
         } else {
             input.run_id.clear();
+            input.season_id = None;
         }
         let game = PostgameInput {
             puuid: me.puuid.clone(),

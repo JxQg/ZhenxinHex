@@ -30,7 +30,7 @@ impl<T> Load<T> {
         self.error = None;
     }
 
-    fn start(&mut self) -> u64 {
+    pub fn start(&mut self) -> u64 {
         self.clear();
         self.loading = true;
         self.req_id
@@ -51,7 +51,10 @@ impl<T> Load<T> {
 
 #[derive(Default)]
 pub struct Insights {
+    /// 默认查询始终独立供实时房间、侧栏和浮窗使用。
     pub matchups: Load<MatchupsResponse>,
+    pub matchup_season_id: Option<i64>,
+    pub historical_matchups: Load<MatchupsResponse>,
     pub matchup_page: usize,
     pub history: Load<CustomMatchesResponse>,
     pub query: CustomMatchQuery,
@@ -59,6 +62,14 @@ pub struct Insights {
 }
 
 impl Insights {
+    pub fn visible_matchups(&self) -> &Load<MatchupsResponse> {
+        if self.matchup_season_id.is_some() {
+            &self.historical_matchups
+        } else {
+            &self.matchups
+        }
+    }
+
     // 新查询（包括切回标签或发布刷新）重新锚定相对时间，同轮翻页不移动时间窗。
     fn restart_history(&mut self, now_ms: i64) {
         self.query.since_ms = self.days.map(|n| now_ms - n * 86_400_000);
@@ -75,7 +86,12 @@ impl Insights {
             return (&member.name, None);
         };
         let current = self.matchups.data.as_ref().is_some_and(|data| {
-            roster.matches_publication(&data.run_id, &data.rule_version, data.roster_revision)
+            data.season_id == roster.season_id
+                && roster.matches_publication(
+                    &data.run_id,
+                    &data.rule_version,
+                    data.roster_revision,
+                )
         });
         if let Some(player) = roster
             .players
@@ -137,19 +153,46 @@ impl Insights {
 
 impl ZhenxinApp {
     pub fn load_matchups(&mut self) {
+        self.request_matchups(None);
+        if let Some(id) = self.insights.matchup_season_id {
+            self.request_matchups(Some(id));
+        } else {
+            self.insights.historical_matchups.clear();
+        }
         self.insights.matchup_page = 1;
+    }
+
+    pub fn set_matchup_season(&mut self, season_id: Option<i64>) {
+        self.insights.matchup_season_id = season_id;
+        self.insights.matchup_page = 1;
+        self.insights.historical_matchups.clear();
+        if season_id.is_some() || self.insights.matchups.data.is_none() {
+            self.request_matchups(season_id);
+        }
+    }
+
+    fn request_matchups(&mut self, season_id: Option<i64>) {
+        let load = if season_id.is_some() {
+            &mut self.insights.historical_matchups
+        } else {
+            &mut self.insights.matchups
+        };
         let Some(me) = self.lcu.logged_in() else {
-            self.insights.matchups.clear();
+            load.clear();
             return;
         };
-        if !self.server.connected || self.roster.publication().is_none() {
-            self.insights.matchups.clear();
+        if !self.server.connected
+            || self.roster.publication().is_none()
+            || season_id.or(self.roster.season_id) == Some(0)
+        {
+            load.clear();
             return;
         }
         self.runtime.send(AppCommand::LoadMatchups {
             config_gen: self.config_gen,
-            req_id: self.insights.matchups.start(),
+            req_id: load.start(),
             puuid: me.puuid.clone(),
+            season_id,
         });
     }
 
@@ -161,6 +204,9 @@ impl ZhenxinApp {
 
     pub fn load_custom_matches(&mut self, page: usize) {
         self.insights.query.page = page.max(1);
+        if self.insights.query.season_id.or(self.roster.season_id) == Some(0) {
+            self.insights.query.status = None;
+        }
         if !self.server.connected || self.roster.publication().is_none() {
             self.insights.history.clear();
             return;
@@ -190,6 +236,7 @@ mod tests {
     fn rooms_distinguish_account_keys_from_member_keys() {
         let mut insights = Insights::default();
         insights.matchups.finish(Ok(MatchupsResponse {
+            season_id: None,
             run_id: "run".into(),
             rule_version: "rule".into(),
             roster_revision: 1,
@@ -226,6 +273,7 @@ mod tests {
             ..Default::default()
         };
         insights.matchups.finish(Ok(MatchupsResponse {
+            season_id: None,
             run_id: "new".into(),
             rule_version: "v2".into(),
             roster_revision: 2,
@@ -310,5 +358,55 @@ mod tests {
         assert!(load.data.is_none());
         load.clear();
         assert!(!load.accepts(third));
+    }
+
+    #[test]
+    fn historical_matchups_are_never_used_for_room_peers() {
+        let mut insights = Insights {
+            matchup_season_id: Some(1),
+            ..Default::default()
+        };
+        let current = MatchupsResponse {
+            season_id: Some(2),
+            run_id: "published".into(),
+            rule_version: "v3".into(),
+            roster_revision: 4,
+            players: vec![PlayerMatchup {
+                player_id: None,
+                guest_puuid: Some("guest".into()),
+                display_name: "本季".into(),
+                ally: Default::default(),
+                enemy: Default::default(),
+            }],
+        };
+        let mut historical = current.clone();
+        historical.season_id = Some(1);
+        historical.players[0].display_name = "旧季".into();
+        insights.matchups.finish(Ok(current));
+        insights.historical_matchups.finish(Ok(historical));
+        let mut roster = RosterState {
+            season_id: Some(2),
+            run_id: "published".into(),
+            rule_version: "v3".into(),
+            roster_revision: 4,
+            ..Default::default()
+        };
+        let member = BalanceMember {
+            name: "访客".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            insights.visible_matchups().data.as_ref().unwrap().players[0].display_name,
+            "旧季"
+        );
+        assert_eq!(
+            insights.board_identity(&roster, Some("guest"), &member).0,
+            "本季"
+        );
+        roster.season_id = Some(3);
+        assert!(insights
+            .board_identity(&roster, Some("guest"), &member)
+            .1
+            .is_none());
     }
 }

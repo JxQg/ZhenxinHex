@@ -15,6 +15,7 @@ pub mod rating_jobs;
 mod rooms;
 pub mod routes;
 pub mod scoring;
+pub mod seasons;
 pub mod service;
 mod stats;
 

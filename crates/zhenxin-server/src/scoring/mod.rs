@@ -6,16 +6,19 @@ mod contribution;
 mod eligibility;
 mod history;
 mod performance_v3;
+mod seasons;
 mod skill;
 mod skill_v3;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use zhenxin_core::{
     IngestParticipant, MatchDecision, MatchIngestPayload, ParticipantRatingDelta, PlayerRating,
     RatingAlgorithm, RatingStatus, ScoringConfig,
 };
 
 pub use balance::balance;
+pub(crate) use seasons::can_inherit;
+pub use seasons::{opening_score, preseason_game, replay_seasons};
 pub use skill::initial;
 
 #[derive(Clone, Debug)]
@@ -32,6 +35,8 @@ pub struct ReplayOutput {
     pub games: Vec<GameResult>,
     /// Includes guests. Only established roster players have a public rank.
     pub ratings: HashMap<String, PlayerRating>,
+    /// 正式赛季快照，包括当前赛季，不含预赛季。
+    pub seasons: BTreeMap<i64, HashMap<String, PlayerRating>>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,27 +75,74 @@ pub fn replay(
     config: &ScoringConfig,
 ) -> ReplayOutput {
     let roster: HashSet<_> = player_ids.iter().map(String::as_str).collect();
-    let mut output = ReplayOutput {
-        games: Vec::with_capacity(games.len()),
-        ratings: player_ids
-            .iter()
-            .map(|id| (id.clone(), initial(config)))
-            .collect(),
-    };
+    let ratings = player_ids
+        .iter()
+        .map(|id| (id.clone(), initial(config)))
+        .collect();
+    replay_ordered(
+        ordered_games(games).into_iter(),
+        accounts,
+        &roster,
+        config,
+        ratings,
+    )
+}
+
+fn ordered_games(games: &[GameInput]) -> Vec<&GameInput> {
     let mut ordered: Vec<_> = games.iter().collect();
     ordered.sort_by_key(|input| {
         let g = &input.game;
         (g.game_creation_ms, g.game_id, &g.platform_id)
     });
+    ordered
+}
+
+fn score_game<'a>(
+    input: &'a GameInput,
+    accounts: &HashMap<String, String>,
+    roster: &HashSet<&str>,
+    config: &ScoringConfig,
+) -> (Vec<Seat<'a>>, MatchDecision) {
+    let mut seats = eligibility::resolve(input, accounts, roster);
+    let decision = eligibility::decide(input, &seats, config);
+    match config.algorithm {
+        RatingAlgorithm::V2 => contribution::score(&mut seats, decision.contribution_quality),
+        RatingAlgorithm::V3 => performance_v3::score(&input.game, &mut seats, &decision),
+    }
+    (seats, decision)
+}
+
+fn game_result(
+    game: &MatchIngestPayload,
+    seats: Vec<Seat<'_>>,
+    decision: MatchDecision,
+) -> GameResult {
+    let mut deltas: Vec<_> = seats.into_iter().map(|s| s.delta).collect();
+    deltas.sort_by_key(|d| d.participant_id);
+    GameResult {
+        platform_id: game.platform_id.clone(),
+        game_id: game.game_id,
+        decision,
+        deltas,
+    }
+}
+
+fn replay_ordered<'a>(
+    games: impl ExactSizeIterator<Item = &'a GameInput>,
+    accounts: &HashMap<String, String>,
+    roster: &HashSet<&str>,
+    config: &ScoringConfig,
+    ratings: HashMap<String, PlayerRating>,
+) -> ReplayOutput {
+    let mut output = ReplayOutput {
+        games: Vec::with_capacity(games.len()),
+        ratings,
+        ..Default::default()
+    };
     let mut history = history::History::default();
-    for input in ordered {
+    for input in games {
         let game = &input.game;
-        let mut seats = eligibility::resolve(input, accounts, &roster);
-        let mut decision = eligibility::decide(input, &seats, config);
-        match config.algorithm {
-            RatingAlgorithm::V2 => contribution::score(&mut seats, decision.contribution_quality),
-            RatingAlgorithm::V3 => performance_v3::score(game, &mut seats, &decision),
-        }
+        let (mut seats, mut decision) = score_game(input, accounts, roster, config);
         match decision.status {
             RatingStatus::Rated => {
                 let lineup = history::lineup(&seats);
@@ -108,16 +160,9 @@ pub fn replay(
             RatingStatus::Review => history.suggest(game, &seats, &mut decision),
             RatingStatus::Archived => {}
         }
-        let mut deltas: Vec<_> = seats.into_iter().map(|s| s.delta).collect();
-        deltas.sort_by_key(|d| d.participant_id);
-        output.games.push(GameResult {
-            platform_id: game.platform_id.clone(),
-            game_id: game.game_id,
-            decision,
-            deltas,
-        });
+        output.games.push(game_result(game, seats, decision));
     }
-    skill::finalize(&mut output, &roster);
+    skill::finalize(&mut output, roster);
     output
 }
 

@@ -1,6 +1,6 @@
 # ZhenxinHex 架构与算法说明
 
-> 适用版本：v0.6.0。算法和参数见[评分 V2](RATING_V2.md) 和 [V3 第五版](RATING_V3.md)，迁移与回退见[部署指南](DEPLOYMENT.md)。
+> 适用版本：v0.7.0。算法和参数见[评分 V2](RATING_V2.md)、[V3 第五版](RATING_V3.md) 和[赛季模式](SEASONS.md)，迁移与回退见[部署指南](DEPLOYMENT.md)。
 
 ## 1. 整体架构
 
@@ -67,6 +67,9 @@ V3 复用各批次的规则和结果表。`config_json.algorithm` 缺失按 V2�
 | 调用方 | 方法与相对路径 | 数据流 |
 | --- | --- | --- |
 | 成员 | `GET /auth/whoami`、`GET /roster`、`POST /roster/players` | 角色、正式排名、定级和主动录入 |
+| 成员 | `GET /seasons`、`GET /seasons/{id}/standings` | 当前发布的赛季摘要和正式季榜单。个人战绩、总战绩、敌友统计可用查询参数 `seasonId` 指定赛季 |
+| 管理员 | `POST /admin/seasons/preview`、`GET /admin/seasons/{id}/projection` | 试算 S1 日程、读取换季分数预览 |
+| 管理员 | `PATCH /admin/seasons/{id}/schedule`、`POST /admin/seasons/{id}/end` | 设置或取消未来截止时间、立即结束并连续开季 |
 | 成员 | `POST /client-accounts/seen` | 请求体为当前登录账号的 `puuid`，重复上报幂等，成功返回 `204` |
 | 成员 | `POST /matchups` | 以请求体中的 `puuid` 为视角，返回正式批次的同队与对阵统计；V1 只读快照返回 `400 LEGACY_SNAPSHOT_UNSUPPORTED`，客户端保留错误码并提示先发布 V2 |
 | 成员 | `GET /matches/custom` | 全服自定义对局分页、阵容、赛果与计分状态 |
@@ -100,6 +103,10 @@ V3 复用各批次的规则和结果表。`config_json.algorithm` 缺失按 V2�
 身份解析顺序为：单局纠正、长期绑定、稳定访客。十个账号和十名实际参赛者分别去重。自定义海克斯 5v5 先过硬条件，再查双方各 3 人、有效十人登记或人工确认。登记取服务端时间，按开局时刻校验 30 min 有效期；账号集合匹配可换边，不可换人。相似阵容只作提示，不改变资格。访客跨局更新但不公开排名，入册后重放归并。
 
 ## 4. 评分、重放与发布事务
+
+[迁移 005](../crates/zhenxin-server/migrations/005_seasons.sql) 为各评分批次分别保存 `rating_run_seasons`、`match_season_assignments`、`season_rating_snapshots`。`seasons` 视图只指向已发布批次，未启用时为空。V3 除最短时长外的参数固定，最短时长逐季保存。`rating_snapshots` 仍是当前季投影；历史统计、趋势、阵容和计分事件按批次与赛季同时限定。调度器使用写事务在到期时推进日程，启动及战报入库前也检查一次。
+
+启用赛季后先按推算结束时间 `[startMs, endMs)` 归季，再在每一季内按原开局顺序重放。首次收到且合格无冲突的旧季新局例外地自动重算，不纳入人工草案。切换时按季核对事件链、初始分、定级、统计和当前投影，整个批次一次发布，已发生的时间边界不能随回退改变。
 
 评分引擎是服务端纯函数，I/O、调度、时间和事务在外层处理。按 `(game_creation_ms, game_id, platform_id)` 升序全量重放。每局冻结赛前状态，计算统一胜率及权重，再算队内贡献与相对预期、团队胜负残差，最后同步更新十人。禁止用赛后数据推算本局权重。
 

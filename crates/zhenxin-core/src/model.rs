@@ -123,6 +123,15 @@ pub struct PlayerAccount {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PlayerRating {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season_start_score: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_final_score: Option<i32>,
+    /// 上季参赛但未定级时仍有最终分，只有实际继承才提供来源赛季。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherited_from_season: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season_net_delta: Option<i32>,
     pub mu: f64,
     pub sigma: f64,
     pub display_score: i32,
@@ -297,6 +306,10 @@ pub struct IngestResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RosterResponse {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seasons: Vec<crate::SeasonSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<i64>,
     pub run_id: String,
     pub rule_version: String,
     pub roster_revision: i64,
@@ -384,6 +397,8 @@ pub struct StatsSample {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerMatchSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<i64>,
     pub rating_status: RatingStatus,
     pub contribution_score: Option<f64>,
     #[serde(default)]
@@ -417,6 +432,8 @@ pub struct ChampionCount {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerRecordResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<i64>,
     pub run_id: String,
     pub rule_version: String,
     pub roster_revision: i64,
@@ -450,6 +467,10 @@ pub struct ParticipantRatingDelta {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchDetailResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_end_ms: Option<i64>,
     pub run_id: String,
     pub rule_version: String,
     pub roster_revision: i64,

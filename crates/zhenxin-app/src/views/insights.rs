@@ -107,8 +107,14 @@ fn pager(
 
 impl ZhenxinApp {
     pub(crate) fn render_matchups(&self, p: Palette, d: DensityMetrics, cx: &Context<Self>) -> Div {
-        let mut root = div().w_full().flex().flex_col().gap(px(d.gap));
-        let data = &self.insights.matchups;
+        let mut root = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(d.gap))
+            .children(self.season_picker(super::seasons::SeasonPage::Matchups, p, d, cx));
+        let data = self.insights.visible_matchups();
+        let preseason = super::seasons::is_preseason(&self.roster, self.insights.matchup_season_id);
         let account = self.lcu.logged_in();
         let app = cx.entity();
         let header = card(p, d)
@@ -121,23 +127,25 @@ impl ZhenxinApp {
                     .items_center()
                     .justify_between()
                     .child(section_title("敌友胜率", p, d))
-                    .child(action_btn(
-                        "refresh-peers",
-                        "刷新",
-                        p.bg_elevated,
-                        p.text_primary,
-                        p.bg_hover,
-                        p.border,
-                        d,
-                        move |_, cx| {
-                            app.update(cx, |this, cx| {
-                                this.load_matchups();
-                                cx.notify();
-                            });
-                        },
-                    )),
+                    .when(!preseason, |el| {
+                        el.child(action_btn(
+                            "refresh-peers",
+                            "刷新",
+                            p.bg_elevated,
+                            p.text_primary,
+                            p.bg_hover,
+                            p.border,
+                            d,
+                            move |_, cx| {
+                                app.update(cx, |this, cx| {
+                                    this.load_matchups();
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                    }),
             )
-            .when_some(account, |el, me| {
+            .when_some(account.filter(|_| !preseason), |el, me| {
                 el.child(
                     div()
                         .text_size(px(d.fs_sm))
@@ -149,6 +157,9 @@ impl ZhenxinApp {
                 )
             });
         root = root.child(header);
+        if preseason {
+            return root.child(message("预赛季没有正式计分，不提供敌友胜率。", p, d));
+        }
         if account.is_none() {
             return root.child(message(
                 "请先登录 LOL 客户端，查看与其他玩家的交手记录。",
@@ -252,6 +263,7 @@ impl ZhenxinApp {
                                     cx.listener(move |this, _, _, cx| {
                                         this.active_tab = NavTab::Record;
                                         this.user_picked_player = true;
+                                        this.set_record_season(this.insights.matchup_season_id);
                                         this.request_player_record(id.clone(), None, 1, false);
                                         cx.notify();
                                     }),
@@ -279,47 +291,50 @@ impl ZhenxinApp {
     ) -> Div {
         let search = cx.entity();
         let reset = cx.entity();
+        let preseason = super::seasons::is_preseason(&self.roster, self.insights.query.season_id);
         let filters = div()
             .flex()
             .flex_wrap()
             .gap_2()
             .items_center()
             .text_size(px(d.fs_xs))
-            .children(
-                [
-                    (None, "全部"),
-                    (Some(RatingStatus::Rated), "已计分"),
-                    (Some(RatingStatus::Review), "待审核"),
-                    (Some(RatingStatus::Archived), "未计分"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (status, label))| {
-                    let selected = self.insights.query.status == status;
-                    let app = cx.entity();
-                    action_btn(
-                        ("filter-status", i),
-                        label,
-                        if selected { p.accent } else { p.bg_card },
-                        if selected {
-                            p.accent_fg
-                        } else {
-                            p.text_secondary
-                        },
-                        if selected { p.accent_hover } else { p.bg_hover },
-                        p.border,
-                        d,
-                        move |_, cx| {
-                            app.update(cx, |this, cx| {
-                                this.insights.query.status = status;
-                                this.search_custom_matches(cx);
-                                cx.notify();
-                            });
-                        },
-                    )
-                }),
-            )
-            .child(div().w(px(1.)).h(px(16.)).bg(p.border))
+            .when(!preseason, |el| {
+                el.children(
+                    [
+                        (None, "全部"),
+                        (Some(RatingStatus::Rated), "已计分"),
+                        (Some(RatingStatus::Review), "待审核"),
+                        (Some(RatingStatus::Archived), "未计分"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (status, label))| {
+                        let selected = self.insights.query.status == status;
+                        let app = cx.entity();
+                        action_btn(
+                            ("filter-status", i),
+                            label,
+                            if selected { p.accent } else { p.bg_card },
+                            if selected {
+                                p.accent_fg
+                            } else {
+                                p.text_secondary
+                            },
+                            if selected { p.accent_hover } else { p.bg_hover },
+                            p.border,
+                            d,
+                            move |_, cx| {
+                                app.update(cx, |this, cx| {
+                                    this.insights.query.status = status;
+                                    this.search_custom_matches(cx);
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    }),
+                )
+                .child(div().w(px(1.)).h(px(16.)).bg(p.border))
+            })
             .children(
                 [
                     (None, "不限时间"),
@@ -408,7 +423,10 @@ impl ZhenxinApp {
                                 this.custom_search
                                     .update(cx, |input, cx| input.set_value("", w, cx));
                                 this.insights.days = None;
-                                this.insights.query = CustomMatchQuery::default();
+                                this.insights.query = CustomMatchQuery {
+                                    season_id: this.insights.query.season_id,
+                                    ..Default::default()
+                                };
                                 this.refresh_custom_matches(1);
                                 cx.notify();
                             });
@@ -421,6 +439,7 @@ impl ZhenxinApp {
             .flex()
             .flex_col()
             .gap(px(d.gap))
+            .children(self.season_picker(super::seasons::SeasonPage::CustomMatches, p, d, cx))
             .child(header);
         if !self.server.connected || self.roster.publication().is_none() {
             return root.child(message("请先连接服务端并刷新名单。", p, d));
@@ -481,7 +500,18 @@ impl ZhenxinApp {
                                 .items_center()
                                 .text_size(px(d.fs_xs))
                                 .text_color(p.text_muted)
-                                .child(status_badge(m.status, p, d.fs_xs))
+                                .when_some(m.season_id, |el, id| {
+                                    el.child(badge_pill_sized(
+                                        crate::seasons::season_label(id),
+                                        p.bg_elevated,
+                                        p.text_secondary,
+                                        d.fs_xs,
+                                    ))
+                                })
+                                .when(
+                                    !preseason && m.season_id != Some(crate::seasons::PRESEASON),
+                                    |el| el.child(status_badge(m.status, p, d.fs_xs)),
+                                )
                                 .child(format!(
                                     "{} · {} · {}",
                                     format_timestamp(m.game_creation_ms),

@@ -15,6 +15,7 @@ mod overlay;
 mod postgame;
 mod room_session;
 mod runtime;
+mod seasons;
 mod single_instance;
 mod state;
 mod theme;
@@ -132,6 +133,7 @@ struct ZhenxinApp {
     mirror_picker: GithubMirrorPreset,
     install_kind: updater::InstallKind,
     roster: RosterState,
+    standings: seasons::StandingsView,
     record: RecordViewState,
     insights: insights::Insights,
     custom_search: Entity<InputState>,
@@ -398,6 +400,7 @@ impl ZhenxinApp {
             install_kind,
             roster: roster_state,
             record: RecordViewState::default(),
+            standings: seasons::StandingsView::default(),
             insights: insights::Insights::default(),
             custom_search,
             room: RoomViewState::default(),
@@ -678,6 +681,9 @@ impl ZhenxinApp {
                         self.refresh_published_roster();
                     } else {
                         self.reload_insights();
+                        if self.active_tab == NavTab::Roster {
+                            self.load_standings();
+                        }
                         self.reconcile_default_record_player(false);
                         if !self.record.loading_detail && self.record.selected_match.is_none() {
                             if let Some((plat, gid)) = self.record.detail_target.clone() {
@@ -745,9 +751,31 @@ impl ZhenxinApp {
                 }
                 let changed = self.roster.run_id != roster.run_id
                     || self.roster.rule_version != roster.rule_version
-                    || self.roster.roster_revision != roster.roster_revision;
+                    || self.roster.roster_revision != roster.roster_revision
+                    || self.roster.season_id != roster.season_id;
+                let season_changed = self.roster.season_id != roster.season_id;
                 let recovered = self.roster.publication().is_none() && !from_offline_cache;
                 self.roster.apply_response(roster, from_offline_cache);
+                let list = &self.roster.seasons;
+                self.standings.season_id =
+                    seasons::retain_season(list, self.standings.season_id, false);
+                self.record.season_id = seasons::retain_season(list, self.record.season_id, false);
+                self.insights.matchup_season_id =
+                    seasons::retain_season(list, self.insights.matchup_season_id, false);
+                self.insights.query.season_id =
+                    seasons::retain_season(list, self.insights.query.season_id, true);
+                if season_changed {
+                    if self.record.season_id.is_none() {
+                        self.record.page = 1;
+                        self.record.close_personal_detail();
+                    }
+                    if self.insights.query.season_id.is_none() {
+                        self.insights.query.page = 1;
+                        if self.record.detail_source == Some(DetailSource::CustomMatches) {
+                            self.close_match_detail();
+                        }
+                    }
+                }
                 if from_offline_cache {
                     self.use_offline_roster();
                 }
@@ -762,6 +790,7 @@ impl ZhenxinApp {
                     self.record.loading_detail = false;
                     self.record.loading_record = false;
                     self.record.detail_dirty = false;
+                    self.standings.historical.clear();
                     self.invalidate_room_scores();
                     self.room
                         .selected_offline_ids
@@ -777,6 +806,9 @@ impl ZhenxinApp {
                     self.reconcile_default_record_player(changed || recovered);
                     if changed || recovered {
                         self.reload_insights();
+                        if self.active_tab == NavTab::Roster {
+                            self.load_standings();
+                        }
                         if let Some((plat, gid)) = self.record.detail_target.clone() {
                             self.trigger_match_detail_reload(plat, gid);
                         }
@@ -792,24 +824,73 @@ impl ZhenxinApp {
                 self.roster.error = Some(error);
                 self.use_offline_roster();
             }
-            AppEvent::MatchupsLoaded {
+            AppEvent::StandingsLoaded {
                 config_gen,
                 req_id,
                 result,
             } => {
-                if config_gen != self.config_gen || !self.insights.matchups.accepts(req_id) {
+                if config_gen != self.config_gen || !self.standings.historical.accepts(req_id) {
                     return;
                 }
+                let result = result.and_then(|r| {
+                    if !config::valid_roster_version(&r) || r.season_id != self.standings.season_id
+                    {
+                        return Err(api::ApiError::other("服务端返回的排行榜不属于所选赛季"));
+                    }
+                    Ok(r)
+                });
                 if result.as_ref().is_ok_and(|r| {
                     !self
                         .roster
                         .matches_publication(&r.run_id, &r.rule_version, r.roster_revision)
                 }) {
-                    self.use_offline_roster();
+                    self.standings
+                        .historical
+                        .finish(Err(api::ApiError::other("历史榜单批次已变化，请刷新")));
                     self.refresh_published_roster();
                     return;
                 }
-                self.insights.matchups.finish(result);
+                self.standings.historical.finish(result.map(|r| {
+                    let mut display = RosterState::default();
+                    display.apply_response(r, false);
+                    display
+                }));
+            }
+            AppEvent::MatchupsLoaded {
+                config_gen,
+                req_id,
+                season_id,
+                result,
+            } => {
+                let load = if season_id.is_some() {
+                    if self.insights.matchup_season_id != season_id {
+                        return;
+                    }
+                    &mut self.insights.historical_matchups
+                } else {
+                    &mut self.insights.matchups
+                };
+                if config_gen != self.config_gen || !load.accepts(req_id) {
+                    return;
+                }
+                if let Ok(r) = &result {
+                    if !self.roster.matches_publication(
+                        &r.run_id,
+                        &r.rule_version,
+                        r.roster_revision,
+                    ) {
+                        load.finish(Err(api::ApiError::other("敌友胜率批次已变化，请刷新")));
+                        self.refresh_published_roster();
+                        return;
+                    }
+                    if !seasons::matches_season(season_id, self.roster.season_id, r.season_id) {
+                        load.finish(Err(api::ApiError::other(
+                            "服务端返回的敌友胜率不属于所选赛季",
+                        )));
+                        return;
+                    }
+                }
+                load.finish(result);
             }
             AppEvent::CustomMatchesLoaded {
                 config_gen,
@@ -825,8 +906,20 @@ impl ZhenxinApp {
                         &r.rule_version,
                         r.roster_revision,
                     ) {
-                        self.use_offline_roster();
+                        self.insights
+                            .history
+                            .finish(Err(api::ApiError::other("总战绩批次已变化，请刷新")));
                         self.refresh_published_roster();
+                        return;
+                    }
+                    if !seasons::matches_history_season(
+                        self.insights.query.season_id,
+                        self.roster.season_id,
+                        r.season_id,
+                    ) {
+                        self.insights.history.finish(Err(api::ApiError::other(
+                            "服务端返回的总战绩不属于所选赛季",
+                        )));
                         return;
                     }
                     if r.page > 1 && r.matches.is_empty() {
@@ -842,7 +935,10 @@ impl ZhenxinApp {
                 query,
                 result,
             } => {
-                if config_gen != self.config_gen || req_id != self.record.record_req_id {
+                if config_gen != self.config_gen
+                    || req_id != self.record.record_req_id
+                    || self.record.pending_record_query.as_ref() != Some(&query)
+                {
                     return;
                 }
                 self.record.loading_record = false;
@@ -861,10 +957,22 @@ impl ZhenxinApp {
                         self.record.record = None;
                         self.record.loaded_record_query = None;
                         self.record.error = Some("战绩批次已变化，正在刷新名单".into());
-                        self.use_offline_roster();
                         self.refresh_published_roster();
                     }
+                    Ok(resp)
+                        if !seasons::matches_season(
+                            query.season_id,
+                            self.roster.season_id,
+                            resp.season_id,
+                        ) =>
+                    {
+                        self.record.error = Some("服务端返回的战绩不属于所选赛季".into());
+                    }
                     Ok(resp) => {
+                        if resp.page > 1 && resp.matches.is_empty() {
+                            self.request_player_record(query.player_id, query.champion_id, 1, true);
+                            return;
+                        }
                         let mut keys: Vec<String> = resp
                             .matches
                             .iter()
@@ -920,8 +1028,15 @@ impl ZhenxinApp {
                     {
                         self.record.selected_match = None;
                         self.record.detail_error = Some("对局批次已变化，正在刷新名单".into());
-                        self.use_offline_roster();
                         self.refresh_published_roster();
+                    }
+                    Ok(detail)
+                        if self.record.detail_season_id.is_some()
+                            && self.record.detail_season_id != detail.season_id =>
+                    {
+                        self.record.selected_match = None;
+                        self.record.detail_error =
+                            Some("该对局已不属于所选赛季，请刷新战绩".into());
                     }
                     Ok(detail) => {
                         let keys = collect_match_icon_keys(&detail);
@@ -1407,6 +1522,21 @@ impl ZhenxinApp {
         }
         if !same {
             self.record.reset_detail(Some(source));
+            self.record.detail_season_id = match source {
+                DetailSource::Personal => self.record.record.as_ref().and_then(|r| {
+                    r.matches
+                        .iter()
+                        .find(|m| m.platform_id == platform && m.game_id == game_id)
+                        .and_then(|m| m.season_id)
+                }),
+                DetailSource::CustomMatches => self.insights.history.data.as_ref().and_then(|r| {
+                    r.matches
+                        .iter()
+                        .find(|m| m.platform_id == platform && m.game_id == game_id)
+                        .and_then(|m| m.season_id)
+                }),
+                DetailSource::Postgame => None,
+            };
         }
         self.record.detail_error = None;
         self.trigger_match_detail_reload(platform, game_id);
@@ -1665,9 +1795,11 @@ impl ZhenxinApp {
         force: bool,
     ) {
         let page = page.max(1);
-        let rated_only = self.record.rated_only;
+        let rated_only = self.record.rated_only
+            && self.record.season_id.or(self.roster.season_id) != Some(seasons::PRESEASON);
         let query = RecordQueryKey {
             player_id: id.clone(),
+            season_id: self.record.season_id,
             champion_id,
             page,
             page_size: self.record.page_size,
@@ -1689,18 +1821,14 @@ impl ZhenxinApp {
         self.record.page = page;
         self.record.record_req_id = self.record.record_req_id.wrapping_add(1).max(1);
         let req_id = self.record.record_req_id;
-        self.record.pending_record_query = Some(query);
+        self.record.pending_record_query = Some(query.clone());
         self.record.loading_record = true;
         self.record.error = None;
         self.record.error_expires_at = None;
         self.runtime.send(AppCommand::LoadPlayerRecord {
             config_gen: self.config_gen,
             req_id,
-            id,
-            champion_id,
-            page,
-            page_size: self.record.page_size,
-            rated_only,
+            query,
         });
     }
 
@@ -1862,11 +1990,16 @@ impl ZhenxinApp {
         if self.room.mode == RoomMode::Manual {
             self.room.invalidate_plans();
         }
+        self.community.forget_plan();
+        self.community.board = None;
+        self.community.can_publish = false;
     }
 
     fn use_offline_roster(&mut self) {
         self.insights.matchups.clear();
+        self.insights.historical_matchups.clear();
         self.insights.history.clear();
+        self.standings.historical.clear();
         if self.record.loading_record || self.record.loading_detail {
             // 已发出的请求不能在重连后冒充新会话的结果。
             self.record.record_req_id = self.record.record_req_id.wrapping_add(1);
@@ -2131,6 +2264,8 @@ impl ZhenxinApp {
             self.server = ServerStatus::default();
             self.sync = SyncStatus::default();
             self.roster = RosterState::default();
+            self.standings = seasons::StandingsView::default();
+            self.record.season_id = None;
             self.insights = insights::Insights::default();
             self.custom_search
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -2746,6 +2881,9 @@ impl Render for ZhenxinApp {
                     if tab == NavTab::Matchups {
                         this.load_matchups();
                     }
+                    if tab == NavTab::Roster {
+                        this.load_standings();
+                    }
                     if tab == NavTab::Room && this.room.mode == RoomMode::Live {
                         this.request_resolve_live_lobby();
                     } else if tab == NavTab::Roster
@@ -2809,6 +2947,7 @@ impl Render for ZhenxinApp {
         let rail = sidebar::render_roster_rail(
             rail_width,
             &self.roster.players,
+            self.roster.season_id == Some(seasons::PRESEASON),
             &self.roster.client_puuids,
             self.lcu.summoner.as_ref(),
             self.record.selected_player_id.as_deref(),
@@ -2825,6 +2964,7 @@ impl Render for ZhenxinApp {
                     this.close_match_detail();
                     this.user_picked_player = true;
                     this.active_tab = NavTab::Record;
+                    this.set_record_season(None);
                     this.request_player_record(pid, None, 1, false);
                     cx.notify();
                 });
@@ -2834,6 +2974,7 @@ impl Render for ZhenxinApp {
                     this.close_match_detail();
                     this.user_picked_player = false;
                     this.active_tab = NavTab::Record;
+                    this.set_record_season(None);
                     this.request_player_record(pid, None, 1, false);
                     cx.notify();
                 });
@@ -2983,8 +3124,11 @@ impl Render for ZhenxinApp {
                 let e5 = entity.clone();
                 let e10 = entity.clone();
                 let e11 = entity.clone();
+                let picker =
+                    self.season_picker(views::seasons::SeasonPage::Record, palette, density, cx);
                 record::render_record_view(
                     &self.record,
+                    picker,
                     &self.insights,
                     &self.icon_cache,
                     &self.asset_catalog,
@@ -3063,99 +3207,159 @@ impl Render for ZhenxinApp {
                 let roster_query_matches = !self.roster_lookup.query.is_empty()
                     && sanitize_riot_query(&self.add_riot_query.read(cx).value())
                         == self.roster_lookup.query;
-                roster::render_roster_view(
-                    &self.roster,
-                    self.expanded_player_id.as_deref(),
-                    self.record.selected_player_id.as_deref(),
-                    &self.search_keyword,
-                    self.show_add_member_drawer,
-                    &self.roster_lookup,
-                    roster_query_matches,
-                    self.lcu.summoner.as_ref(),
-                    can_add_member,
-                    &self.enrolling_puuids,
-                    self.sync.running,
-                    roster::RosterInputs {
-                        search_input: &self.search_input,
-                        add_display_name: &self.add_display_name,
-                        add_note: &self.add_note,
-                        add_riot_query: &self.add_riot_query,
-                    },
-                    palette,
-                    density,
-                    roster::RosterCallbacks {
-                        on_open_record: Rc::new(move |pid, _w, cx| {
-                            e1.update(cx, |this, cx| {
-                                this.user_picked_player = true;
-                                this.active_tab = NavTab::Record;
-                                this.request_player_record(pid, None, 1, false);
-                                cx.notify();
-                            });
-                        }),
-                        on_toggle_expand: Rc::new(move |pid, _w, cx| {
-                            e2.update(cx, |this, cx| {
-                                if this.expanded_player_id.as_deref() == Some(pid.as_str()) {
-                                    this.expanded_player_id = None;
-                                } else {
-                                    this.expanded_player_id = Some(pid);
-                                }
-                                cx.notify();
-                            });
-                        }),
-                        on_sync_roster: Rc::new(move |_w, cx| {
-                            e3.update(cx, |this, cx| {
-                                this.runtime.send(AppCommand::SyncRosterMatches);
-                                cx.notify();
-                            });
-                        }),
-                        on_refresh: Rc::new(move |_w, cx| {
-                            e4.update(cx, |this, cx| {
-                                this.roster.loading = true;
-                                this.runtime.send(AppCommand::RefreshRoster);
-                                cx.notify();
-                            });
-                        }),
-                        on_toggle_add_drawer: Rc::new(move |_w, cx| {
-                            e5.update(cx, |this, cx| {
-                                this.show_add_member_drawer = !this.show_add_member_drawer;
-                                cx.notify();
-                            });
-                        }),
-                        on_open_friends_dock: Rc::new(move |_w, cx| {
-                            e6.update(cx, |this, cx| {
-                                this.dock_open = true;
-                                this.dock_tab = DockTab::Friends;
-                                if this.lcu.connected
-                                    && this.friends.is_empty()
-                                    && !this.friends_loading
-                                {
-                                    this.friends_loading = true;
-                                    this.friends_error = None;
-                                    this.runtime.send(AppCommand::LoadFriends);
-                                }
-                                cx.notify();
-                            });
-                        }),
-                        on_lookup_riot: Rc::new(move |_w, cx| {
-                            e7.update(cx, |this, cx| {
-                                this.lookup_summoner(cx);
-                                cx.notify();
-                            });
-                        }),
-                        on_create_player: Rc::new(move |w, cx| {
-                            e8.update(cx, |this, cx| {
-                                this.create_player_from_lookup(w, cx);
-                                cx.notify();
-                            });
-                        }),
-                        on_add_current_lcu: Rc::new(move |_w, cx| {
-                            e9.update(cx, |this, cx| {
-                                this.add_current_lcu_to_roster(FeedbackScope::Roster);
-                                cx.notify();
-                            });
-                        }),
-                    },
-                )
+                let mut page = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(density.gap))
+                    .children(self.season_picker(
+                        views::seasons::SeasonPage::Standings,
+                        palette,
+                        density,
+                        cx,
+                    ));
+                let historical = self.standings.season_id.is_some();
+                let shown = if historical {
+                    self.standings.historical.data.as_ref()
+                } else {
+                    Some(&self.roster)
+                };
+                if views::seasons::is_preseason(&self.roster, self.standings.season_id) {
+                    page.child(
+                        views::card(palette, density)
+                            .text_color(palette.text_secondary)
+                            .child("预赛季仅保留战报，不设排行榜。请在个人战绩或总战绩中查看。"),
+                    )
+                } else if let Some(shown) = shown {
+                    page.child(roster::render_roster_view(
+                        shown,
+                        historical,
+                        self.expanded_player_id.as_deref(),
+                        self.record.selected_player_id.as_deref(),
+                        &self.search_keyword,
+                        self.show_add_member_drawer && !historical,
+                        &self.roster_lookup,
+                        roster_query_matches,
+                        self.lcu.summoner.as_ref(),
+                        can_add_member && !historical,
+                        &self.enrolling_puuids,
+                        self.sync.running,
+                        roster::RosterInputs {
+                            search_input: &self.search_input,
+                            add_display_name: &self.add_display_name,
+                            add_note: &self.add_note,
+                            add_riot_query: &self.add_riot_query,
+                        },
+                        palette,
+                        density,
+                        roster::RosterCallbacks {
+                            on_open_record: Rc::new(move |pid, _w, cx| {
+                                e1.update(cx, |this, cx| {
+                                    this.user_picked_player = true;
+                                    this.active_tab = NavTab::Record;
+                                    this.set_record_season(this.standings.season_id);
+                                    this.request_player_record(pid, None, 1, false);
+                                    cx.notify();
+                                });
+                            }),
+                            on_toggle_expand: Rc::new(move |pid, _w, cx| {
+                                e2.update(cx, |this, cx| {
+                                    if this.expanded_player_id.as_deref() == Some(pid.as_str()) {
+                                        this.expanded_player_id = None;
+                                    } else {
+                                        this.expanded_player_id = Some(pid);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                            on_sync_roster: Rc::new(move |_w, cx| {
+                                e3.update(cx, |this, cx| {
+                                    this.runtime.send(AppCommand::SyncRosterMatches);
+                                    cx.notify();
+                                });
+                            }),
+                            on_refresh: Rc::new(move |_w, cx| {
+                                e4.update(cx, |this, cx| {
+                                    this.roster.loading = true;
+                                    this.runtime.send(AppCommand::RefreshRoster);
+                                    this.load_standings();
+                                    cx.notify();
+                                });
+                            }),
+                            on_toggle_add_drawer: Rc::new(move |_w, cx| {
+                                e5.update(cx, |this, cx| {
+                                    this.show_add_member_drawer = !this.show_add_member_drawer;
+                                    cx.notify();
+                                });
+                            }),
+                            on_open_friends_dock: Rc::new(move |_w, cx| {
+                                e6.update(cx, |this, cx| {
+                                    this.dock_open = true;
+                                    this.dock_tab = DockTab::Friends;
+                                    if this.lcu.connected
+                                        && this.friends.is_empty()
+                                        && !this.friends_loading
+                                    {
+                                        this.friends_loading = true;
+                                        this.friends_error = None;
+                                        this.runtime.send(AppCommand::LoadFriends);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                            on_lookup_riot: Rc::new(move |_w, cx| {
+                                e7.update(cx, |this, cx| {
+                                    this.lookup_summoner(cx);
+                                    cx.notify();
+                                });
+                            }),
+                            on_create_player: Rc::new(move |w, cx| {
+                                e8.update(cx, |this, cx| {
+                                    this.create_player_from_lookup(w, cx);
+                                    cx.notify();
+                                });
+                            }),
+                            on_add_current_lcu: Rc::new(move |_w, cx| {
+                                e9.update(cx, |this, cx| {
+                                    this.add_current_lcu_to_roster(FeedbackScope::Roster);
+                                    cx.notify();
+                                });
+                            }),
+                        },
+                    ))
+                } else {
+                    let load = &self.standings.historical;
+                    let text = if let Some(err) = &load.error {
+                        err.message.as_str()
+                    } else if load.loading {
+                        "正在加载历史排行榜…"
+                    } else {
+                        "历史排行榜需要连接服务端。"
+                    };
+                    page = page.child(
+                        views::card(palette, density)
+                            .text_color(palette.text_secondary)
+                            .child(text.to_owned()),
+                    );
+                    if load.error.is_some() {
+                        page = page.child(views::action_btn(
+                            "season-retry",
+                            "重试",
+                            palette.bg_elevated,
+                            palette.text_primary,
+                            palette.bg_hover,
+                            palette.border,
+                            density,
+                            move |_, cx| {
+                                e4.update(cx, |this, cx| {
+                                    this.load_standings();
+                                    cx.notify();
+                                });
+                            },
+                        ));
+                    }
+                    page
+                }
             }
             NavTab::Matchups => self.render_matchups(palette, density, cx),
             NavTab::CustomMatches => self.render_custom_matches(palette, density, cx),
@@ -3643,9 +3847,17 @@ impl Render for ZhenxinApp {
                 }),
                 Rc::new(move |pid, _w, cx| {
                     e_open_player.update(cx, |this, cx| {
+                        let season_id = this
+                            .record
+                            .selected_match
+                            .as_ref()
+                            .and_then(|detail| detail.season_id);
                         this.user_picked_player = true;
                         this.active_tab = NavTab::Record;
                         this.close_match_detail();
+                        this.set_record_season(
+                            season_id.filter(|id| Some(*id) != this.roster.season_id),
+                        );
                         this.request_player_record(pid, None, 1, false);
                         cx.notify();
                     });

@@ -4,11 +4,12 @@ use crate::{
     error::{ApiError, Result},
     publication::{self, Change, Snapshot, LEGACY},
     scoring::ReplayOutput,
+    seasons,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use zhenxin_core::{
     ContributionQuality, RatingAlgorithm, RatingRuleVersion, RatingRun, RatingStatus, RunDiff,
-    ScoringConfig, V3Coverage, RATING_PROTOCOL,
+    ScoringConfig, Season, V3Coverage, RATING_PROTOCOL, SEASON_PROTOCOL,
 };
 
 const RUN_SQL:&str="SELECT r.id,r.status,r.parent_id,r.rule_version,r.created_at,r.reason,r.error,r.id=p.active_run_id FROM rating_runs r CROSS JOIN rating_publications p";
@@ -123,7 +124,7 @@ impl Job {
             return Ok(());
         }
         publication::store(db, &self.id, input, output, false)?;
-        if matches!(self.kind, "automatic" | "rollback") {
+        if matches!(self.kind, "automatic" | "rollback" | "season") {
             // 补录局未通过审核，不进重放，也不能丢掉登记命中、待审原因等正式信息。
             db.execute(
                 "INSERT INTO match_decisions
@@ -134,7 +135,18 @@ impl Job {
                  WHERE d.run_id=?2 AND d.rated=0 AND s.published_run IS NULL",
                 params![self.id, current.id],
             )?;
+            if !input.seasons.is_empty() {
+                db.execute("INSERT INTO match_season_assignments(run_id,platform_id,game_id,season_id,ended_ms)
+                    SELECT d.run_id,d.platform_id,d.game_id,
+                      (SELECT max(s.season_id) FROM rating_run_seasons s WHERE s.run_id=d.run_id
+                         AND s.start_ms<=m.game_creation_ms+m.game_duration*1000),
+                      m.game_creation_ms+m.game_duration*1000
+                    FROM match_decisions d JOIN matches m USING(platform_id,game_id)
+                    LEFT JOIN match_season_assignments a USING(run_id,platform_id,game_id)
+                    WHERE d.run_id=?1 AND a.run_id IS NULL AND d.rated=0",[&self.id])?;
+            }
         }
+        seasons::track_changes(db, &current.id, &self.id, self.kind)?;
         let mut changes = publication::comparison(db, &current.id, &self.id)?;
         if self.config.algorithm == RatingAlgorithm::V3 {
             changes.v3 = Some(coverage(output));
@@ -230,8 +242,39 @@ pub async fn queue(
     rollback: Option<String>,
     protocol: Option<u32>,
 ) -> Result<RatingRun> {
+    queue_with_seasons(db, reason, config, rollback, protocol, None).await
+}
+
+fn check_season_protocol(
+    db: &Connection,
+    protocol: Option<u32>,
+    target: Option<&str>,
+) -> Result<bool> {
+    let enabled = !seasons::load(db, &active(db)?.id)?.is_empty();
+    let required = enabled
+        || match target {
+            Some(run) => !seasons::load(db, run)?.is_empty(),
+            None => false,
+        };
+    if required && protocol != Some(SEASON_PROTOCOL) {
+        return Err(ApiError::Bad(
+            "请使用支持赛季的管理端（seasonProtocol: 1）".into(),
+        ));
+    }
+    Ok(enabled)
+}
+
+pub async fn queue_with_seasons(
+    db: Database,
+    reason: String,
+    config: Option<ScoringConfig>,
+    rollback: Option<String>,
+    protocol: Option<u32>,
+    season_protocol: Option<u32>,
+) -> Result<RatingRun> {
     let (job, queued) = db
         .run(move |c| {
+            let enabled = check_season_protocol(c, season_protocol, rollback.as_deref())?;
             let job = if let Some(id) = rollback {
                 let job = rollback_job(c, id, &reason)?;
                 check_protocol(c, protocol, job.config.algorithm == RatingAlgorithm::V3)?;
@@ -256,6 +299,9 @@ pub async fn queue(
                     None,
                 )?
             };
+            if enabled && job.config.algorithm != RatingAlgorithm::V3 {
+                return Err(ApiError::Bad("赛季模式不能切换至旧评分规则".into()));
+            }
             let queued = get(c, &job.id)?;
             db::audit(c, "admin", &format!("{}:{}", job.kind, job.id), &reason)?;
             Ok((job, queued))
@@ -309,6 +355,17 @@ pub fn publish(
     reason: &str,
     protocol: Option<u32>,
 ) -> Result<RatingRun> {
+    publish_with_seasons(db, id, reason, protocol, None)
+}
+
+pub fn publish_with_seasons(
+    db: &Connection,
+    id: &str,
+    reason: &str,
+    protocol: Option<u32>,
+    season_protocol: Option<u32>,
+) -> Result<RatingRun> {
+    check_season_protocol(db, season_protocol, Some(id))?;
     let rule = get(db, id)?.rule_version;
     check_protocol(
         db,
@@ -319,9 +376,28 @@ pub fn publish(
     get(db, id)
 }
 
+/// 时间调整只依据正式输入生成候选，不消耗任何未审批的登记或修订。
+pub(crate) fn season_run(
+    db: &Connection,
+    seasons: Vec<Season>,
+    reason: &str,
+    scheduled: bool,
+) -> Result<RatingRun> {
+    let kind = if scheduled { "automatic" } else { "season" };
+    let job = Job::create(db, kind, db::scoring(db)?, reason, None)?;
+    let mut input = job.input(db)?;
+    input.seasons = seasons;
+    let output = input.compute();
+    job.finish(db, &input, &output)?;
+    get(db, &job.id)
+}
+
 /// 上传与自动结算要么一起提交，要么可以原样重试。WAL 读连接在此期间仍可提供上一版榜单。
 pub fn automatic(db: &Connection) -> Result<()> {
-    let reason = "按开局顺序结算新战绩";
+    automatic_reason(db, "按开局顺序结算新战绩")
+}
+
+pub(crate) fn automatic_reason(db: &Connection, reason: &str) -> Result<()> {
     let job = Job::create(db, "automatic", db::scoring(db)?, reason, None)?;
     let input = job.input(db)?;
     let output = input.compute();

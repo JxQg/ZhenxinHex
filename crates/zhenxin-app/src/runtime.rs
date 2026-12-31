@@ -8,8 +8,8 @@ use crate::api::{ApiError, ServerClient};
 use crate::config::{load_roster_cache, save_roster_cache, AppConfig, GithubMirrorPreset};
 use crate::state::{
     AdminAuthStatus, AppCommand, AppEvent, FeedbackScope, FriendSnapshot, LcuStatus,
-    RecordQueryKey, RegistrationUpdate, ReleaseInfo, RosterPublication, ServerStatus,
-    SummonerSnapshot, SyncStatus, UpdatePhase, UpdateState,
+    RegistrationUpdate, ReleaseInfo, RosterPublication, ServerStatus, SummonerSnapshot, SyncStatus,
+    UpdatePhase, UpdateState,
 };
 use crate::updater::{self, UpdateCheckOutcome};
 use std::cell::Cell;
@@ -1690,10 +1690,10 @@ impl WorkerState {
             AppCommand::SyncSelfMatches => self.spawn_sync_self(),
             AppCommand::SyncRosterMatches => self.spawn_sync_roster(),
             AppCommand::LoadFriends => self.spawn_load_friends(),
-            AppCommand::LoadMatchups {
+            AppCommand::LoadStandings {
                 config_gen,
                 req_id,
-                puuid,
+                season_id,
             } => {
                 if config_gen != self.config_gen {
                     return;
@@ -1702,12 +1702,36 @@ impl WorkerState {
                 let tx = self.event_tx.clone();
                 tokio::spawn(async move {
                     let result = match client {
-                        Some(c) => c.matchups(puuid).await,
+                        Some(c) => c.get_standings(season_id).await,
+                        None => Err(ApiError::other("请先连接服务端")),
+                    };
+                    let _ = tx.send(AppEvent::StandingsLoaded {
+                        config_gen,
+                        req_id,
+                        result,
+                    });
+                });
+            }
+            AppCommand::LoadMatchups {
+                config_gen,
+                req_id,
+                puuid,
+                season_id,
+            } => {
+                if config_gen != self.config_gen {
+                    return;
+                }
+                let client = self.client.clone();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    let result = match client {
+                        Some(c) => c.matchups(puuid, season_id).await,
                         None => Err(ApiError::other("请先连接服务端")),
                     };
                     let _ = tx.send(AppEvent::MatchupsLoaded {
                         config_gen,
                         req_id,
+                        season_id,
                         result,
                     });
                 });
@@ -1737,22 +1761,11 @@ impl WorkerState {
             AppCommand::LoadPlayerRecord {
                 config_gen,
                 req_id,
-                id,
-                champion_id,
-                page,
-                page_size,
-                rated_only,
+                query,
             } => {
                 if config_gen != self.config_gen {
                     return;
                 }
-                let query = RecordQueryKey {
-                    player_id: id.clone(),
-                    champion_id,
-                    page,
-                    page_size,
-                    rated_only,
-                };
                 let Some(client) = self.client.clone() else {
                     self.emit(AppEvent::RecordLoaded {
                         config_gen,
@@ -1765,7 +1778,7 @@ impl WorkerState {
                 let tx = self.event_tx.clone();
                 tokio::spawn(async move {
                     let res = client
-                        .get_player_record(&id, champion_id, page, page_size, rated_only)
+                        .get_player_record(&query)
                         .await
                         .map_err(|e| e.message);
                     let _ = tx.send(AppEvent::RecordLoaded {
@@ -2209,10 +2222,19 @@ async fn run_loop(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // 消费立即触发的首个 tick，避免启动瞬间重复轮询 LCU。
     tick.tick().await;
+    // 赛季在服务端切换。没有新战报或 LCU 登录时，也要取得新批次并使旧方案失效。
+    let mut season_tick = interval(Duration::from_secs(30));
+    season_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    season_tick.tick().await;
 
     loop {
         tokio::select! {
             _ = &mut quit => break,
+            _ = season_tick.tick() => {
+                if state.server_connected {
+                    state.spawn_refresh_roster();
+                }
+            }
             _ = tick.tick() => {
                 tokio::select! {
                     _ = &mut quit => break,
@@ -2244,8 +2266,10 @@ async fn run_loop(
                                     state.online_publication = None;
                                     continue;
                                 }
-                                if let Err(err) = save_roster_cache(&server_url, &roster) {
-                                    tracing::warn!("写入离线名单快照失败: {err}");
+                                if state.cached_roster.as_ref() != Some(&roster) {
+                                    if let Err(err) = save_roster_cache(&server_url, &roster) {
+                                        tracing::warn!("写入离线名单快照失败: {err}");
+                                    }
                                 }
                                 state.cached_roster = Some(roster.clone());
                                 state.online_publication = Some(RosterPublication::from(&roster));
@@ -3689,6 +3713,7 @@ mod tests {
             config_gen: worker.config_gen,
             req_id: 1,
             puuid: "login".into(),
+            season_id: None,
         });
         let event =
             tokio::task::spawn_blocking(move || events.recv_timeout(Duration::from_secs(5)))
@@ -3808,11 +3833,12 @@ mod tests {
         );
         let roster = client.get_roster().await.unwrap();
         assert_eq!(roster.client_puuids, ["login"]);
-        let peers = client.matchups("login".into()).await.unwrap();
+        let peers = client.matchups("login".into(), None).await.unwrap();
         assert_eq!(peers.run_id, roster.run_id);
         assert!(peers.players.is_empty());
         let history = client
             .custom_matches(&zhenxin_core::CustomMatchQuery {
+                season_id: None,
                 page: 2,
                 page_size: Some(5),
                 status: Some(zhenxin_core::RatingStatus::Review),
@@ -3829,26 +3855,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_player_record_sends_rated_only_flag() {
+    async fn player_history_queries_serialize_only_explicit_season_filters() {
         let (client, server) = json_server(vec![
             (
                 "GET /api/v2/players/p1/record?page=1&page_size=15&rated_only=true HTTP/1.1",
                 serde_json::to_value(zhenxin_core::PlayerRecordResponse::default()).unwrap(),
             ),
             (
-                "GET /api/v2/players/p1/record?page=2&page_size=15&champion_id=103 HTTP/1.1",
+                "GET /api/v2/players/p1/record?page=2&page_size=15&champion_id=103&seasonId=0 HTTP/1.1",
                 serde_json::to_value(zhenxin_core::PlayerRecordResponse::default()).unwrap(),
+            ),
+            (
+                "POST /api/v2/matchups?seasonId=1 HTTP/1.1",
+                serde_json::json!({"seasonId":1,"runId":"r","ruleVersion":"v3","rosterRevision":1,"players":[]}),
+            ),
+            (
+                "GET /api/v2/matches/custom?page=1&keyword=&seasonId=-1 HTTP/1.1",
+                serde_json::json!({"seasonId":-1,"runId":"r","ruleVersion":"v3","rosterRevision":1,
+                    "totalMatches":0,"page":1,"pageSize":20,"matches":[]}),
+            ),
+            (
+                "GET /api/v2/seasons/1/standings HTTP/1.1",
+                serde_json::to_value(RosterResponse { season_id: Some(1), ..synthetic_roster(1) }).unwrap(),
             ),
         ])
         .await;
-        let _ = client
-            .get_player_record("p1", None, 1, 15, true)
-            .await
-            .unwrap();
-        let _ = client
-            .get_player_record("p1", Some(103), 2, 15, false)
-            .await
-            .unwrap();
+        let mut key = crate::state::RecordQueryKey {
+            player_id: "p1".into(),
+            season_id: None,
+            champion_id: None,
+            page: 1,
+            page_size: 15,
+            rated_only: true,
+        };
+        client.get_player_record(&key).await.unwrap();
+        key.season_id = Some(0);
+        key.champion_id = Some(103);
+        key.page = 2;
+        key.rated_only = false;
+        client.get_player_record(&key).await.unwrap();
+        assert_eq!(
+            client
+                .matchups("p1".into(), Some(1))
+                .await
+                .unwrap()
+                .season_id,
+            Some(1)
+        );
+        assert_eq!(
+            client
+                .custom_matches(&zhenxin_core::CustomMatchQuery {
+                    season_id: Some(-1),
+                    page: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .season_id,
+            Some(-1)
+        );
+        assert_eq!(client.get_standings(1).await.unwrap().season_id, Some(1));
         server.await.unwrap();
     }
 

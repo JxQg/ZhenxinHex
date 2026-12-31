@@ -17,8 +17,11 @@ use std::time::Duration;
 use zhenxin_core::{
     is_v3, rule_algorithm, AuditEntry, GuestSummary, MatchDetailResponse, MatchOverrideRequest,
     RatingAlgorithm, RatingRuleVersion, RatingRun, ReviewItem, RunDiff, ScoringConfig,
-    RATING_PROTOCOL,
+    RATING_PROTOCOL, SEASON_PROTOCOL,
 };
+
+pub(crate) mod seasons;
+use seasons::{Projection, SeasonChange, SeasonData, SeasonTarget};
 
 const API: &str = "/api/v2/admin";
 // 管理员凭据可以单独更换，不一定会递增 config_gen。重建视图后也不能复用旧请求号。
@@ -28,6 +31,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) enum Tab {
     Runs,
     Rules,
+    Seasons,
     Reviews,
     Guests,
     Players,
@@ -98,15 +102,22 @@ enum Op {
     StartV3(ScoringConfig, String),
     Inspect(String),
     Diff(String),
-    Publish(String, String, String),
-    Rollback(String, RatingAlgorithm, String),
+    Publish(String, String, String, bool),
+    Rollback(String, RatingAlgorithm, String, bool),
+    SeasonProjection(SeasonTarget),
+    SeasonChange(SeasonChange, String),
 }
 
 impl Op {
     fn writes(&self) -> bool {
         !matches!(
             self,
-            Self::List(_) | Self::Match(_) | Self::PrepareV3 | Self::Inspect(_) | Self::Diff(_)
+            Self::List(_)
+                | Self::Match(_)
+                | Self::PrepareV3
+                | Self::Inspect(_)
+                | Self::Diff(_)
+                | Self::SeasonProjection(_)
         )
     }
 }
@@ -140,6 +151,8 @@ enum Reply {
     Run(Box<RatingRun>),
     Diff(String, RunDiff),
     Published(Box<RatingRun>),
+    Seasons(SeasonData),
+    SeasonProjection(Projection),
 }
 
 async fn get<T: DeserializeOwned>(client: &ServerClient, path: &str) -> Result<T, ApiError> {
@@ -202,12 +215,20 @@ fn candidate_reply(
     Ok(Reply::Run(Box::new(run)))
 }
 
-fn rating_body(reason: &str, config: Option<&ScoringConfig>) -> serde_json::Value {
+fn rating_body(reason: &str, config: Option<&ScoringConfig>, seasons: bool) -> serde_json::Value {
     let mut body = json!({"reason": reason, "ratingProtocol": RATING_PROTOCOL});
     if let Some(config) = config {
         body["config"] = json!(config);
     }
+    if seasons {
+        body["seasonProtocol"] = json!(SEASON_PROTOCOL);
+    }
     body
+}
+
+async fn official_seasons_enabled(client: &ServerClient) -> Result<bool, ApiError> {
+    // 正式名单旧版也支持；不能用离线名单决定写入协议，也不必探测赛季端点。
+    Ok(!client.get_roster().await?.seasons.is_empty())
 }
 
 const V3_DURATION_HINT: &str = "无法确认生效规则的最短时长，请在“评分规则”中核对草稿后试算";
@@ -260,12 +281,13 @@ async fn start_rating_run(
     config: Option<&ScoringConfig>,
     reason: &str,
 ) -> Result<Reply, ApiError> {
+    let seasons = official_seasons_enabled(client).await?;
     candidate_reply(
         client
             .request_json(
                 Method::POST,
                 &format!("{API}/rating-runs"),
-                Some(&rating_body(reason, config)),
+                Some(&rating_body(reason, config, seasons)),
                 true,
             )
             .await?,
@@ -289,6 +311,7 @@ async fn request(client: &ServerClient, op: Op) -> Result<Reply, ApiError> {
             Tab::Audit => Reply::Audit(get(client, "audit").await?),
             Tab::Rules => Reply::Rules(get(client, "rating-rules").await?),
             Tab::Runs => Reply::Runs(get(client, "rating-runs").await?),
+            Tab::Seasons => Reply::Seasons(seasons::list(client).await?),
             Tab::Players => return Err(ApiError::other("请通过刷新名单获取玩家信息")),
         },
         Op::Match(game) => {
@@ -354,12 +377,13 @@ async fn request(client: &ServerClient, op: Op) -> Result<Reply, ApiError> {
             let diff = get(client, &format!("{}/diff", run_path(&id))).await?;
             Reply::Diff(id, diff)
         }
-        Op::Publish(id, rule, reason) => {
+        Op::Publish(id, rule, reason, candidate_has_seasons) => {
+            let seasons = candidate_has_seasons || official_seasons_enabled(client).await?;
             let run: RatingRun = client
                 .request_json(
                     Method::POST,
                     &format!("{API}/{}/publish", run_path(&id)),
-                    Some(&rating_body(&reason, None)),
+                    Some(&rating_body(&reason, None, seasons)),
                     true,
                 )
                 .await?;
@@ -373,16 +397,26 @@ async fn request(client: &ServerClient, op: Op) -> Result<Reply, ApiError> {
             }
             Reply::Published(Box::new(run))
         }
-        Op::Rollback(id, algorithm, reason) => {
+        Op::Rollback(id, algorithm, reason, target_has_seasons) => {
             let path = format!("{API}/{}/rollback", run_path(&id));
+            let seasons = target_has_seasons || official_seasons_enabled(client).await?;
             candidate_reply(
                 client
-                    .request_json(Method::POST, &path, Some(&rating_body(&reason, None)), true)
+                    .request_json(
+                        Method::POST,
+                        &path,
+                        Some(&rating_body(&reason, None, seasons)),
+                        true,
+                    )
                     .await?,
                 Some(&id),
                 Some(algorithm),
             )?
         }
+        Op::SeasonProjection(target) => {
+            Reply::SeasonProjection(seasons::projection(client, target).await?)
+        }
+        Op::SeasonChange(change, reason) => seasons::submit(client, change, &reason).await?,
     })
 }
 
@@ -478,6 +512,7 @@ pub(crate) enum Change {
     StartV3(ScoringConfig),
     Publish(String),
     Rollback(String),
+    Season(SeasonChange),
     Decision(Game, Option<bool>),
     Identity(Game, i32, Option<String>, String),
     Unbind(String, String, String),
@@ -495,6 +530,7 @@ impl Change {
             Self::StartV3(_) => "沿用生效规则的最短时长，创建 V3 第五版试算".into(),
             Self::Publish(id) => format!("发布批次 {id}，替换所有成员看到的正式榜"),
             Self::Rollback(id) => format!("以已发布批次 {id} 为目标，创建回退候选"),
+            Self::Season(change) => change.label(),
             Self::Decision(Game(p, id), decision) => format!(
                 "{p} / {id} · {}",
                 match decision {
@@ -521,6 +557,10 @@ pub(crate) enum Action {
     LoadRule(ScoringConfig),
     EditRun,
     PrepareV3,
+    PreviewSeason,
+    ScheduleSeason,
+    CancelSeasonSchedule,
+    ProjectSeason,
     Inspect(String),
     Find,
     Open(Game),
@@ -547,6 +587,21 @@ pub(crate) struct Focus {
 }
 
 impl Focus {
+    fn diff_has_seasons(&self) -> bool {
+        self.diff
+            .as_ref()
+            .is_some_and(|diff| !diff.seasons.is_empty())
+    }
+
+    fn publish_op(&self, reason: String) -> Op {
+        Op::Publish(
+            self.run.id.clone(),
+            self.run.rule_version.clone(),
+            reason,
+            self.diff_has_seasons(),
+        )
+    }
+
     pub fn pending(&self) -> bool {
         rule_algorithm(&self.run.rule_version).is_some()
             && matches!(self.run.status.as_str(), "queued" | "running")
@@ -589,6 +644,10 @@ pub(crate) struct AdminV2 {
     pub reviews: Vec<ReviewItem>,
     pub runs: Vec<RatingRun>,
     pub runs_loaded: bool,
+    pub seasons: SeasonData,
+    pub projection: Option<Projection>,
+    pub season_start: Entity<InputState>,
+    pub season_end: Entity<InputState>,
     pub guests: Vec<GuestSummary>,
     pub audit: Vec<AuditEntry>,
     pub detail: Option<Box<MatchDetailResponse>>,
@@ -629,6 +688,10 @@ impl AdminV2 {
             reviews: vec![],
             runs: vec![],
             runs_loaded: false,
+            seasons: SeasonData::Unknown,
+            projection: None,
+            season_start: input("YYYY-MM-DD HH:MM"),
+            season_end: input("YYYY-MM-DD HH:MM"),
             guests: vec![],
             audit: vec![],
             detail: None,
@@ -669,6 +732,7 @@ impl AdminV2 {
         self.detail = None;
         self.detail_fresh = false;
         self.slot = None;
+        self.projection = None;
         self.loading = false;
         self.last_id = 0;
     }
@@ -680,6 +744,10 @@ impl AdminV2 {
                 self.runs_loaded = false;
             }
             Tab::Rules => self.rules.clear(),
+            Tab::Seasons => {
+                self.seasons = SeasonData::Unknown;
+                self.projection = None;
+            }
             Tab::Reviews => self.reviews.clear(),
             Tab::Guests => self.guests.clear(),
             Tab::Audit => self.audit.clear(),
@@ -709,6 +777,7 @@ impl AdminV2 {
             Change::Rollback(id) => {
                 self.tab == Tab::Runs && self.focus.as_ref().is_some_and(|f| f.rollback_target(id))
             }
+            Change::Season(_) => self.tab == Tab::Seasons,
             Change::Decision(game, _) => {
                 self.tab == Tab::Reviews
                     && self.detail_fresh
@@ -854,6 +923,9 @@ impl ZhenxinApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if let Change::Season(change) = &change {
+            self.validate_season_change(change)?;
+        }
         if !self.check_admin_target(&change) {
             return Err("操作目标已变更，请刷新后重试".into());
         }
@@ -894,6 +966,9 @@ impl ZhenxinApp {
         if !self.check_admin_target(change) {
             return Err("目标已失效，请取消并刷新".into());
         }
+        if let Change::Season(change) = change {
+            self.validate_season_change(change)?;
+        }
         let reason = if change.requires_reason() {
             checked_reason(&self.admin_v2.reason.read(cx).value())?
         } else {
@@ -906,23 +981,19 @@ impl ZhenxinApp {
         let op = match change {
             Change::Start(cfg) => Op::Start(cfg, reason),
             Change::StartV3(cfg) => Op::StartV3(cfg, reason),
-            Change::Publish(id) => {
-                let rule = self
-                    .admin_v2
-                    .focus
-                    .as_ref()
-                    .map(|f| f.run.rule_version.clone())
-                    .ok_or("未取得发布批次")?;
-                Op::Publish(id, rule, reason)
+            Change::Publish(_) => {
+                let f = self.admin_v2.focus.as_ref().ok_or("未取得发布批次")?;
+                f.publish_op(reason)
             }
             Change::Rollback(id) => {
-                let algorithm = self
-                    .admin_v2
-                    .focus
-                    .as_ref()
-                    .and_then(|f| rule_algorithm(&f.run.rule_version))
-                    .ok_or("不支持回退目标的评分规则")?;
-                Op::Rollback(id, algorithm, reason)
+                let f = self.admin_v2.focus.as_ref().ok_or("未取得回退批次")?;
+                let algorithm =
+                    rule_algorithm(&f.run.rule_version).ok_or("不支持回退目标的评分规则")?;
+                Op::Rollback(id, algorithm, reason, f.diff_has_seasons())
+            }
+            Change::Season(change) => {
+                self.admin_v2.projection = None;
+                Op::SeasonChange(change, reason)
             }
             Change::Decision(game, decision) => Op::Decision(game, decision, reason),
             Change::Identity(game, slot, subject, _) => Op::Identity(game, slot, subject, reason),
@@ -957,6 +1028,14 @@ impl ZhenxinApp {
         };
         self.send_admin(op);
         Ok(())
+    }
+
+    fn validate_season_change(&self, change: &SeasonChange) -> Result<(), String> {
+        change.validate(
+            &self.admin_v2.seasons,
+            self.admin_v2.projection.as_ref(),
+            seasons::now(),
+        )
     }
 
     fn admin_action(
@@ -1018,6 +1097,43 @@ impl ZhenxinApp {
                 self.admin_feedback = None;
                 self.send_admin(Op::PrepareV3);
             }
+            Action::PreviewSeason
+            | Action::ScheduleSeason
+            | Action::CancelSeasonSchedule
+            | Action::ProjectSeason => {
+                if self.admin_v2.tab != Tab::Seasons || self.admin_v2.loading {
+                    return Err("请先加载赛季数据".into());
+                }
+                let state = &self.admin_v2;
+                let target = state.seasons.target().cloned().ok_or("请先加载赛季数据")?;
+                let change = match action {
+                    Action::PreviewSeason => SeasonChange::Preview {
+                        target,
+                        start: seasons::read_start(&state.season_start.read(cx).value())?,
+                        end: seasons::read_end(&state.season_end.read(cx).value())?,
+                    },
+                    Action::ScheduleSeason => SeasonChange::Schedule {
+                        target,
+                        end: Some(
+                            seasons::read_end(&state.season_end.read(cx).value())?
+                                .ok_or("请填写计划结束时间；如需取消，请用“取消计划结束”")?,
+                        ),
+                    },
+                    Action::CancelSeasonSchedule => SeasonChange::Schedule { target, end: None },
+                    Action::ProjectSeason => {
+                        if state.seasons.running(seasons::now()).is_none() {
+                            return Err("当前没有可结算的正式赛季，请刷新".into());
+                        }
+                        self.admin_v2.projection = None;
+                        self.admin_v2.page = 0;
+                        self.admin_feedback = None;
+                        self.send_admin(Op::SeasonProjection(target));
+                        return Ok(());
+                    }
+                    _ => unreachable!(),
+                };
+                self.ask_admin(Change::Season(change), window, cx)?;
+            }
             Action::Inspect(id) => {
                 self.admin_feedback = None;
                 self.admin_v2.page = 0;
@@ -1052,6 +1168,9 @@ impl ZhenxinApp {
             Action::Confirm => self.confirm_admin(cx)?,
             Action::Cancel => {
                 self.admin_v2.confirm = None;
+                if self.admin_v2.projection.take().is_some() {
+                    self.admin_v2.page = 0;
+                }
                 self.admin_v2.session_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                 self.admin_feedback = None;
             }
@@ -1168,6 +1287,8 @@ impl ZhenxinApp {
                         self.admin_v2.clear_list(Tab::Runs);
                     } else if writing && self.admin_v2.tab == Tab::Rules {
                         self.admin_v2.clear_list(Tab::Rules);
+                    } else if self.admin_v2.tab == Tab::Seasons {
+                        self.admin_v2.clear_list(Tab::Seasons);
                     }
                     self.admin_v2.detail_fresh = false;
                 }
@@ -1196,6 +1317,36 @@ impl ZhenxinApp {
                     .unwrap_or_default();
                 self.admin_v2.load_rule(cfg, window, cx);
                 self.admin_v2.rules = rules;
+            }
+            Reply::Seasons(data) => {
+                let (start, end) = data.current().map_or((None, None), |s| {
+                    if s.id == 0 {
+                        (s.end_ms, s.scheduled_end_ms)
+                    } else {
+                        (None, s.end_ms)
+                    }
+                });
+                set(
+                    &self.admin_v2.season_start,
+                    start.map(seasons::beijing_time).unwrap_or_default(),
+                    window,
+                    cx,
+                );
+                set(
+                    &self.admin_v2.season_end,
+                    end.map(seasons::beijing_time).unwrap_or_default(),
+                    window,
+                    cx,
+                );
+                self.admin_v2.seasons = data;
+            }
+            Reply::SeasonProjection(projection) => {
+                let change = Change::Season(SeasonChange::End(projection.target.clone()));
+                self.admin_v2.projection = Some(projection);
+                if let Err(err) = self.ask_admin(change, window, cx) {
+                    self.admin_v2.projection = None;
+                    self.admin_feedback = Some((false, err));
+                }
             }
             Reply::Guests(mut guests) => {
                 // 单局临时身份不能在另一局复用。
@@ -1270,12 +1421,17 @@ impl ZhenxinApp {
                 }
             }
             Reply::Published(run) => {
+                let tab = if self.admin_v2.tab == Tab::Seasons {
+                    Tab::Seasons
+                } else {
+                    Tab::Runs
+                };
                 self.admin_feedback =
                     Some((true, format!("已发布 {} · 正在同步正式榜与战绩", run.id)));
                 // 名单返回后，按新批次统一刷新战绩；不要先用旧名单发战绩请求。
                 self.roster.loading = true;
                 self.runtime.send(AppCommand::RefreshRoster);
-                self.admin_tab(Tab::Runs);
+                self.admin_tab(tab);
             }
         }
     }
@@ -1503,6 +1659,14 @@ mod tests {
         let duration = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(720));
         let server_duration = duration.clone();
         let app = Router::new()
+            .route("/api/v2/roster", get(|| async {
+                Json(zhenxin_core::RosterResponse {
+                    api_version: zhenxin_core::API_VERSION,
+                    run_id: "synthetic-base".into(),
+                    rule_version: "rating-v2.2".into(),
+                    ..Default::default()
+                })
+            }))
             .route("/api/v2/admin/rating-rules", get(move || async move {
                 Json(json!([
                     {"id": "rating-v3.0", "active": false, "config": {"minDurationSecs": 420}},
@@ -1513,6 +1677,7 @@ mod tests {
                 "/api/v2/admin/rating-runs",
                 post(|Json(body): Json<Value>| async move {
                     assert_eq!(body.get("ratingProtocol"), Some(&json!(3)));
+                    assert!(body.get("seasonProtocol").is_none());
                     assert_eq!(body.get("reason"), Some(&json!("试算")));
                     assert_eq!(body["config"]["algorithm"], "v3");
                     assert_eq!(body["config"]["minDurationSecs"], 720);
@@ -1544,6 +1709,10 @@ mod tests {
         let client = ServerClient::loopback(listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+        assert!(matches!(
+            request(&client, Op::List(Tab::Seasons)).await,
+            Ok(Reply::Seasons(SeasonData::Unsupported))
+        ));
         let Reply::PreparedV3(config) = request(&client, Op::PrepareV3).await.unwrap() else {
             panic!("未返回继承的第五版规则");
         };
@@ -1564,6 +1733,7 @@ mod tests {
                 "synthetic-candidate".into(),
                 "rating-v3.0".into(),
                 "发布".into(),
+                false,
             ),
         )
         .await
@@ -1571,11 +1741,145 @@ mod tests {
         assert!(matches!(publish, Reply::Published(r) if r.active));
         let rollback = request(
             &client,
-            Op::Rollback("old-v2".into(), RatingAlgorithm::V2, "回退".into()),
+            Op::Rollback("old-v2".into(), RatingAlgorithm::V2, "回退".into(), false),
         )
         .await
         .unwrap();
         assert!(matches!(rollback, Reply::Run(r) if r.id == "synthetic-rollback" && !r.active));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn first_season_preview_uses_official_run_and_candidate_diff_drives_publish_protocol() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::Value;
+        use zhenxin_core::{RosterResponse, Season, SeasonSummary, API_VERSION};
+
+        let app = Router::new()
+            .route("/api/v2/seasons", get(|| async { Json(Vec::<SeasonSummary>::new()) }))
+            .route("/api/v2/roster", get(|| async { Json(RosterResponse {
+                api_version: API_VERSION, run_id: "synthetic-base".into(), rule_version: "rating-v3.0".into(), ..Default::default()
+            }) }))
+            .route("/api/v2/admin/seasons/preview", post(|Json(body): Json<Value>| async move {
+                assert_eq!(body, json!({"startMs": 2_000, "endMs": null, "runId": "synthetic-base", "reason": "首季", "ratingProtocol": 3, "seasonProtocol": 1}));
+                Json(RatingRun { rule_version: "rating-v3.0".into(), ..run("ready") })
+            }))
+            .route("/api/v2/admin/rating-runs/synthetic-candidate/diff", get(|| async { Json(RunDiff {
+                v3: Some(Default::default()),
+                seasons: vec![SeasonSummary { season: Season { id: 0, end_ms: Some(2_000), ..Default::default() }, ..Default::default() }],
+                ..Default::default()
+            }) }))
+            .route("/api/v2/admin/rating-runs/synthetic-candidate/publish", post(|Json(body): Json<Value>| async move {
+                assert_eq!(body, json!({"reason": "发布首季", "ratingProtocol": 3, "seasonProtocol": 1}));
+                Json(RatingRun { active: true, rule_version: "rating-v3.0".into(), ..run("published") })
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ServerClient::loopback(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let Reply::Seasons(data) = request(&client, Op::List(Tab::Seasons)).await.unwrap() else {
+            panic!("未取得赛季数据")
+        };
+        assert!(data.current().is_none());
+        let target = data.target().unwrap().clone();
+        let Reply::Run(run) = request(
+            &client,
+            Op::SeasonChange(
+                SeasonChange::Preview {
+                    target,
+                    start: 2_000,
+                    end: None,
+                },
+                "首季".into(),
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!("未取得候选")
+        };
+        let id = run.id.clone();
+        let mut focus = Focus {
+            run: *run,
+            diff: None,
+        };
+        assert!(!focus.publishable(&id));
+        let Reply::Diff(id, diff) = request(&client, Op::Diff(id)).await.unwrap() else {
+            panic!("未取得差异")
+        };
+        focus.accept_diff(&id, diff);
+        assert!(focus.publishable(&id));
+        assert!(
+            matches!(request(&client, focus.publish_op("发布首季".into())).await, Ok(Reply::Published(r)) if r.id == id && r.active)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn active_seasons_send_protocol_for_trials_and_rollback() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::Value;
+
+        let app = Router::new()
+            .route(
+                "/api/v2/roster",
+                get(|| async {
+                    Json(zhenxin_core::RosterResponse {
+                        api_version: zhenxin_core::API_VERSION,
+                        run_id: "synthetic-base".into(),
+                        rule_version: "rating-v3.0".into(),
+                        seasons: vec![Default::default()],
+                        season_id: Some(0),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/api/v2/admin/rating-runs",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(
+                        body,
+                        json!({"reason": "试算", "ratingProtocol": 3, "seasonProtocol": 1})
+                    );
+                    Json(RatingRun {
+                        rule_version: "rating-v3.0".into(),
+                        ..run("queued")
+                    })
+                }),
+            )
+            .route(
+                "/api/v2/admin/rating-runs/older/rollback",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(
+                        body,
+                        json!({"reason": "回退", "ratingProtocol": 3, "seasonProtocol": 1})
+                    );
+                    Json(RatingRun {
+                        rule_version: "rating-v3.0".into(),
+                        ..run("ready")
+                    })
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ServerClient::loopback(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(matches!(
+            request(&client, Op::Start(None, "试算".into())).await,
+            Ok(Reply::Run(_))
+        ));
+        assert!(matches!(
+            request(
+                &client,
+                Op::Rollback("older".into(), RatingAlgorithm::V3, "回退".into(), false)
+            )
+            .await,
+            Ok(Reply::Run(_))
+        ));
         server.abort();
     }
 
@@ -1667,7 +1971,7 @@ mod tests {
         values[0] = "419".into();
         assert!(parse_fields(values, &base).is_err());
         assert_eq!(
-            rating_body("试算", None),
+            rating_body("试算", None, false),
             json!({"reason": "试算", "ratingProtocol": 3})
         );
     }

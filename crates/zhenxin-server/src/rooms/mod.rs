@@ -448,6 +448,13 @@ async fn share(
         Ok(None)
     })?;
     if let Some(info) = cached {
+        // 换季或联动重算后，幂等重试也不能继续发布先前批次的分队方案。
+        let current = rooms.db.read(db::active).await?;
+        if req.request.run_id != current.id
+            || req.request.roster_revision != current.roster_revision
+        {
+            return Err(ApiError::Conflict);
+        }
         return Ok(info);
     }
     let permit = rooms

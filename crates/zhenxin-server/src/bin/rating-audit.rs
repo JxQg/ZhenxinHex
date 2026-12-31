@@ -34,7 +34,9 @@ fn main() -> ExitCode {
     {
         return ExitCode::FAILURE;
     }
-    if report["v1_verification"]["consistent"] == false {
+    if report["v1_verification"]["consistent"] == false
+        || report["season_verification"]["consistent"] == false
+    {
         ExitCode::from(3)
     } else {
         ExitCode::SUCCESS

@@ -1052,6 +1052,7 @@ mod tests {
         assert!(resolved_room_members(&room).is_empty());
         room.live_publication = Some(RosterPublication {
             run_id: "r1".into(),
+            season_id: None,
             rule_version: "rating-v2".into(),
             roster_revision: 1,
         });

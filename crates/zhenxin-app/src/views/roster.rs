@@ -102,6 +102,7 @@ pub struct RosterCallbacks {
 #[allow(clippy::too_many_arguments)]
 pub fn render_roster_view(
     roster: &RosterState,
+    historical: bool,
     expanded_player_id: Option<&str>,
     selected_player_id: Option<&str>,
     search_keyword: &str,
@@ -165,7 +166,7 @@ pub fn render_roster_view(
                     palette.accent,
                     badge_fs,
                 ))
-                .when(!roster.pending_puuids.is_empty(), |el| {
+                .when(!historical && !roster.pending_puuids.is_empty(), |el| {
                     let count = roster.pending_puuids.len();
                     el.child(
                         div()
@@ -266,24 +267,26 @@ pub fn render_roster_view(
                     density,
                     move |w, cx| on_refresh(w, cx),
                 ))
-                .child(action_btn(
-                    "ros-sync-all-btn",
-                    if sync_running {
-                        "同步中..."
-                    } else {
-                        "一键同步全名单"
-                    },
-                    palette.accent,
-                    palette.accent_fg,
-                    palette.accent_hover,
-                    palette.accent,
-                    density,
-                    move |w, cx| {
-                        if !sync_running {
-                            on_sync(w, cx);
-                        }
-                    },
-                )),
+                .when(!historical, |el| {
+                    el.child(action_btn(
+                        "ros-sync-all-btn",
+                        if sync_running {
+                            "同步中..."
+                        } else {
+                            "一键同步全名单"
+                        },
+                        palette.accent,
+                        palette.accent_fg,
+                        palette.accent_hover,
+                        palette.accent,
+                        density,
+                        move |w, cx| {
+                            if !sync_running {
+                                on_sync(w, cx);
+                            }
+                        },
+                    ))
+                }),
         );
 
     let mut root = div()
@@ -769,6 +772,14 @@ fn render_player_row(
             .flex()
             .flex_col()
             .gap(px(6.0))
+            .when_some(super::seasons::season_rating_text(&p.rating), |el, text| {
+                el.child(
+                    div()
+                        .text_color(palette.text_secondary)
+                        .text_size(px(density.fs_xs))
+                        .child(text),
+                )
+            })
             .children(p.accounts.iter().enumerate().map(|(i, acc)| {
                 let label = if acc.tag_line.is_empty() {
                     acc.game_name.clone()

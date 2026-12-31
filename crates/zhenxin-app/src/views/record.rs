@@ -50,6 +50,7 @@ pub struct RecordCallbacks {
 #[allow(clippy::too_many_arguments)]
 pub fn render_record_view(
     state: &RecordViewState,
+    season_picker: Option<Div>,
     insights: &crate::insights::Insights,
     icon_cache: &HashMap<String, Arc<RenderImage>>,
     catalog: &GameAssetCatalog,
@@ -62,7 +63,12 @@ pub fn render_record_view(
     density: DensityMetrics,
     cb: RecordCallbacks,
 ) -> Div {
-    let mut root = div().w_full().flex().flex_col().gap(px(density.gap));
+    let mut root = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(density.gap))
+        .children(season_picker);
     let badge_fs = (density.fs_xs - 0.5).max(10.0);
 
     if let Some(err) = &state.error {
@@ -190,21 +196,52 @@ pub fn render_record_view(
         );
     };
 
-    root = root.child(render_hero_card(
-        record,
-        state.sample_limit,
-        state.champion_filter,
-        state.rated_only,
-        icon_cache,
-        catalog,
-        palette,
-        density,
-        cb.on_sync_self.clone(),
-        cb.on_filter_champion.clone(),
-    ));
-    if let Some(me) =
-        lcu_summoner.filter(|me| !record.player.accounts.iter().any(|a| a.puuid == me.puuid))
-    {
+    let preseason = record.season_id == Some(crate::seasons::PRESEASON);
+    root = if preseason {
+        root.child(
+            card(palette, density)
+                .child(section_title(
+                    record.player.display_name.clone(),
+                    palette,
+                    density,
+                ))
+                .child(
+                    div()
+                        .text_color(palette.text_muted)
+                        .text_size(px(density.fs_sm))
+                        .child("预赛季 · 仅供复盘，不显示正式能力与赛季统计"),
+                ),
+        )
+    } else {
+        root.child(render_hero_card(
+            record,
+            state.sample_limit,
+            state.champion_filter,
+            state.rated_only,
+            icon_cache,
+            catalog,
+            palette,
+            density,
+            cb.on_sync_self.clone(),
+            cb.on_filter_champion.clone(),
+        ))
+    };
+    let matchup_load = match state.season_id {
+        None => Some(&insights.matchups),
+        id if id == insights.matchup_season_id => Some(&insights.historical_matchups),
+        _ => None,
+    };
+    if let (Some(me), Some(matchup_load)) = (
+        lcu_summoner
+            .filter(|me| !preseason && !record.player.accounts.iter().any(|a| a.puuid == me.puuid)),
+        matchup_load,
+    ) {
+        let matchup = matchup_load.data.as_ref().filter(|data| {
+            data.season_id == record.season_id
+                && data.run_id == record.run_id
+                && data.rule_version == record.rule_version
+                && data.roster_revision == record.roster_revision
+        });
         let mut line = card(palette, density)
             .py_2()
             .flex()
@@ -214,13 +251,17 @@ pub fn render_record_view(
             .text_size(px(density.fs_sm))
             .text_color(palette.text_secondary)
             .child(format!("敌友胜率 · 我的账号：{}", me.full_name()));
-        line = if let Some(peer) = insights.peer(&record.player.id, true) {
+        line = if let Some(peer) = matchup.and_then(|data| {
+            data.players
+                .iter()
+                .find(|peer| peer.player_id.as_deref() == Some(record.player.id.as_str()))
+        }) {
             line.child(super::insights::matchup_line(peer, palette, density))
-        } else if insights.matchups.data.is_some() {
+        } else if matchup.is_some() {
             line.child("暂无共同计分局")
-        } else if let Some(error) = &insights.matchups.error {
+        } else if let Some(error) = &matchup_load.error {
             line.child(error.message.clone())
-        } else if insights.matchups.loading {
+        } else if matchup_load.loading {
             line.child("正在加载…")
         } else {
             line.child("暂无数据")
@@ -578,6 +619,9 @@ fn render_hero_card(
                     rating.svp_count
                 ))
                 .child(rating_summary(rating, v3))
+                .when_some(super::seasons::season_rating_text(rating), |el, text| {
+                    el.child(text)
+                })
                 .when(v3, |el| {
                     el.child(div().text_color(palette.text_muted).child(V3_MEDAL_NOTE))
                 })
@@ -619,6 +663,7 @@ fn render_hero_card(
         .child(render_compact_trend(
             &record.entries,
             sample_limit,
+            rating.season_start_score,
             v3,
             palette,
             density,
@@ -722,10 +767,12 @@ fn trend_window(entries: &[RatingEntry], limit: usize) -> &[RatingEntry] {
 fn render_compact_trend(
     entries: &[RatingEntry],
     sample_limit: usize,
+    season_start_score: Option<i32>,
     v3: bool,
     palette: Palette,
     density: DensityMetrics,
 ) -> Div {
+    let total_entries = entries.len();
     let entries = trend_window(entries, sample_limit);
     let mut charts = div()
         .flex()
@@ -734,11 +781,14 @@ fn render_compact_trend(
         .text_size(px(density.fs_xs))
         .text_color(palette.text_muted);
     if entries.is_empty() {
-        return charts.child("暂无计分对局，无法显示能力与贡献趋势");
+        return charts.child(season_start_score.map_or_else(
+            || "暂无计分对局，无法显示能力与贡献趋势".into(),
+            |score| format!("赛季起始 {score} · 暂无计分对局"),
+        ));
     }
     let chart_h = if density.is_compact { 54.0 } else { 66.0 };
     for personal in [false, true] {
-        let points: Vec<_> = entries
+        let mut points: Vec<_> = entries
             .iter()
             .rev()
             .filter_map(|e| {
@@ -760,6 +810,12 @@ fn render_compact_trend(
             charts = charts.child("本窗口暂无个人贡献分");
             continue;
         };
+        let last_value = last.1;
+        if let Some(start) =
+            season_start_score.filter(|_| !personal && entries.len() == total_entries)
+        {
+            points.insert(0, (0, f64::from(start), 0, String::new(), 0));
+        }
         let (id, title, color, domain, label) = if personal {
             (
                 "rec-contribution",
@@ -770,19 +826,19 @@ fn render_compact_trend(
                     "有分 {} / {} 场 · 最近有分 {}",
                     points.len(),
                     entries.len(),
-                    contribution_value(last.1, v3)
+                    contribution_value(last_value, v3)
                 ),
             )
         } else {
-            let (lo, hi) = points
-                .iter()
-                .fold((last.1, last.1), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+            let (lo, hi) = points.iter().fold((last_value, last_value), |(lo, hi), p| {
+                (lo.min(p.1), hi.max(p.1))
+            });
             (
                 "rec-ability",
                 "赛后能力",
                 palette.blue,
                 (lo - 8.0, hi + 8.0),
-                format!("{} 场 · 最近 {:.0} 分", points.len(), last.1),
+                format!("{} 场 · 最近 {:.0} 分", entries.len(), last_value),
             )
         };
         let dots = points.len() <= 12;
@@ -801,7 +857,13 @@ fn render_compact_trend(
             .linear()
             .stroke(color)
             .appear(false)
-            .tooltip_title(|p| format!("{} · {} #{}", format_timestamp(p.0), p.3, p.4).into())
+            .tooltip_title(|p| {
+                if p.3.is_empty() {
+                    "赛季起始".into()
+                } else {
+                    format!("{} · {} #{}", format_timestamp(p.0), p.3, p.4).into()
+                }
+            })
             .tooltip_value(move |p, value| {
                 if personal && v3 {
                     format!("{value:.3}").into()
@@ -860,7 +922,8 @@ fn render_match_list(
         &[]
     };
 
-    let rated_only = state.rated_only;
+    let preseason = record.season_id == Some(crate::seasons::PRESEASON);
+    let rated_only = state.rated_only && !preseason;
     let toggle_label = if rated_only {
         "✓ 只看自定义"
     } else {
@@ -883,89 +946,95 @@ fn render_match_list(
                 .gap_2()
                 .flex_wrap()
                 .child(section_title("历史战绩", palette, density))
-                .child(
-                    div()
-                        .id("rec-rated-only-toggle")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(density.radius))
-                        .text_size(px(density.fs_xs))
-                        .font_weight(if rated_only {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if rated_only {
-                            palette.accent
-                        } else {
-                            palette.border
-                        })
-                        .bg(if rated_only {
-                            palette.accent_soft
-                        } else {
-                            palette.bg_elevated
-                        })
-                        .text_color(if rated_only {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        })
-                        .hover(|s| s.bg(palette.bg_hover))
-                        .tooltip(|w, cx| {
-                            Tooltip::new("过滤未计分与待审核对局，仅显示已计入能力分的自定义内战")
-                                .build(w, cx)
-                        })
-                        .on_click(move |_, w, cx| on_toggle_rated_only(!rated_only, w, cx))
-                        .child(toggle_label),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child("计分统计与趋势")
-                .children(
-                    [
-                        (20_usize, "近20"),
-                        (50, "近50"),
-                        (100, "近100"),
-                        (0, "全部"),
-                    ]
-                    .into_iter()
-                    .map(|(limit, label)| {
-                        let active = state.sample_limit == limit;
-                        let on_pick = on_select_sample.clone();
+                .when(!preseason, |el| {
+                    el.child(
                         div()
-                            .id(("rec-win", limit))
+                            .id("rec-rated-only-toggle")
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(density.radius))
                             .text_size(px(density.fs_xs))
+                            .font_weight(if rated_only {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .cursor_pointer()
-                            .bg(if active {
-                                palette.accent_soft
-                            } else {
-                                palette.bg_elevated
-                            })
-                            .text_color(if active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            })
                             .border_1()
-                            .border_color(if active {
+                            .border_color(if rated_only {
                                 palette.accent
                             } else {
                                 palette.border
                             })
-                            .on_click(move |_, w, cx| on_pick(limit, w, cx))
-                            .child(label)
-                    }),
-                ),
-        );
+                            .bg(if rated_only {
+                                palette.accent_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .text_color(if rated_only {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            })
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(
+                                    "过滤未计分与待审核对局，仅显示已计入能力分的自定义内战",
+                                )
+                                .build(w, cx)
+                            })
+                            .on_click(move |_, w, cx| on_toggle_rated_only(!rated_only, w, cx))
+                            .child(toggle_label),
+                    )
+                }),
+        )
+        .when(!preseason, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child("计分统计与趋势")
+                    .children(
+                        [
+                            (20_usize, "近20"),
+                            (50, "近50"),
+                            (100, "近100"),
+                            (0, "全部"),
+                        ]
+                        .into_iter()
+                        .map(|(limit, label)| {
+                            let active = state.sample_limit == limit;
+                            let on_pick = on_select_sample.clone();
+                            div()
+                                .id(("rec-win", limit))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(density.radius))
+                                .text_size(px(density.fs_xs))
+                                .cursor_pointer()
+                                .bg(if active {
+                                    palette.accent_soft
+                                } else {
+                                    palette.bg_elevated
+                                })
+                                .text_color(if active {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .on_click(move |_, w, cx| on_pick(limit, w, cx))
+                                .child(label)
+                        }),
+                    ),
+            )
+        });
 
     let on_filter_all = on_filter_champion.clone();
     let active_overflow = state.champion_filter.and_then(|cid| {
@@ -1399,7 +1468,17 @@ fn render_match_row(
                                         .text_color(palette.text_primary)
                                         .child(catalog.champion_name(p.champion_id)),
                                 )
-                                .child(status_badge(m.rating_status, palette, badge_fs))
+                                .when_some(m.season_id, |el, id| {
+                                    el.child(badge_pill_sized(
+                                        crate::seasons::season_label(id),
+                                        palette.bg_elevated,
+                                        palette.text_secondary,
+                                        badge_fs,
+                                    ))
+                                })
+                                .when(m.season_id != Some(crate::seasons::PRESEASON), |el| {
+                                    el.child(status_badge(m.rating_status, palette, badge_fs))
+                                })
                                 .when_some(fields.badge, |el, badge| {
                                     let (bg, fg) = match badge {
                                         "MVP" => (palette.amber_soft, palette.amber),
@@ -1484,27 +1563,29 @@ fn render_match_row(
                                 .child("贡献"),
                         ),
                 )
-                .child(
-                    div()
-                        .w(px(50.0))
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .text_size(px(density.fs_base))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(delta_color)
-                        .child(delta_text)
-                        .child(
-                            div()
-                                .text_size(px(badge_fs))
-                                .text_color(palette.text_muted)
-                                .child(
-                                    fields
-                                        .score_after
-                                        .map_or_else(|| "能力分".into(), |s| format!("{s} 分")),
-                                ),
-                        ),
-                ),
+                .when(m.season_id != Some(crate::seasons::PRESEASON), |el| {
+                    el.child(
+                        div()
+                            .w(px(50.0))
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .text_size(px(density.fs_base))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(delta_color)
+                            .child(delta_text)
+                            .child(
+                                div()
+                                    .text_size(px(badge_fs))
+                                    .text_color(palette.text_muted)
+                                    .child(
+                                        fields
+                                            .score_after
+                                            .map_or_else(|| "能力分".into(), |s| format!("{s} 分")),
+                                    ),
+                            ),
+                    )
+                }),
         )
 }
 
@@ -1526,9 +1607,12 @@ struct MatchRatingFields<'a> {
 }
 
 fn match_rating_fields(m: &PlayerMatchSummary) -> MatchRatingFields<'_> {
-    let (delta, score_after) = match m.rating_status {
-        RatingStatus::Rated => (m.delta, m.score_after),
-        RatingStatus::Review | RatingStatus::Archived => (None, None),
+    let (delta, score_after) = if m.rating_status == RatingStatus::Rated
+        && m.season_id != Some(crate::seasons::PRESEASON)
+    {
+        (m.delta, m.score_after)
+    } else {
+        (None, None)
     };
     MatchRatingFields {
         contribution: m.contribution_score,
@@ -1632,6 +1716,21 @@ mod tests {
             (fields.badge, fields.delta, fields.score_after),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn preseason_replay_never_shows_ability_delta_or_score_after() {
+        let row = PlayerMatchSummary {
+            season_id: Some(crate::seasons::PRESEASON),
+            rating_status: RatingStatus::Rated,
+            delta: Some(20),
+            score_after: Some(1520),
+            contribution_score: Some(7.0),
+            ..Default::default()
+        };
+        let fields = match_rating_fields(&row);
+        assert_eq!((fields.delta, fields.score_after), (None, None));
+        assert_eq!(fields.contribution, Some(7.0));
     }
 
     #[test]

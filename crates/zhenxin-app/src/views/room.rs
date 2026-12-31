@@ -77,8 +77,16 @@ pub fn render_room_view(
     let on_copy = cb.on_copy_plan.clone();
     let on_publish = cb.on_publish_plan.clone();
     let current = community.current();
-    let shared =
-        current.and_then(|room| room.plan.as_ref().filter(|plan| plan.round == room.round));
+    let shared = current.and_then(|room| {
+        room.plan
+            .as_ref()
+            .filter(|plan| plan.round == room.round && Community::plan_is_current(roster, plan))
+    });
+    let stale_plan = current.is_some_and(|room| {
+        room.plan.as_ref().is_some_and(|plan| {
+            plan.round == room.round && !Community::plan_is_current(roster, plan)
+        })
+    });
     let can_publish = !community.unsupported
         && community.is_host
         && community.can_publish
@@ -255,6 +263,9 @@ pub fn render_room_view(
         .text_color(palette.text_muted);
     if !online {
         info = info.child("名单未经在线核实 · 仅供查看和选人，联网刷新后可计算方案");
+    }
+    if stale_plan && online {
+        info = info.child("共享方案已过期，请使用当前评分批次重新分队。");
     }
     if !roster.run_id.is_empty() {
         info = info.child(format!(

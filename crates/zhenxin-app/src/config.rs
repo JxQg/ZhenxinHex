@@ -553,6 +553,8 @@ struct CachedRosterEnvelope {
     run_id: String,
     rule_version: String,
     roster_revision: i64,
+    #[serde(default)]
+    season_id: Option<i64>,
     cached_at: i64,
     roster: RosterResponse,
 }
@@ -567,6 +569,10 @@ pub fn valid_roster_version(roster: &RosterResponse) -> bool {
         && !roster.rule_version.trim().is_empty()
 }
 
+pub fn valid_current_roster(roster: &RosterResponse) -> bool {
+    valid_roster_version(roster) && roster.season_id == roster.seasons.last().map(|s| s.season.id)
+}
+
 impl CachedRosterEnvelope {
     fn new(server_url: String, roster: &RosterResponse) -> Self {
         Self {
@@ -575,6 +581,7 @@ impl CachedRosterEnvelope {
             run_id: roster.run_id.clone(),
             rule_version: roster.rule_version.clone(),
             roster_revision: roster.roster_revision,
+            season_id: roster.season_id,
             cached_at: chrono::Utc::now().timestamp_millis(),
             roster: roster.clone(),
         }
@@ -582,11 +589,12 @@ impl CachedRosterEnvelope {
 
     fn into_roster(self, key: &str) -> Option<RosterResponse> {
         (normalize_server_key(&self.server_url) == key
-            && valid_roster_version(&self.roster)
+            && valid_current_roster(&self.roster)
             && self.api_version == self.roster.api_version
             && self.run_id == self.roster.run_id
             && self.rule_version == self.roster.rule_version
-            && self.roster_revision == self.roster.roster_revision)
+            && self.roster_revision == self.roster.roster_revision
+            && self.season_id == self.roster.season_id)
             .then_some(self.roster)
     }
 }
@@ -612,8 +620,8 @@ pub fn save_roster_cache(server_url: &str, roster: &RosterResponse) -> Result<()
     fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let path = roster_cache_path();
     let tmp = path.with_extension("json.tmp");
-    if !valid_roster_version(roster) {
-        return Err("拒绝保存缺少 V2 批次信息的名单".into());
+    if !valid_current_roster(roster) {
+        return Err("拒绝将历史赛季或无效批次保存为当前名单".into());
     }
     let env = CachedRosterEnvelope::new(key, roster);
     let json =
@@ -792,5 +800,44 @@ mod tests {
         assert!(stale.into_roster(server).is_none());
         let legacy = serde_json::json!({"serverUrl":server, "roster":roster});
         assert!(serde_json::from_value::<CachedRosterEnvelope>(legacy).is_err());
+    }
+
+    #[test]
+    fn roster_cache_persists_only_the_current_season() {
+        let server = "https://server.invalid";
+        let mut roster = RosterResponse {
+            api_version: zhenxin_core::API_VERSION,
+            run_id: "current".into(),
+            rule_version: "v3".into(),
+            ..Default::default()
+        };
+        let old = serde_json::to_value(CachedRosterEnvelope::new(server.into(), &roster)).unwrap();
+        let mut without_season = old;
+        without_season.as_object_mut().unwrap().remove("seasonId");
+        let old: CachedRosterEnvelope = serde_json::from_value(without_season).unwrap();
+        assert_eq!(old.into_roster(server), Some(roster.clone()));
+
+        roster.seasons = [0, 1, 2]
+            .map(|id| zhenxin_core::SeasonSummary {
+                season: zhenxin_core::Season {
+                    id,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .to_vec();
+        roster.season_id = Some(2);
+        let current = CachedRosterEnvelope::new(server.into(), &roster);
+        assert_eq!(current.clone().into_roster(server), Some(roster.clone()));
+        let mut stale = current;
+        stale.season_id = Some(1);
+        assert!(stale.into_roster(server).is_none());
+        roster.season_id = Some(1);
+        assert!(CachedRosterEnvelope::new(server.into(), &roster)
+            .into_roster(server)
+            .is_none());
+        roster.seasons.truncate(1);
+        roster.season_id = Some(0);
+        assert!(valid_current_roster(&roster));
     }
 }

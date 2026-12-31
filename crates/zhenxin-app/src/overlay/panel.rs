@@ -285,6 +285,12 @@ impl Panel {
         let detail = &r.detail;
         let game = &detail.match_data;
         let decision = &detail.decision;
+        let preseason = detail.season_id == Some(crate::seasons::PRESEASON);
+        let rating_status = if preseason {
+            RatingStatus::Archived
+        } else {
+            decision.status
+        };
         let v3 = is_v3(&detail.rule_version);
         let key = (game.platform_id.clone(), game.game_id);
         let match_key = format!("{}:{}", game.platform_id, game.game_id);
@@ -299,12 +305,18 @@ impl Panel {
             Some(false) => ("战败", p.red),
             None => ("赛后战报", p.text_primary),
         };
-        let status = match decision.status {
+        let status = match rating_status {
+            _ if preseason => "预赛季 · 仅供复盘",
             RatingStatus::Rated if v3 => "V3 · 已计分",
             RatingStatus::Rated => "已计分",
             RatingStatus::Review => "待审核",
             RatingStatus::Archived => "未计分",
         };
+        let season = detail
+            .season_id
+            .filter(|id| *id > 0)
+            .map(|id| format!("{} · ", crate::seasons::season_label(id)))
+            .unwrap_or_default();
         let clock = if r.paused {
             "已暂停".into()
         } else {
@@ -316,7 +328,7 @@ impl Panel {
                 .px(px(10.))
                 .gap(px(7.))
                 .child(title(heading).text_size(px(15.)).text_color(color))
-                .child(fill(format!("{status}  ·  {clock}")).text_color(p.text_secondary))
+                .child(fill(format!("{season}{status}  ·  {clock}")).text_color(p.text_secondary))
                 .child(self.button(
                     "detail",
                     "详情  →",
@@ -326,7 +338,7 @@ impl Panel {
                 .child(self.button("close-report", "×", Command::Finish(key, false), false)),
         );
         let mut list = div().id("results").min_h_0().flex_1().overflow_y_scroll();
-        if decision.status != RatingStatus::Rated {
+        if rating_status != RatingStatus::Rated {
             let reason = decision.explanation();
             list = list.child(
                 div()
@@ -368,12 +380,13 @@ impl Panel {
                 );
             }
             let seat = slots.get(&m.participant_id).copied();
-            let ability = match_detail::visible_ability(seat, decision.status, r.admin);
+            let ability = match_detail::visible_ability(seat, rating_status, r.admin);
             let (delta, ink) = delta_display(ability.delta, p);
             let contribution = match_detail::visible_contribution(
                 seat,
-                decision.status,
+                rating_status,
                 decision.contribution_quality,
+                preseason,
             );
             let score = match_detail::contribution_text(
                 contribution.map(|c| c.score),

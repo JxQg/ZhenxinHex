@@ -245,12 +245,18 @@ impl ServerClient {
         let roster = self
             .request_json::<RosterResponse, ()>(Method::GET, "/api/v2/roster", None, true)
             .await?;
-        if !crate::config::valid_roster_version(&roster) {
+        if !crate::config::valid_current_roster(&roster) {
             return Err(ApiError::other(
                 "服务端未返回有效 V2 名单批次，请检查客户端和服务端版本",
             ));
         }
         Ok(roster)
+    }
+
+    pub async fn get_standings(&self, season_id: i64) -> Result<RosterResponse, ApiError> {
+        let path = format!("/api/v2/seasons/{season_id}/standings");
+        self.request_json::<_, ()>(Method::GET, &path, None, true)
+            .await
     }
 
     /// 新增名单玩家及其主账号（普通成员与管理员均可调用）。
@@ -335,14 +341,17 @@ impl ServerClient {
         Ok(())
     }
 
-    pub async fn matchups(&self, puuid: String) -> Result<MatchupsResponse, ApiError> {
-        self.request_json(
-            Method::POST,
-            "/api/v2/matchups",
-            Some(&ClientAccount { puuid }),
-            true,
-        )
-        .await
+    pub async fn matchups(
+        &self,
+        puuid: String,
+        season_id: Option<i64>,
+    ) -> Result<MatchupsResponse, ApiError> {
+        let mut path = "/api/v2/matchups".to_string();
+        if let Some(id) = season_id {
+            path.push_str(&format!("?seasonId={id}"));
+        }
+        self.request_json(Method::POST, &path, Some(&ClientAccount { puuid }), true)
+            .await
     }
 
     pub async fn custom_matches(
@@ -367,6 +376,9 @@ impl ServerClient {
         if let Some(size) = query.page_size {
             path.push_str(&format!("&pageSize={size}"));
         }
+        if let Some(id) = query.season_id {
+            path.push_str(&format!("&seasonId={id}"));
+        }
         self.request_json::<_, ()>(Method::GET, &path, None, true)
             .await
     }
@@ -374,20 +386,22 @@ impl ServerClient {
     /// 查询指定玩家战绩与评分趋势（`id` 支持 `player.id` 或 `puuid`）。
     pub async fn get_player_record(
         &self,
-        id: &str,
-        champion_id: Option<i32>,
-        page: usize,
-        page_size: usize,
-        rated_only: bool,
+        key: &crate::state::RecordQueryKey,
     ) -> Result<PlayerRecordResponse, ApiError> {
-        let mut query = format!("?page={page}&page_size={page_size}");
-        if let Some(cid) = champion_id {
+        let mut query = format!("?page={}&page_size={}", key.page, key.page_size);
+        if let Some(cid) = key.champion_id {
             query.push_str(&format!("&champion_id={cid}"));
         }
-        if rated_only {
+        if key.rated_only {
             query.push_str("&rated_only=true");
         }
-        let path = format!("/api/v2/players/{}/record{query}", encode_path_segment(id));
+        if let Some(id) = key.season_id {
+            query.push_str(&format!("&seasonId={id}"));
+        }
+        let path = format!(
+            "/api/v2/players/{}/record{query}",
+            encode_path_segment(&key.player_id)
+        );
         self.request_json::<PlayerRecordResponse, ()>(Method::GET, &path, None, true)
             .await
     }

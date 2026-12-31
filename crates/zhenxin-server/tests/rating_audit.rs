@@ -312,6 +312,109 @@ fn near(value: &Value, expected: f64) {
 }
 
 #[test]
+fn season_audit_replays_the_approved_chain_and_detects_a_corrupt_opening() {
+    use zhenxin_core::{AuthRole, CreatePlayerRequest, IngestRequest};
+    use zhenxin_server::{rating_jobs, seasons, service};
+
+    let tmp = isolated_dir();
+    let path = tmp.path().join("season-audit.sqlite3");
+    let conn = migrated(&path);
+    conn.execute_batch(include_str!("../migrations/003_client_accounts.sql"))
+        .unwrap();
+    conn.execute_batch(include_str!("../migrations/004_timeline_backfill.sql"))
+        .unwrap();
+    conn.execute_batch(include_str!("../migrations/005_seasons.sql"))
+        .unwrap();
+    publication::bootstrap(&conn).unwrap();
+    let v3 = publication::rule_id(&conn, &ScoringConfig::v3()).unwrap();
+    conn.execute("UPDATE rating_runs SET rule_version=?1", [v3])
+        .unwrap();
+    for n in 0..10 {
+        service::create(
+            &conn,
+            CreatePlayerRequest {
+                display_name: subject(n),
+                puuid: account(n),
+                platform_id: "CN".into(),
+                ..Default::default()
+            },
+            AuthRole::Admin,
+        )
+        .unwrap();
+    }
+    let request = || seasons::SeasonRequest {
+        run_id: db::active(&conn).unwrap().id,
+        reason: MARKER.into(),
+        rating_protocol: 3,
+        season_protocol: 1,
+        start_ms: None,
+        end_ms: None,
+    };
+    let candidate = seasons::preview(
+        &conn,
+        seasons::SeasonRequest {
+            start_ms: Some(START),
+            ..request()
+        },
+    )
+    .unwrap();
+    rating_jobs::publish_with_seasons(&conn, &candidate.id, MARKER, Some(3), Some(1)).unwrap();
+    let matches = (1..=10)
+        .map(|n| {
+            let mut g = game(n);
+            g.platform_id = "CN".into();
+            g.participants[0].puuid = account(0);
+            for p in &mut g.participants {
+                p.platform_id = "CN".into();
+            }
+            g
+        })
+        .collect();
+    assert_eq!(
+        service::ingest(
+            &conn,
+            IngestRequest {
+                matches,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .valid_custom,
+        10
+    );
+    let active = seasons::change(&conn, 1, request(), true).unwrap();
+    close(conn);
+
+    let before = fs::read(&path).unwrap();
+    let good = run(&path);
+    assert!(good.status.success(), "{good:?}");
+    let report: Value = serde_json::from_slice(&good.stdout).unwrap();
+    assert_no_strings(&report);
+    assert_eq!(report["comparison"]["input_games"], 0);
+    assert_eq!(report["season_verification"]["consistent"], true);
+    assert_eq!(
+        report["season_verification"]["seasons"][1]["rated_games"],
+        10
+    );
+    assert_eq!(report["season_verification"]["seasons"][2]["inherited"], 10);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(conn.execute("UPDATE season_rating_snapshots SET rating_json=json_set(rating_json,'$.seasonStartScore',999)
+         WHERE run_id=?1 AND season_id=2",[active.id]).unwrap(),10);
+    close(conn);
+    let bad = run(&path);
+    assert_eq!(bad.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_no_strings(&report);
+    assert_eq!(report["season_verification"]["consistent"], false);
+    assert_eq!(
+        report["season_verification"]["seasons"][2]["opening_mismatches"],
+        10
+    );
+}
+
+#[test]
 fn cli_reports_same_cohort_and_prior_forecasts_without_writing_or_identifying_records() {
     let (tmp, path, games, rules) = fixture();
     let before = fs::read(&path).unwrap();

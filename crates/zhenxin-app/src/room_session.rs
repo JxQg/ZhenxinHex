@@ -277,6 +277,9 @@ impl State {
                     {
                         return Err("当前房间无法手动发布分队方案");
                     }
+                    if !self.lobby.accepts_plan_input(&body.request) {
+                        return Err("分队试算所属评分批次已过期，请重新试算");
+                    }
                     Work::Action(action)
                 }
                 _ => Work::Action(action),

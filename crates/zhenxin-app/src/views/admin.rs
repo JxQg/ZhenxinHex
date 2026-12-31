@@ -23,6 +23,7 @@ use zhenxin_core::{
 
 type Dispatch = Rc<dyn Fn(Action, &mut Window, &mut App)>;
 const PAGE_SIZE: usize = 12;
+mod seasons;
 
 struct Workbench<'a> {
     app: &'a ZhenxinApp,
@@ -96,6 +97,7 @@ pub(crate) fn render(
     let tabs = [
         (Tab::Runs, "历史试算"),
         (Tab::Rules, "评分规则"),
+        (Tab::Seasons, "赛季管理"),
         (Tab::Reviews, "待审内战"),
         (Tab::Guests, "访客"),
         (Tab::Players, "名单与账号"),
@@ -118,6 +120,7 @@ pub(crate) fn render(
             None => ui.runs(),
         },
         Tab::Rules => ui.rules(),
+        Tab::Seasons => ui.seasons(),
         Tab::Reviews => match &s.detail {
             Some(d) => ui.detail(d),
             None => ui.reviews(),
@@ -332,6 +335,9 @@ impl Workbench<'_> {
         ) {
             panel = panel.child(self.muted("此操作需要支持评分协议 3 的服务端。"));
         }
+        if let Change::Season(change) = change {
+            panel = self.season_confirmation(panel, change);
+        }
         if let Change::Rollback(id) = change {
             if let Some(f) = self
                 .app
@@ -359,7 +365,7 @@ impl Workbench<'_> {
                 }
             }
             panel = panel.child(self.warn("确认后将切换正式榜，所有客户端都会同步。"));
-        } else if change.requires_reason() {
+        } else if change.requires_reason() && !matches!(change, Change::Season(_)) {
             panel = panel.child(
                 self.muted("仅提交候选，不会切换正式榜。请在历史试算中核对差异并单独发布。"),
             );
@@ -398,6 +404,7 @@ impl Workbench<'_> {
             Change::Publish(_) => "确认发布",
             Change::Rollback(_) => "生成回退候选",
             Change::Start(_) | Change::StartV3(_) => "确认试算",
+            Change::Season(change) => Self::season_confirmation_label(change),
             Change::Delete(..) => "确认删除",
             Change::Unbind(..) => "确认解绑",
             _ => "提交候选",
@@ -496,6 +503,9 @@ impl Workbench<'_> {
             panel = panel
                 .child(self.summary(diff))
                 .child(self.differences(diff));
+            if r.status == "ready" && !diff.seasons.is_empty() {
+                panel = panel.child(self.muted("不发布即可保留当前正式榜。离开此页不会删除候选。"));
+            }
             if f.publishable(&r.id) {
                 panel = panel.child(self.row().child(self.primary(
                     "adm-publish",
@@ -513,7 +523,8 @@ impl Workbench<'_> {
         panel
     }
     fn summary(&self, d: &RunDiff) -> Div {
-        self.row()
+        let counts = self
+            .row()
             .child(self.badge(format!(
                 "计分场次 {} → {}",
                 d.before_matches, d.after_matches
@@ -524,7 +535,13 @@ impl Workbench<'_> {
                 d.players.len(),
                 d.matches.len()
             )))
-            .when_some(v3_coverage_text(d), |row, text| row.child(self.muted(text)))
+            .when_some(v3_coverage_text(d), |row, text| row.child(self.muted(text)));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(counts)
+            .when(!d.seasons.is_empty(), |p| p.child(self.season_diff(d)))
     }
     fn differences(&self, d: &RunDiff) -> Div {
         let len = d.players.len() + d.matches.len();
@@ -715,13 +732,17 @@ impl Workbench<'_> {
             (Some(false), "排除计分"),
             (None, "恢复自动判定"),
         ];
-        let buttons = choices.into_iter().enumerate().map(|(i, (v, label))| {
-            self.btn(
-                ("adm-decision", i),
-                label,
-                Action::Ask(Change::Decision(key.clone(), v)),
-            )
-        });
+        let buttons = choices
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (v, _))| d.season_id != Some(0) || *v != Some(true))
+            .map(|(i, (v, label))| {
+                self.btn(
+                    ("adm-decision", i),
+                    label,
+                    Action::Ask(Change::Decision(key.clone(), v)),
+                )
+            });
         let hint = "确认内战只确认归属，不绕过模式、时长、5v5 或身份校验。下方为服务端当前快照；此处不会展示待发布判定或身份，发布前请核对试算差异。";
         let status = current_rating_status(d);
         let stored_override = match d.manual_override {
@@ -826,8 +847,9 @@ impl Workbench<'_> {
                         }),
                 )
                 .child(self.muted(identity))
-                .child(self.muted(ability))
-                .child(self.muted(breakdown));
+                .when(d.season_id != Some(0), |line| {
+                    line.child(self.muted(ability)).child(self.muted(breakdown))
+                });
             if open {
                 line = line
                     .child(self.muted(format!("原始账号 PUUID：{}", p.puuid)))

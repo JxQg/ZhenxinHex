@@ -124,9 +124,14 @@ fn player_subline(
     clients: &HashSet<String>,
     palette: Palette,
     fs: f32,
+    preseason: bool,
 ) -> Div {
     let seen = has_client(player, clients);
-    let text = format_player_subline(player);
+    let text = if preseason {
+        "预赛季 · 仅供复盘".into()
+    } else {
+        format_player_subline(player)
+    };
     let tooltip = format!("任一绑定账号上报即标记。\n{CLIENT_REPORT_TIP}\n{text}");
     div()
         .flex()
@@ -154,6 +159,7 @@ fn player_subline(
 pub fn render_roster_rail(
     width: f32,
     players: &[PlayerProfile],
+    preseason: bool,
     client_puuids: &HashSet<String>,
     lcu_summoner: Option<&SummonerSnapshot>,
     selected_player_id: Option<&str>,
@@ -306,30 +312,39 @@ pub fn render_roster_rail(
                                             sub_fs,
                                         ))),
                                 )
-                                .child(player_subline(0, sp, client_puuids, palette, sub_fs)),
+                                .child(player_subline(
+                                    0,
+                                    sp,
+                                    client_puuids,
+                                    palette,
+                                    sub_fs,
+                                    preseason,
+                                )),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_size(px(density.fs_sm))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if !is_ranked {
-                                            palette.amber
-                                        } else if is_active {
-                                            palette.accent
-                                        } else {
-                                            palette.text_primary
-                                        })
-                                        .child(score_text),
-                                )
-                                .child(delta_badge(sp, palette, sub_fs)),
-                        ),
+                        .when(!preseason, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(density.fs_sm))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if !is_ranked {
+                                                palette.amber
+                                            } else if is_active {
+                                                palette.accent
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .child(score_text),
+                                    )
+                                    .child(delta_badge(sp, palette, sub_fs)),
+                            )
+                        }),
                 )
                 .child(div().mx(px(2.0)).h(px(1.0)).bg(palette.border_strong)),
         )
@@ -509,30 +524,39 @@ pub fn render_roster_rail(
                                     .truncate()
                                     .child(p.display_name.clone()),
                             )
-                            .child(player_subline(idx + 1, p, client_puuids, palette, sub_fs)),
+                            .child(player_subline(
+                                idx + 1,
+                                p,
+                                client_puuids,
+                                palette,
+                                sub_fs,
+                                preseason,
+                            )),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(density.fs_sm))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if !is_ranked {
-                                        palette.amber
-                                    } else if is_active {
-                                        palette.accent
-                                    } else {
-                                        palette.text_primary
-                                    })
-                                    .child(score_text),
-                            )
-                            .child(delta_badge(p, palette, sub_fs)),
-                    )
+                    .when(!preseason, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(density.fs_sm))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if !is_ranked {
+                                            palette.amber
+                                        } else if is_active {
+                                            palette.accent
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .child(score_text),
+                                )
+                                .child(delta_badge(p, palette, sub_fs)),
+                        )
+                    })
             }))
             .into_any_element()
     };

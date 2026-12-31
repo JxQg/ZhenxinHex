@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     db::{self, Database},
     error::{ApiError, Result},
-    insights, lobby, rating_jobs, rooms, service,
+    insights, lobby, rating_jobs, rooms, seasons, service,
 };
 use axum::{
     extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
@@ -21,6 +21,7 @@ use zhenxin_core::*;
 pub fn router(config: Config) -> Result<Router> {
     config.validate().map_err(ApiError::Bad)?;
     let db = Database::open(&config.database_path)?;
+    db.schedule_seasons();
     let config = Arc::new(config);
     let admin = Router::new()
         .route("/roster/players/{id}", patch(update).delete(remove))
@@ -30,6 +31,10 @@ pub fn router(config: Config) -> Result<Router> {
         .route("/admin/guests", get(guests))
         .route("/admin/audit", get(audit_log))
         .route("/admin/rating-rules", get(rules))
+        .route("/admin/seasons/preview", post(preview_season))
+        .route("/admin/seasons/{id}/schedule", patch(schedule_season))
+        .route("/admin/seasons/{id}/end", post(end_season))
+        .route("/admin/seasons/{id}/projection", get(projection))
         .route("/admin/rating-runs", get(runs).post(queue))
         .route("/admin/rating-runs/{id}", get(run))
         .route("/admin/rating-runs/{id}/diff", get(diff))
@@ -51,6 +56,8 @@ pub fn router(config: Config) -> Result<Router> {
         .merge(rooms::routes(db.clone()))
         .route("/auth/whoami", get(whoami))
         .route("/roster", get(roster))
+        .route("/seasons", get(season_list))
+        .route("/seasons/{id}/standings", get(standings))
         .route("/client-accounts/seen", post(client_seen))
         .route("/matchups", post(matchups))
         .route("/matches/custom", get(custom_matches))
@@ -140,6 +147,59 @@ async fn roster(State(db): State<Database>) -> Result<Json<RosterResponse>> {
     db.read(db::roster).await.map(Json)
 }
 
+async fn season_list(State(db): State<Database>) -> Result<Json<Vec<SeasonSummary>>> {
+    db.read(|c| seasons::summaries(c, &db::active(c)?.id))
+        .await
+        .map(Json)
+}
+
+async fn standings(
+    State(db): State<Database>,
+    Path(id): Path<i64>,
+) -> Result<Json<RosterResponse>> {
+    db.read(move |c| db::standings(c, id)).await.map(Json)
+}
+
+async fn projection(
+    State(db): State<Database>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<SeasonProjection>>> {
+    db.read(move |c| seasons::projection(c, id)).await.map(Json)
+}
+
+async fn preview_season(
+    State(db): State<Database>,
+    Json(req): Json<seasons::SeasonRequest>,
+) -> Result<Json<RatingRun>> {
+    db.run(move |c| seasons::preview(c, req)).await.map(Json)
+}
+
+async fn schedule_season(
+    State(db): State<Database>,
+    Path(id): Path<i64>,
+    Json(req): Json<seasons::SeasonRequest>,
+) -> Result<Json<RatingRun>> {
+    db.run(move |c| seasons::change(c, id, req, false))
+        .await
+        .map(Json)
+}
+
+async fn end_season(
+    State(db): State<Database>,
+    Path(id): Path<i64>,
+    Json(req): Json<seasons::SeasonRequest>,
+) -> Result<Json<RatingRun>> {
+    db.run(move |c| seasons::change(c, id, req, true))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonFilter {
+    season_id: Option<i64>,
+}
+
 async fn client_seen(
     State(db): State<Database>,
     Json(account): Json<ClientAccount>,
@@ -151,9 +211,10 @@ async fn client_seen(
 
 async fn matchups(
     State(db): State<Database>,
+    Query(filter): Query<SeasonFilter>,
     Json(account): Json<ClientAccount>,
 ) -> Result<Json<MatchupsResponse>> {
-    db.read(move |c| insights::matchups(c, &account.puuid))
+    db.read(move |c| insights::matchups_for(c, &account.puuid, filter.season_id))
         .await
         .map(Json)
 }
@@ -329,6 +390,7 @@ struct PreviewRequest {
     reason: String,
     config: Option<ScoringConfig>,
     rating_protocol: Option<u32>,
+    season_protocol: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -336,15 +398,23 @@ struct PreviewRequest {
 struct Rationale {
     reason: String,
     rating_protocol: Option<u32>,
+    season_protocol: Option<u32>,
 }
 
 async fn queue(
     State(db): State<Database>,
     Json(req): Json<PreviewRequest>,
 ) -> Result<Json<RatingRun>> {
-    rating_jobs::queue(db, req.reason, req.config, None, req.rating_protocol)
-        .await
-        .map(Json)
+    rating_jobs::queue_with_seasons(
+        db,
+        req.reason,
+        req.config,
+        None,
+        req.rating_protocol,
+        req.season_protocol,
+    )
+    .await
+    .map(Json)
 }
 
 async fn rollback(
@@ -352,9 +422,16 @@ async fn rollback(
     Path(id): Path<String>,
     Json(req): Json<Rationale>,
 ) -> Result<Json<RatingRun>> {
-    rating_jobs::queue(db, req.reason, None, Some(id), req.rating_protocol)
-        .await
-        .map(Json)
+    rating_jobs::queue_with_seasons(
+        db,
+        req.reason,
+        None,
+        Some(id),
+        req.rating_protocol,
+        req.season_protocol,
+    )
+    .await
+    .map(Json)
 }
 
 async fn publish(
@@ -362,9 +439,17 @@ async fn publish(
     Path(id): Path<String>,
     Json(req): Json<Rationale>,
 ) -> Result<Json<RatingRun>> {
-    db.run(move |c| rating_jobs::publish(c, &id, &req.reason, req.rating_protocol))
-        .await
-        .map(Json)
+    db.run(move |c| {
+        rating_jobs::publish_with_seasons(
+            c,
+            &id,
+            &req.reason,
+            req.rating_protocol,
+            req.season_protocol,
+        )
+    })
+    .await
+    .map(Json)
 }
 
 async fn override_match(

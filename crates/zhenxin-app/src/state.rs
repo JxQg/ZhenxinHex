@@ -70,6 +70,7 @@ pub struct ParticipantAddTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordQueryKey {
     pub player_id: String,
+    pub season_id: Option<i64>,
     pub champion_id: Option<i32>,
     pub page: usize,
     pub page_size: usize,
@@ -340,6 +341,7 @@ pub struct RosterPublication {
     pub run_id: String,
     pub rule_version: String,
     pub roster_revision: i64,
+    pub season_id: Option<i64>,
 }
 
 impl RosterPublication {
@@ -356,6 +358,7 @@ impl From<&RosterResponse> for RosterPublication {
             run_id: roster.run_id.clone(),
             rule_version: roster.rule_version.clone(),
             roster_revision: roster.roster_revision,
+            season_id: roster.season_id,
         }
     }
 }
@@ -366,6 +369,8 @@ pub struct RosterState {
     pub run_id: String,
     pub rule_version: String,
     pub roster_revision: i64,
+    pub season_id: Option<i64>,
+    pub seasons: Vec<zhenxin_core::SeasonSummary>,
     pub config: ScoringConfig,
     pub players: Vec<PlayerProfile>,
     pub pending_puuids: HashSet<String>,
@@ -399,6 +404,7 @@ impl RosterState {
             run_id: self.run_id.clone(),
             rule_version: self.rule_version.clone(),
             roster_revision: self.roster_revision,
+            season_id: self.season_id,
         })
     }
 
@@ -406,6 +412,8 @@ impl RosterState {
         self.run_id = resp.run_id;
         self.rule_version = resp.rule_version;
         self.roster_revision = resp.roster_revision;
+        self.season_id = resp.season_id;
+        self.seasons = resp.seasons;
         self.config = resp.config;
         self.players = resp.players;
         self.client_puuids = resp.client_puuids.into_iter().collect();
@@ -430,6 +438,7 @@ pub enum DetailSource {
 /// 战绩页状态。
 #[derive(Clone, Debug)]
 pub struct RecordViewState {
+    pub season_id: Option<i64>,
     pub selected_player_id: Option<String>,
     pub record: Option<PlayerRecordResponse>,
     pub record_req_id: u64,
@@ -447,6 +456,7 @@ pub struct RecordViewState {
     pub detail_session_id: u64,
     pub detail_source: Option<DetailSource>,
     pub detail_target: Option<(String, i64)>,
+    pub detail_season_id: Option<i64>,
     pub detail_dirty: bool,
     pub detail_feedback: Option<(bool, String)>,
     pub detail_error: Option<String>,
@@ -459,6 +469,7 @@ pub struct RecordViewState {
 impl Default for RecordViewState {
     fn default() -> Self {
         Self {
+            season_id: None,
             selected_player_id: None,
             record: None,
             record_req_id: 0,
@@ -474,6 +485,7 @@ impl Default for RecordViewState {
             detail_session_id: 0,
             detail_source: None,
             detail_target: None,
+            detail_season_id: None,
             detail_dirty: false,
             detail_feedback: None,
             detail_error: None,
@@ -491,6 +503,7 @@ impl RecordViewState {
         self.detail_session_id = self.detail_session_id.wrapping_add(1).max(1);
         self.detail_source = source;
         self.detail_target = None;
+        self.detail_season_id = None;
         self.selected_match = None;
         self.detail_dirty = false;
         self.detail_feedback = None;
@@ -1054,9 +1067,15 @@ pub enum AppEvent {
         config_gen: u64,
         error: String,
     },
+    StandingsLoaded {
+        config_gen: u64,
+        req_id: u64,
+        result: Result<RosterResponse, crate::api::ApiError>,
+    },
     MatchupsLoaded {
         config_gen: u64,
         req_id: u64,
+        season_id: Option<i64>,
         result: Result<zhenxin_core::MatchupsResponse, crate::api::ApiError>,
     },
     CustomMatchesLoaded {
@@ -1183,10 +1202,16 @@ pub enum AppCommand {
     SyncSelfMatches,
     SyncRosterMatches,
     LoadFriends,
+    LoadStandings {
+        config_gen: u64,
+        req_id: u64,
+        season_id: i64,
+    },
     LoadMatchups {
         config_gen: u64,
         req_id: u64,
         puuid: String,
+        season_id: Option<i64>,
     },
     LoadCustomMatches {
         config_gen: u64,
@@ -1196,11 +1221,7 @@ pub enum AppCommand {
     LoadPlayerRecord {
         config_gen: u64,
         req_id: u64,
-        id: String,
-        champion_id: Option<i32>,
-        page: usize,
-        page_size: usize,
-        rated_only: bool,
+        query: RecordQueryKey,
     },
     LoadMatchDetail {
         config_gen: u64,

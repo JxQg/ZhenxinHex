@@ -87,11 +87,11 @@ fn prediction_text(decision: &MatchDecision, v3: bool) -> String {
 
 fn decision_banner(
     detail: &MatchDetailResponse,
+    d: &MatchDecision,
     v3: bool,
     palette: Palette,
     fit: FitMetrics,
 ) -> impl gpui::IntoElement {
-    let d = &detail.decision;
     let summary = prediction_text(d, v3);
     let quality = match d.status {
         RatingStatus::Rated => quality_label(d.contribution_quality, v3),
@@ -247,8 +247,9 @@ pub(crate) fn visible_contribution(
     seat: Option<&ParticipantRatingDelta>,
     status: RatingStatus,
     quality: ContributionQuality,
+    preseason: bool,
 ) -> Option<&Contribution> {
-    (status == RatingStatus::Rated
+    ((status == RatingStatus::Rated || (preseason && status == RatingStatus::Archived))
         && matches!(
             quality,
             ContributionQuality::Full | ContributionQuality::WithoutTurrets
@@ -831,13 +832,22 @@ pub fn render_match_detail_stage(
     );
 
     let badge_fs = fit.fs_badge;
-    let decision = &detail.decision;
+    let preseason = detail.season_id == Some(crate::seasons::PRESEASON);
+    let mut replay_decision;
+    let decision = if preseason {
+        replay_decision = detail.decision.clone();
+        replay_decision.status = RatingStatus::Archived;
+        replay_decision.prediction = None;
+        &replay_decision
+    } else {
+        &detail.decision
+    };
     let v3 = is_v3(&detail.rule_version);
     let validity_badge = status_badge(decision.status, palette, badge_fs);
     let pending_publication = decision.reason_codes.iter().any(|r| r == "PENDING_HISTORY");
 
     // 此入口只打开管理页，在那里选择计入、排除或恢复自动并说明理由。
-    let admin_controls = (is_admin && !loading).then(|| {
+    let admin_controls = (is_admin && !loading && !preseason).then(|| {
         let platform = m.platform_id.clone();
         let gid = m.game_id;
         action_btn(
@@ -889,6 +899,14 @@ pub fn render_match_detail_stage(
                             badge_fs,
                         ))
                         .child(validity_badge)
+                        .when_some(detail.season_id, |el, id| {
+                            el.child(badge_pill_sized(
+                                crate::seasons::season_label(id),
+                                palette.bg_card,
+                                palette.text_secondary,
+                                badge_fs,
+                            ))
+                        })
                         .when(pending_publication, |el| {
                             el.child(badge_pill_sized(
                                 "历史变更待发布",
@@ -912,9 +930,15 @@ pub fn render_match_detail_stage(
                         .text_size(px(fit.fs_xs))
                         .text_color(palette.text_muted)
                         .child(format!(
-                            "{} · 时长 {} · 名单 蓝 {} / 红 {} · {}",
+                            "{} · 时长 {}{} · 名单 蓝 {} / 红 {} · {}",
                             format_timestamp(m.game_creation_ms),
                             format_duration(m.game_duration),
+                            detail
+                                .estimated_end_ms
+                                .map_or_else(String::new, |time| format!(
+                                    " · 推算结束 {}（北京时间）",
+                                    crate::admin_v2::seasons::beijing_time(time)
+                                )),
                             decision.blue_roster,
                             decision.red_roster,
                             decision.explanation()
@@ -940,7 +964,7 @@ pub fn render_match_detail_stage(
         .flex()
         .flex_col()
         .gap(px(fit.section_gap))
-        .child(decision_banner(detail, v3, palette, fit));
+        .child(decision_banner(detail, decision, v3, palette, fit));
     if let Some(err) = detail_error {
         body = body.child(error_banner(err, palette, scaled_density));
     }
@@ -1303,7 +1327,8 @@ fn render_participant_row(
         (Some(0), Some(_), Some(_)) => "0%".into(),
         _ => "—".into(),
     };
-    let contribution = visible_contribution(delta, decision.status, quality);
+    let preseason = decision.reason_codes.iter().any(|code| code == "PRESEASON");
+    let contribution = visible_contribution(delta, decision.status, quality, preseason);
     let badge = medal(contribution);
     let is_mvp = badge == Some("MVP");
     let is_svp = badge == Some("SVP");
@@ -1563,7 +1588,12 @@ fn render_participant_row(
     } else {
         palette.text_primary
     };
-    let score_tip = if decision.status == RatingStatus::Rated {
+    let score_tip = if preseason && contribution.is_some() {
+        format!(
+            "预赛季 · 仅供复盘\n{}",
+            contribution_tip(contribution, decision, v3)
+        )
+    } else if decision.status == RatingStatus::Rated {
         contribution_tip(contribution, decision, v3)
     } else {
         "本场未计分，没有贡献评分或奖章".into()
@@ -2300,7 +2330,8 @@ mod tests {
             medal(visible_contribution(
                 Some(&seat),
                 RatingStatus::Rated,
-                ContributionQuality::Full
+                ContributionQuality::Full,
+                false
             )),
             None
         );
@@ -2353,6 +2384,7 @@ mod tests {
                     Some(d),
                     status,
                     ContributionQuality::Full,
+                    false,
                 ))
             })
             .collect();
@@ -2363,11 +2395,30 @@ mod tests {
             assert!(
                 a.event.is_none() && a.before.is_none() && a.after.is_none() && a.delta.is_none()
             );
-            assert!(visible_contribution(guest, status, ContributionQuality::Full).is_none());
+            assert!(
+                visible_contribution(guest, status, ContributionQuality::Full, false).is_none()
+            );
         }
+        assert_eq!(
+            medal(visible_contribution(
+                guest,
+                RatingStatus::Archived,
+                ContributionQuality::Full,
+                true
+            )),
+            Some("SVP")
+        );
+        assert!(
+            visible_contribution(guest, RatingStatus::Review, ContributionQuality::Full, true)
+                .is_none()
+        );
         assert!(visible_ability(None, status, true).event.is_none());
-        assert!(visible_contribution(guest, status, ContributionQuality::OutcomeOnly).is_none());
-        assert!(visible_contribution(guest, status, ContributionQuality::Unavailable).is_none());
+        assert!(
+            visible_contribution(guest, status, ContributionQuality::OutcomeOnly, false).is_none()
+        );
+        assert!(
+            visible_contribution(guest, status, ContributionQuality::Unavailable, false).is_none()
+        );
         assert!(visible_ability(guest, status, true).event.is_some());
     }
 

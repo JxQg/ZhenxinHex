@@ -29,6 +29,7 @@ fn input() -> RoomInput {
         auto_balance: true,
         run_id: "test-run".into(),
         roster_revision: 4,
+        season_id: None,
         settled: true,
     }
 }
@@ -266,6 +267,8 @@ fn observes_existing_plan_and_keeps_manual_override_from_triggering_auto_balance
     lobby.observe(&input, "host", now);
     room.plan = Some(SharedPlan {
         round: room.round,
+        run_id: input.run_id.clone(),
+        roster_revision: input.roster_revision,
         accounts: room
             .snapshot
             .members
@@ -277,6 +280,38 @@ fn observes_existing_plan_and_keeps_manual_override_from_triggering_auto_balance
     });
     assert!(lobby.balance(&room, "host", now).is_none());
     room.plan = None;
+    assert!(lobby.balance(&room, "host", now).is_none());
+}
+
+#[test]
+fn auto_balance_retries_when_a_shared_plan_is_from_the_previous_season() {
+    let now = Instant::now();
+    let mut input = input();
+    input.season_id = Some(1);
+    let mut lobby = Lobby::default();
+    lobby.observe(&input, "host", now);
+    let mut room = hosted(lobby.heartbeat(None, 1).unwrap());
+    input.observed += 1;
+    lobby.observe(&input, "host", now);
+    room.plan = Some(SharedPlan {
+        round: room.round,
+        run_id: input.run_id.clone(),
+        roster_revision: input.roster_revision,
+        accounts: room
+            .snapshot
+            .members
+            .iter()
+            .map(|m| (m.puuid.clone(), m.puuid.clone()))
+            .collect(),
+        ..Default::default()
+    });
+    assert!(lobby.balance(&room, "host", now).is_none());
+
+    input.season_id = Some(2);
+    input.run_id = "new-season".into();
+    lobby.observe(&input, "host", now);
+    let work = lobby.balance(&room, "host", now).unwrap();
+    assert_eq!(work.request.run_id, "new-season");
     assert!(lobby.balance(&room, "host", now).is_none());
 }
 

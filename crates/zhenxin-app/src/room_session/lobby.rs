@@ -38,6 +38,7 @@ pub(super) struct Lobby {
     auto_balance: bool,
     run_id: String,
     roster_revision: i64,
+    season_id: Option<i64>,
 }
 
 struct Lineup {
@@ -53,8 +54,16 @@ impl Lobby {
         }
         self.auto_publish = input.auto_publish;
         self.auto_balance = input.auto_balance;
+        // 普通赛后更新不替换已经发过的方案；实际换季允许同一阵容重新试算。
+        if !input.run_id.is_empty() && self.season_id != input.season_id {
+            self.attempted.clear();
+            self.retry_after = None;
+        }
         self.run_id.clone_from(&input.run_id);
         self.roster_revision = input.roster_revision;
+        if !input.run_id.is_empty() {
+            self.season_id = input.season_id;
+        }
         self.connected = !input.phase.is_empty();
         if !self.connected {
             self.confirmed = false;
@@ -347,6 +356,12 @@ impl Lobby {
         self.attempted.clear();
     }
 
+    pub fn accepts_plan_input(&self, request: &BalanceRequest) -> bool {
+        valid_capture_account(&self.run_id)
+            && request.run_id == self.run_id
+            && request.roster_revision == self.roster_revision
+    }
+
     pub fn balance(&mut self, room: &RoomInfo, my_id: &str, now: Instant) -> Option<RoomBalance> {
         if !self.auto_balance
             || !self.can_share(room, my_id)
@@ -373,7 +388,10 @@ impl Lobby {
             return None;
         }
         if room.plan.as_ref().is_some_and(|plan| {
-            if plan.round != room.round {
+            if plan.round != room.round
+                || plan.run_id != self.run_id
+                || plan.roster_revision != self.roster_revision
+            {
                 return false;
             }
             let mut ids: Vec<_> = plan.accounts.values().cloned().collect();

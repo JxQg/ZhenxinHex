@@ -502,6 +502,22 @@ async fn server_generated_plans_versioned_and_idempotent() {
 }
 
 #[tokio::test]
+async fn cached_balance_is_rejected_after_the_rating_run_changes() {
+    let t = Test::new();
+    let host = t.session("CN", 0).await;
+    let path = t.publish(&host, &snapshot(10)).await;
+    let room = t.room("GET", &path, &host, Value::Null).await;
+    let balance = format!("{path}/balance");
+    let body = json!(t.balance(&room).await);
+    let first = t.room("POST", &balance, &host, body.clone()).await;
+    assert!(first.plan.is_some());
+    t.db.run(crate::rating_jobs::automatic).await.unwrap();
+    assert_eq!(t.request("POST", &balance, &host, body).await.0, 409);
+    let fresh = json!(t.balance(&first).await);
+    assert_eq!(t.request("POST", &balance, &host, fresh).await.0, 200);
+}
+
+#[tokio::test]
 async fn cross_room_queue_concurrency_and_retry_keys() {
     let t = Test::new();
     let host = t.session("CN", 0).await;

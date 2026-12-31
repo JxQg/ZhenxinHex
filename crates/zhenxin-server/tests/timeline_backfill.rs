@@ -531,7 +531,8 @@ fn failed_startup_leaves_no_partial_timeline_migration() -> Result<()> {
                         INSERT INTO server_settings VALUES('scoring','bad-json');",
     )?;
     assert!(Database::open(&path).is_err());
-    assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('timeline_backfill_attempts','backfill_attempts','rating_publications')", [], |r| r.get::<_, i64>(0))?, 0);
+    assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('timeline_backfill_attempts','backfill_attempts','rating_publications',
+        'rating_run_seasons','match_season_assignments','season_rating_snapshots','seasons')", [], |r| r.get::<_, i64>(0))?, 0);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM players", [], |r| r.get::<_, i64>(0))?,
         1

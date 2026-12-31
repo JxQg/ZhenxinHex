@@ -7,7 +7,7 @@ use zhenxin_core::{
 const MU: f64 = 25.0;
 const SIGMA: f64 = MU / 3.0;
 const BETA: f64 = MU / 6.0;
-const RANKED_GAMES: usize = 10;
+pub(super) const RANKED_GAMES: usize = 10;
 
 pub fn initial(config: &ScoringConfig) -> PlayerRating {
     PlayerRating {
@@ -15,6 +15,15 @@ pub fn initial(config: &ScoringConfig) -> PlayerRating {
         sigma: SIGMA,
         display_score: config.display_base,
         ..Default::default()
+    }
+}
+
+pub(super) fn initial_at_score(config: &ScoringConfig, score: i32) -> PlayerRating {
+    PlayerRating {
+        mu: MU + (f64::from(score) - f64::from(config.display_base)) / config.display_scale,
+        display_score: score,
+        season_start_score: Some(score),
+        ..initial(config)
     }
 }
 

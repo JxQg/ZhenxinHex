@@ -4,6 +4,8 @@ use zhenxin_core::{
     MatchPrediction,
 };
 
+mod seasons;
+
 // Synthetic two copies of the five archetypes in the design example, not player records.
 fn fixture(id: i64) -> GameInput {
     let participants = (0..10)

@@ -19,6 +19,7 @@ pub struct RoomInput {
     pub settled: bool,
     pub run_id: String,
     pub roster_revision: i64,
+    pub season_id: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +108,10 @@ fn position(snapshot: &RoomSnapshot, id: &str) -> &'static str {
 }
 
 impl Community {
+    pub fn plan_is_current(roster: &RosterState, plan: &SharedPlan) -> bool {
+        roster.matches_publication(&plan.run_id, &plan.rule_version, plan.roster_revision)
+    }
+
     pub fn server_now_ms(&self) -> i64 {
         self.directory
             .server_time_ms
@@ -207,6 +212,13 @@ impl Community {
     }
 
     pub fn sync_board(&mut self, state: &RoomViewState, roster: &RosterState) {
+        if self
+            .local
+            .as_ref()
+            .is_some_and(|plan| !Self::plan_is_current(roster, plan))
+        {
+            self.forget_plan();
+        }
         let Some(snapshot) = self.snapshot.as_ref() else {
             self.board = None;
             self.can_publish = false;
@@ -252,7 +264,9 @@ impl Community {
             && state.draft_matches(roster);
         let chosen = match room {
             Some(r) => r.plan.as_ref().filter(|p| {
-                p.round == r.round && r.snapshot.phase == zhenxin_core::RoomPhase::Lobby
+                p.round == r.round
+                    && r.snapshot.phase == zhenxin_core::RoomPhase::Lobby
+                    && Self::plan_is_current(roster, p)
             }),
             None => self.local.as_ref(),
         };
@@ -507,6 +521,46 @@ mod tests {
     }
 
     #[test]
+    fn rollover_rejects_late_shared_and_private_plans() {
+        let (mut room, mut roster) = setup();
+        roster.season_id = Some(1);
+        room.live_publication = roster.publication();
+        room.draft_request = Some(room.balance_request(&roster).unwrap());
+        room.plans.push(TeamPlan::default());
+        let mut c = Community {
+            me: "p0".into(),
+            ..Default::default()
+        };
+        let live = snapshot();
+        c.observe(live.clone(), Instant::now());
+        c.remember_plan(&room, &roster);
+        let old = c.local.clone().unwrap();
+        c.directory.rooms.push(RoomInfo {
+            id: "shared".into(),
+            host: live.members[0].clone(),
+            round: old.round,
+            online: true,
+            plan: Some(old.clone()),
+            snapshot: RoomHeartbeat {
+                lobby_id: live.lobby_id,
+                members: live.members,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        c.sync_board(&room, &roster);
+        assert!(c.board.is_some());
+
+        roster.season_id = Some(2);
+        roster.run_id = "s2".into();
+        c.sync_board(&room, &roster);
+        assert!(c.board.is_none() && c.local.is_none() && !c.can_publish);
+        c.directory.rooms[0].plan = Some(old);
+        c.sync_board(&room, &roster);
+        assert!(c.board.is_none());
+    }
+
+    #[test]
     fn standalone_waits_for_two_observations_and_only_fifteen_seconds_after_a_game() {
         let (room, roster) = setup();
         let mut c = Community {
@@ -547,6 +601,9 @@ mod tests {
             },
             plan: Some(SharedPlan {
                 round: 1,
+                run_id: roster.run_id.clone(),
+                rule_version: roster.rule_version.clone(),
+                roster_revision: roster.roster_revision,
                 accounts: live
                     .members
                     .iter()

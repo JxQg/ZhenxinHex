@@ -1,7 +1,7 @@
 ﻿; ZhenxinHex Windows Installer Script (Inno Setup 6)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.0"
+  #define MyAppVersion "0.7.0"
 #endif
 
 #define MyAppName "ZhenxinHex"

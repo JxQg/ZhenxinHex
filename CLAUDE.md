@@ -5,7 +5,7 @@ ZhenxinHex 是一套面向熟人开黑与社区内战的纯 Rust 英雄联盟自
 ## Workspace 结构
 
 ```text
-Cargo.toml                  # 4-crate Workspace（edition 2021，v0.6.0）
+Cargo.toml                  # 4-crate Workspace（edition 2021，v0.7.0）
 crates/zhenxin-core/        # 共享 DTO、房间协议、七项荣誉与账号格式校验
 crates/zhenxin-lcu/         # 本地 LCU HTTP 客户端、好友列表、房间采集与混合图标缓存
 crates/zhenxin-server/      # Axum 0.8 + SQLite WAL 同步服务端、内存共享房间与 Dockerfile
@@ -35,6 +35,7 @@ crates/zhenxin-app/         # GPUI（gpui-kit 1.1.0）Windows 桌面客户端、
   - `scoring/`、`lobby.rs`：资格、贡献、能力重放、分组与赛前登记。
   - `rooms/{mod,state}.rs`：纯内存单进程共享房间、分队方案、候补队列和 `X-Room-Session` 会话状态机（不写入 SQLite）。
   - `publication.rs`、`rating_jobs.rs`：冻结输入、试算、差异、发布和回退。
+  - `seasons.rs`、`scoring/seasons.rs`、`publication/season_storage.rs`：[赛季日程、继承、归属和发布校验](docs/SEASONS.md)。共享契约在 `zhenxin-core/src/seasons.rs`，客户端在 `seasons.rs`、`admin_v2/seasons.rs` 及对应视图。
   - `diagnostics.rs`、`bin/rating-audit.rs`：[隔离副本离线审计](docs/RATING_AUDIT.md)。
 - **`zhenxin-app/src/`**：
   - `main.rs`、`welcome.rs`、`single_instance.rs`：GPUI 根视图壳层、首次启动连接引导和单实例互斥。
@@ -53,7 +54,7 @@ crates/zhenxin-app/         # GPUI（gpui-kit 1.1.0）Windows 桌面客户端、
 - [评分规则与合成用例](docs/RATING_V2.md)是算法验收基准，[架构说明](docs/ARCHITECTURE.md)描述接口边界。业务统一使用 `/api/v2`，仅健康检查保留 `/api/health`。旧业务请求返回 `426`，不做客户端降级算分。
 - 桌面端只负责采集、上传、交互与缓存。不要在客户端本地生成贡献、奖章、能力、排行、胜率或分组。登录、切号和登记不自动入册；断网只看快照和选人。异步响应须核对房间、请求与批次。
 - 服务端先校验自定义海克斯 5v5 和实际身份，再判定社区归属。访客跨局计分但不公开排名。按时间重放，先冻结再同步更新十人。名单满 10 场按未取整 `μ` 降序，同值并列。分组和结算共享预测，不因使用软件改变权重。
-- 评分函数不读系统时间、数据库或网络。确定性输入包含规则、身份、战报修订和历史状态。区分缺失与真实零值。日常新局自动发布；历史变化须管理员试算、核对差异再发布；候选数据禁止污染生效批次。
+- 评分函数不读系统时间、数据库或网络。确定性输入包含赛季计划、规则、身份、战报修订和历史状态。日常新局自动发布；除已启用赛季下首次收到的无冲突、合格往季新局外，历史变化须管理员试算并核对后发布。自动重算只使用已批准输入。
 - 共享房间和候补队列仅存于服务端单进程内存，重启即清空，不持久化到 SQLite。除签发会话外，房间请求除 Bearer 外还须携带 `X-Room-Session`。
 - 七项对局荣誉只比较完整 5v5 的十人数据，正值并列均可获得，不影响评分。
 - 使用合成数据做回归。正式数据只允许在授权隔离副本中核对，且只输出匿名汇总。禁止把测试库当正式基线，禁止提交真实玩家标识、访问凭据、生产快照或更新签名私钥 `UPDATE_SIGNING_KEY`。

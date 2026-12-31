@@ -4,12 +4,14 @@ use crate::{
     error::{ApiError, Result},
     legacy_v1, lobby,
     scoring::{self, GameInput, GameResult, ReplayOutput},
-    stats,
+    seasons, stats,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use zhenxin_core::*;
+
+mod season_storage;
 
 pub const LEGACY: &str = "rating-v1";
 type GameKey = (String, i64);
@@ -134,8 +136,9 @@ pub struct Snapshot {
     pub games: Vec<GameInput>,
     pub config: ScoringConfig,
     pub accounts: HashMap<String, String>,
+    pub seasons: Vec<Season>,
     revisions: HashMap<GameKey, i64>,
-    registration_claims: Vec<(String, i64)>,
+    registration_claims: Vec<(String, GameKey)>,
 }
 
 impl Snapshot {
@@ -145,7 +148,13 @@ impl Snapshot {
             .iter()
             .map(|p| p.id.clone())
             .collect::<Vec<_>>();
-        scoring::replay(&self.games, &self.accounts, &ids, &self.config)
+        scoring::replay_seasons(
+            &self.games,
+            &self.accounts,
+            &ids,
+            &self.config,
+            &self.seasons,
+        )
     }
 }
 
@@ -156,11 +165,16 @@ pub fn snapshot(
     include_pending: bool,
     restore: Option<&str>,
 ) -> Result<Snapshot> {
+    let current = active(db)?;
+    let mut seasons = seasons::load(db, &current.id)?;
+    if let Some(season) = seasons.last_mut() {
+        season.min_duration_secs = config.min_duration_secs;
+    }
     let mut profiles = match restore {
         Some(run) => db::profiles(db, run)?,
         None if include_pending => db::editable_profiles(db)?,
         // 自动结算直接使用生效快照，不能通过合并草稿来猜测已审批的归属。
-        None => db::profiles(db, &active(db)?.id)?,
+        None => db::profiles(db, &current.id)?,
     };
     let mut excluded = HashSet::new();
     let mut revisions = HashMap::new();
@@ -251,18 +265,25 @@ pub fn snapshot(
         };
         // 修订补齐硬条件后可命中登记，但直到发布才消耗该登记。
         if include_pending && !input.registered && input.manual != Some(false) {
-            let decision = scoring::inspect(&input, &accounts, &ids, &config);
-            if decision.status == RatingStatus::Rated
-                || decision
-                    .reason_codes
-                    .iter()
-                    .any(|c| c == "INSUFFICIENT_ROSTER")
-            {
-                let candidates = lobby::registration_candidates(db, &input.game)?;
-                if let [id] = candidates.as_slice() {
-                    if claimed.insert(id.clone()) {
-                        registration_claims.push((id.clone(), input.game.game_id));
-                        input.registered = true;
+            let season = season_for(&seasons, input.game.estimated_end_ms());
+            if seasons.is_empty() || season != 0 {
+                let mut rule = config.clone();
+                if let Some(season) = seasons.iter().find(|s| s.id == season) {
+                    rule.min_duration_secs = season.min_duration_secs;
+                }
+                let decision = scoring::inspect(&input, &accounts, &ids, &rule);
+                if decision.status == RatingStatus::Rated
+                    || decision
+                        .reason_codes
+                        .iter()
+                        .any(|c| c == "INSUFFICIENT_ROSTER")
+                {
+                    let candidates = lobby::registration_candidates(db, &input.game)?;
+                    if let [id] = candidates.as_slice() {
+                        if claimed.insert(id.clone()) {
+                            registration_claims.push((id.clone(), key.clone()));
+                            input.registered = true;
+                        }
                     }
                 }
             }
@@ -274,6 +295,7 @@ pub fn snapshot(
         games,
         accounts,
         config,
+        seasons,
         revisions,
         registration_claims,
     })
@@ -417,20 +439,7 @@ fn save_subject(
     if !rating.mu.is_finite() || !rating.sigma.is_finite() || rating.sigma <= 0.0 {
         return Err(ApiError::Bad("候选能力值无效".into()));
     }
-    db.prepare_cached("INSERT INTO rating_subjects VALUES(?1,?2,?3,?4,?5,?6,?7)")?
-        .execute(params![
-            run,
-            p.id,
-            member,
-            p.display_name,
-            p.note,
-            p.created_at,
-            p.updated_at
-        ])?;
-    let mut account = db.prepare_cached("INSERT INTO subject_accounts VALUES(?1,?2,?3,?4)")?;
-    for a in &p.accounts {
-        account.execute(params![run, a.puuid, p.id, serde_json::to_string(a)?])?;
-    }
+    save_profile(db, run, p, member)?;
     db.prepare_cached("INSERT INTO rating_snapshots VALUES(?1,?2,?3,?4)")?
         .execute(params![
             run,
@@ -441,24 +450,59 @@ fn save_subject(
     Ok(())
 }
 
+fn save_profile(db: &Connection, run: &str, p: &PlayerProfile, member: bool) -> Result<()> {
+    db.prepare_cached("INSERT INTO rating_subjects VALUES(?1,?2,?3,?4,?5,?6,?7)
+        ON CONFLICT(run_id,subject_id) DO UPDATE SET is_member=excluded.is_member,
+        display_name=excluded.display_name,note=excluded.note,created_at=excluded.created_at,updated_at=excluded.updated_at")?
+        .execute(params![run,p.id,member,p.display_name,p.note,p.created_at,p.updated_at])?;
+    let mut account = db.prepare_cached("INSERT INTO subject_accounts VALUES(?1,?2,?3,?4)")?;
+    for a in &p.accounts {
+        account.execute(params![run, a.puuid, p.id, serde_json::to_string(a)?])?;
+    }
+    Ok(())
+}
+
 /// 不影响历史的小改动使用独立的 rosterRevision，绝不触发能力重放。
 pub fn refresh_profile(db: &Connection, id: &str, profile: Option<&PlayerProfile>) -> Result<()> {
     let current = active(db)?;
     let old = db::profiles(db, &current.id)?
         .into_iter()
         .find(|p| p.id == id);
-    for table in ["subject_accounts", "rating_snapshots", "rating_subjects"] {
-        db.execute(
-            &format!("DELETE FROM {table} WHERE run_id=?1 AND subject_id=?2"),
-            params![current.id, id],
-        )?;
-    }
+    let schedule = seasons::load(db, &current.id)?;
+    db.execute(
+        "DELETE FROM subject_accounts WHERE run_id=?1 AND subject_id=?2",
+        params![current.id, id],
+    )?;
     if let Some(p) = profile {
-        let mut old = old.unwrap_or_default();
-        if old.id.is_empty() {
-            old.rating = scoring::initial(&db::scoring(db)?);
+        if old.is_some() {
+            save_profile(db, &current.id, p, true)?;
+        } else {
+            let mut rating = scoring::initial(&db::rule(db, &current.rule)?);
+            let mut stats = PlayerStats::default();
+            let season = schedule.last().filter(|s| s.id != 0);
+            if season.is_some() {
+                rating.season_start_score = Some(rating.display_score);
+                rating.season_net_delta = Some(0);
+                stats = stats::aggregate([]);
+            }
+            save_subject(db, &current.id, p, true, &rating, &stats)?;
+            if let Some(season) = season {
+                season_storage::save_snapshot(db, &current.id, season.id, id, &rating, &stats)?;
+            }
         }
-        save_subject(db, &current.id, p, true, &old.rating, &old.stats)?;
+    } else {
+        if !schedule.is_empty() {
+            db.execute(
+                "DELETE FROM season_rating_snapshots WHERE run_id=?1 AND subject_id=?2",
+                params![current.id, id],
+            )?;
+        }
+        for table in ["rating_snapshots", "rating_subjects"] {
+            db.execute(
+                &format!("DELETE FROM {table} WHERE run_id=?1 AND subject_id=?2"),
+                params![current.id, id],
+            )?;
+        }
     }
     db.execute(
         "UPDATE rating_publications SET roster_revision=roster_revision+1,updated_at=?1",
@@ -497,6 +541,7 @@ pub fn save_game(
             serde_json::to_string(&overrides)?,
             rated
         ])?;
+    seasons::assign(db, run, g)?;
     for d in &result.deltas {
         if let Some(c) = &d.contribution {
             if !(1.0..=10.0).contains(&c.score) || !c.raw.is_finite() {
@@ -560,24 +605,43 @@ pub fn store(
     if input.games.len() != output.games.len() {
         return Err(ApiError::Internal);
     }
-    for (id, game) in &input.registration_claims {
-        db.execute(
-            "INSERT INTO rating_registration_claims VALUES(?1,?2,?3)",
-            params![run, id, game],
-        )?;
+    let current_season = input.seasons.last().map_or(0, |s| s.id);
+    if output.seasons.keys().copied().ne(input
+        .seasons
+        .iter()
+        .filter_map(|s| (s.id > 0).then_some(s.id)))
+        || (current_season > 0 && output.seasons.get(&current_season) != Some(&output.ratings))
+    {
+        return Err(ApiError::Internal);
     }
-    let mut samples = HashMap::<&str, Vec<(&MatchIngestPayload, &IngestParticipant)>>::new();
+    seasons::store_schedule(db, run, &input.seasons)?;
+    let mut season_samples = BTreeMap::<i64, Samples<'_>>::new();
+    let mut guest_samples = Samples::new();
+    let claims: HashMap<_, _> = input
+        .registration_claims
+        .iter()
+        .map(|(id, key)| (key, id))
+        .collect();
     let mut people: HashMap<_, _> = input.profiles.iter().map(|p| (p.id.as_str(), p)).collect();
     for (src, result) in input.games.iter().zip(&output.games) {
         let g = &src.game;
-        let revision = input
-            .revisions
-            .get(&(g.platform_id.clone(), g.game_id))
-            .ok_or(ApiError::Internal)?;
+        let key = (g.platform_id.clone(), g.game_id);
+        let revision = input.revisions.get(&key).ok_or(ApiError::Internal)?;
         save_game(db, run, *revision, src, result, legacy)?;
         if result.decision.status != RatingStatus::Rated {
             continue;
         }
+        let season_id = season_for(&input.seasons, g.estimated_end_ms());
+        if season_id == 0 && !input.seasons.is_empty() {
+            return Err(ApiError::Bad("预赛季不能生成正式能力事件".into()));
+        }
+        if let Some(id) = claims.get(&key) {
+            db.execute(
+                "INSERT INTO rating_registration_claims VALUES(?1,?2,?3)",
+                params![run, id, g.game_id],
+            )?;
+        }
+        let samples = season_samples.entry(season_id).or_default();
         for d in &result.deltas {
             let p = g
                 .participants
@@ -585,8 +649,13 @@ pub fn store(
                 .find(|p| p.participant_id == d.participant_id)
                 .ok_or(ApiError::Internal)?;
             samples.entry(&d.subject_id).or_default().push((g, p));
+            if !people.contains_key(d.subject_id.as_str()) {
+                guest_samples.entry(&d.subject_id).or_default().push((g, p));
+            }
         }
     }
+
+    let mut samples = season_samples.remove(&current_season).unwrap_or_default();
     for (id, rating) in &output.ratings {
         let history = samples.remove(id.as_str()).unwrap_or_default();
         if !legacy
@@ -611,6 +680,8 @@ pub fn store(
         if let Some(p) = people.remove(id.as_str()) {
             save_subject(db, run, p, true, rating, &stats)?;
         } else {
+            // 历史访客可能在本季没有计分局，仍需保留主体用于历史战绩与分组先验。
+            let history = guest_samples.remove(id.as_str()).unwrap_or_default();
             let (game, _) = history.last().ok_or(ApiError::Internal)?;
             let label = if id.starts_with("guest:temporary:") {
                 "单局临时访客".to_owned()
@@ -638,15 +709,45 @@ pub fn store(
             };
             save_subject(db, run, &guest, false, rating, &stats)?;
         }
+        if current_season > 0 {
+            season_storage::save_snapshot(db, run, current_season, id, rating, &stats)?;
+        }
     }
-    if !samples.is_empty() || !people.is_empty() {
+    if !samples.is_empty() || !people.is_empty() || !guest_samples.is_empty() {
+        return Err(ApiError::Internal);
+    }
+    for (&season_id, ratings) in &output.seasons {
+        if season_id == current_season {
+            continue;
+        }
+        let mut samples = season_samples.remove(&season_id).unwrap_or_default();
+        for (id, rating) in ratings {
+            let stats = stats::aggregate(samples.remove(id.as_str()).unwrap_or_default());
+            if stats.games_count != rating.games_count
+                || stats.wins != rating.wins
+                || stats.losses != rating.losses
+            {
+                return Err(ApiError::Internal);
+            }
+            season_storage::save_snapshot(db, run, season_id, id, rating, &stats)?;
+        }
+        if !samples.is_empty() {
+            return Err(ApiError::Internal);
+        }
+    }
+    if !season_samples.is_empty() {
         return Err(ApiError::Internal);
     }
     Ok(())
 }
 
+type Samples<'a> = HashMap<&'a str, Vec<(&'a MatchIngestPayload, &'a IngestParticipant)>>;
+
 pub fn comparison(db: &Connection, before: &str, after: &str) -> Result<RunDiff> {
-    let mut diff = RunDiff::default();
+    let mut diff = RunDiff {
+        seasons: seasons::summaries(db, after)?,
+        ..Default::default()
+    };
     let mut players = BTreeMap::new();
     for p in db::profiles(db, before)? {
         diff.before_ranked += usize::from(p.rating.rank.is_some());
@@ -784,24 +885,50 @@ pub fn index_members(db: &Connection, run: &str) -> Result<()> {
 }
 
 /// 按计分时间倒序读取指定批次的战报，负数 limit 表示全部。
-pub(crate) fn rated_history(
+pub fn rated_history(
     db: &Connection,
     run: &str,
     id: &str,
     champion: Option<i32>,
     limit: i64,
 ) -> Result<Vec<(MatchIngestPayload, usize)>> {
+    let season_id = seasons::load(db, run)?.last().map(|s| s.id);
+    rated_history_for(db, run, id, champion, limit, season_id)
+}
+
+/// `None` 只用于未启用赛季的批次；预赛季没有能力事件。
+pub fn rated_history_for(
+    db: &Connection,
+    run: &str,
+    id: &str,
+    champion: Option<i32>,
+    limit: i64,
+    season_id: Option<i64>,
+) -> Result<Vec<(MatchIngestPayload, usize)>> {
+    if season_id == Some(0) {
+        return Ok(Vec::new());
+    }
+    let season_filter = if season_id.is_some() {
+        " AND EXISTS(SELECT 1 FROM match_season_assignments a WHERE a.run_id=e.run_id
+                 AND a.platform_id=e.platform_id AND a.game_id=e.game_id AND a.season_id=?5)"
+    } else {
+        ""
+    };
     let mut history = Vec::new();
-    let mut stmt = db.prepare_cached(
+    let mut stmt = db.prepare_cached(&format!(
             "SELECT r.payload_json,e.participant_id FROM rating_events e
              JOIN match_decisions d USING(run_id,platform_id,game_id)
              JOIN match_revisions r ON r.id=d.revision_id
              JOIN matches m ON m.platform_id=e.platform_id AND m.game_id=e.game_id
              JOIN match_participants t ON t.platform_id=e.platform_id AND t.game_id=e.game_id AND t.participant_id=e.participant_id
-             WHERE e.run_id=?1 AND e.subject_id=?2 AND (?3 IS NULL OR t.champion_id=?3)
+             WHERE e.run_id=?1 AND e.subject_id=?2 AND (?3 IS NULL OR t.champion_id=?3){season_filter}
              ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC LIMIT ?4",
-        )?;
-    let mut records = stmt.query(params![run, id, champion, limit])?;
+        ))?;
+    let mut records = if let Some(season_id) = season_id {
+        stmt.query(params![run, id, champion, limit, season_id])?
+    } else {
+        stmt.query(params![run, id, champion, limit])?
+    };
     while let Some(row) = records.next()? {
         let g: MatchIngestPayload = serde_json::from_str(&row.get::<_, String>(0)?)?;
         let slot: i32 = row.get(1)?;
@@ -818,15 +945,24 @@ pub(crate) fn rated_history(
 /// 治疗量、补刀等仅影响统计的证据允许直接补齐。仅重建涉事玩家的统计，
 /// 不修改任何贡献、能力事件或 V1 迁移基线。
 pub fn refresh_stats(db: &Connection, run: &str, subjects: &HashSet<String>) -> Result<()> {
+    if subjects.is_empty() {
+        return Ok(());
+    }
+    let schedule = seasons::load(db, run)?;
+    let current = schedule.last().map(|s| s.id);
     for id in subjects {
-        let history = rated_history(db, run, id, None, -1)?;
-        let stats = stats::aggregate(history.iter().rev().map(|(g, i)| (g, &g.participants[*i])));
-        if db.execute(
-            "UPDATE rating_snapshots SET stats_json=?1 WHERE run_id=?2 AND subject_id=?3",
-            params![serde_json::to_string(&stats)?, run, id],
-        )? != 1
-        {
-            return Err(ApiError::Internal);
+        if schedule.is_empty() {
+            season_storage::refresh_subject_stats(db, run, id, None, true)?;
+            continue;
+        }
+        for season in schedule.iter().filter(|s| s.id > 0) {
+            season_storage::refresh_subject_stats(
+                db,
+                run,
+                id,
+                Some(season.id),
+                Some(season.id) == current,
+            )?;
         }
     }
     Ok(())
@@ -957,18 +1093,16 @@ pub fn activate(db: &Connection, run: &str, reason: &str) -> Result<()> {
            LEFT JOIN match_participants t USING(platform_id,game_id,participant_id)
            WHERE e.run_id=?1 AND (s.subject_id IS NULL OR t.participant_id IS NULL
              OR json_extract(e.delta_json,'$.subjectId') IS NOT e.subject_id
-             OR json_extract(e.delta_json,'$.event') IS NULL))
-         OR EXISTS(
-           SELECT 1 FROM rating_subjects s LEFT JOIN rating_snapshots r USING(run_id,subject_id)
-           WHERE s.run_id=?1 AND json_extract(r.rating_json,'$.gamesCount') IS NOT
-             (SELECT count(*) FROM rating_events e WHERE e.run_id=s.run_id AND e.subject_id=s.subject_id))",
+             OR json_extract(e.delta_json,'$.event') IS NULL))",
         [run], |r|r.get(0))?;
     if invalid {
         return Err(ApiError::Bad("候选批次不完整，未发布".into()));
     }
+    season_storage::validate(db, run, &config)?;
     if config.algorithm == RatingAlgorithm::V3 && invalid_v3_pool(db, run)? {
         return Err(ApiError::Bad("V3 候选分池或贡献明细不一致，未发布".into()));
     }
+    seasons::validate_transition(db, &current.id, run, &kind)?;
     if restore {
         restore_people(db, run)?;
     }

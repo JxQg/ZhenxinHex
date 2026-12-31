@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use zhenxin_core::*;
 
@@ -24,8 +25,12 @@ impl Database {
         tx.execute_batch(include_str!("../migrations/002_rating_v2.sql"))?;
         tx.execute_batch(include_str!("../migrations/003_client_accounts.sql"))?;
         tx.execute_batch(include_str!("../migrations/004_timeline_backfill.sql"))?;
+        tx.execute_batch(include_str!("../migrations/005_seasons.sql"))?;
         crate::publication::bootstrap(&tx)?;
         tx.execute("UPDATE rating_runs SET status='failed', error='服务重启，需重新试算', finished_at=?1 WHERE status IN ('queued','running')", [now()])?;
+        tx.commit()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::seasons::advance(&tx, now())?;
         tx.commit()?;
         let writer = Arc::new(Mutex::new(db));
         let reader = if path == Path::new(":memory:") {
@@ -39,24 +44,45 @@ impl Database {
         Ok(Self { writer, reader })
     }
 
+    pub(crate) fn schedule_seasons(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak_writer = Arc::downgrade(&self.writer);
+        runtime.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(writer) = weak_writer.upgrade() else {
+                    break;
+                };
+                if let Err(error) = Self::transact(writer, TransactionBehavior::Immediate, |db| {
+                    crate::seasons::advance(db, now())
+                })
+                .await
+                {
+                    tracing::warn!(%error, "赛季定时任务失败，将在下一次检查重试");
+                }
+            }
+        });
+    }
+
     pub async fn read<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.transact(self.reader.clone(), TransactionBehavior::Deferred, op)
-            .await
+        Self::transact(self.reader.clone(), TransactionBehavior::Deferred, op).await
     }
 
     pub async fn run<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.transact(self.writer.clone(), TransactionBehavior::Immediate, op)
-            .await
+        Self::transact(self.writer.clone(), TransactionBehavior::Immediate, op).await
     }
 
     async fn transact<T: Send + 'static>(
-        &self,
         shared: Arc<Mutex<Connection>>,
         behavior: TransactionBehavior,
         op: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
@@ -169,6 +195,10 @@ pub fn editable_profiles(db: &Connection) -> Result<Vec<PlayerProfile>> {
 }
 
 pub fn profiles(db: &Connection, run: &str) -> Result<Vec<PlayerProfile>> {
+    profiles_for(db, run, None)
+}
+
+fn profiles_for(db: &Connection, run: &str, season_id: Option<i64>) -> Result<Vec<PlayerProfile>> {
     let mut owners = HashMap::<String, Vec<PlayerAccount>>::new();
     for (id, json) in rows(
         db,
@@ -181,11 +211,29 @@ pub fn profiles(db: &Connection, run: &str) -> Result<Vec<PlayerProfile>> {
             .or_default()
             .push(serde_json::from_str(&json)?);
     }
-    let data=rows(db,"SELECT subject_id,display_name,note,created_at,updated_at,rating_json,stats_json FROM rating_subjects JOIN rating_snapshots USING(run_id,subject_id) WHERE run_id=?1 AND is_member=1 ORDER BY subject_id",[run],|r| {
-        let id:String=r.get(0)?;
-        let mut accounts=owners.remove(&id).unwrap_or_default();
-        accounts.sort_by_key(|a|!a.is_primary);
-        Ok((PlayerProfile{ accounts,id,display_name:r.get(1)?,note:r.get(2)?,created_at:r.get(3)?,updated_at:r.get(4)?,..Default::default() },r.get::<_,String>(5)?,r.get::<_,String>(6)?))
+    let (table, condition) = if season_id.is_some() {
+        ("season_rating_snapshots", "AND season_id=?2")
+    } else {
+        ("rating_snapshots", "AND ?2 IS NULL")
+    };
+    let sql = format!("SELECT subject_id,display_name,note,created_at,updated_at,rating_json,stats_json FROM rating_subjects JOIN {table} USING(run_id,subject_id) WHERE run_id=?1 AND is_member=1 {condition} ORDER BY subject_id");
+    let data = rows(db, &sql, params![run, season_id], |r| {
+        let id: String = r.get(0)?;
+        let mut accounts = owners.remove(&id).unwrap_or_default();
+        accounts.sort_by_key(|a| !a.is_primary);
+        Ok((
+            PlayerProfile {
+                accounts,
+                id,
+                display_name: r.get(1)?,
+                note: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+                ..Default::default()
+            },
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ))
     })?;
     data.into_iter()
         .map(|(mut p, r, s)| {
@@ -203,9 +251,71 @@ pub fn player(db: &Connection, key: &str) -> Result<PlayerProfile> {
         .ok_or(ApiError::Missing)
 }
 
+pub(crate) fn player_for(
+    db: &Connection,
+    current: &Publication,
+    key: &str,
+    season_id: Option<i64>,
+) -> Result<PlayerProfile> {
+    let mut profile = profiles(db, &current.id)?
+        .into_iter()
+        .find(|p| p.id == key || p.accounts.iter().any(|a| a.puuid == key))
+        .ok_or(ApiError::Missing)?;
+    match season_id {
+        None => {}
+        Some(0) => {
+            // 预赛季只展示战报，不把当前能力或统计作为历史默认值。
+            profile.rating = PlayerRating::default();
+            profile.stats = PlayerStats::default();
+        }
+        Some(id) => {
+            let result = db
+                .query_row(
+                    "SELECT rating_json,stats_json FROM season_rating_snapshots
+                 WHERE run_id=?1 AND season_id=?2 AND subject_id=?3",
+                    params![current.id, id, profile.id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((rating, stats)) = result {
+                profile.rating = serde_json::from_str(&rating)?;
+                profile.stats = serde_json::from_str(&stats)?;
+            } else {
+                profile.rating = crate::scoring::initial(&rule(db, &current.rule)?);
+                profile.stats = PlayerStats::default();
+            }
+        }
+    }
+    Ok(profile)
+}
+
 pub fn roster(db: &Connection) -> Result<RosterResponse> {
+    roster_for(db, None)
+}
+
+pub fn standings(db: &Connection, id: i64) -> Result<RosterResponse> {
+    if id <= 0 {
+        return Err(ApiError::Bad("仅正式赛季提供排行榜".into()));
+    }
+    roster_for(db, Some(id))
+}
+
+fn roster_for(db: &Connection, requested: Option<i64>) -> Result<RosterResponse> {
     let p = active(db)?;
-    let mut players = profiles(db, &p.id)?;
+    let seasons = crate::seasons::summaries(db, &p.id)?;
+    let season_id = crate::seasons::scope(db, &p.id, requested)?;
+    let season = season_id.and_then(|id| seasons.iter().find(|s| s.season.id == id));
+    let mut players = profiles_for(db, &p.id, requested.and(season_id))?;
+    let mut config = rule(db, &p.rule)?;
+    if let Some(season) = season {
+        config.min_duration_secs = season.season.min_duration_secs;
+    }
+    if season_id == Some(0) {
+        for player in &mut players {
+            player.rating = crate::scoring::initial(&config);
+            player.stats = PlayerStats::default();
+        }
+    }
     players.sort_by(|a, b| {
         a.rating
             .rank
@@ -224,13 +334,19 @@ pub fn roster(db: &Connection) -> Result<RosterResponse> {
         [&p.id],
         |r| r.get::<_, String>(0),
     )?;
-    let (total_matches, valid_matches) = db.query_row(
-        "SELECT count(*),coalesce(sum(is_valid_custom),0) FROM matches",
-        [],
-        |r| Ok((read_count(r, 0)?, read_count(r, 1)?)),
-    )?;
+    let (total_matches, valid_matches) = if let Some(season) = season {
+        (season.total_matches, season.rated_matches)
+    } else {
+        db.query_row(
+            "SELECT count(*),coalesce(sum(is_valid_custom),0) FROM matches",
+            [],
+            |r| Ok((read_count(r, 0)?, read_count(r, 1)?)),
+        )?
+    };
     Ok(RosterResponse {
-        config: rule(db, &p.rule)?,
+        config,
+        seasons,
+        season_id,
         players,
         pending_puuids,
         client_puuids: rows(

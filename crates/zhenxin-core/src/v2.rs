@@ -50,6 +50,7 @@ impl MatchDecision {
                 "MANUAL_EXCLUDE" => "管理员排除",
                 "INSUFFICIENT_ROSTER" => "名单不足，待确认",
                 "PENDING_HISTORY" => "历史变更待发布",
+                "PRESEASON" => "预赛季，仅供复盘",
                 "INGEST_CONFLICT" => "补传存在冲突，仍使用原战报",
                 "LEGACY" => "V1 快照，等待管理员切换",
                 "UNKNOWN_QUEUE" => "待核实队列",
@@ -212,6 +213,8 @@ pub struct RatingRun {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunDiff {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seasons: Vec<crate::SeasonSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3: Option<V3Coverage>,
     pub before_matches: usize,
@@ -279,6 +282,8 @@ pub struct PlayerMatchup {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchupsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<i64>,
     pub run_id: String,
     pub rule_version: String,
     pub roster_revision: i64,
@@ -288,6 +293,8 @@ pub struct MatchupsResponse {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CustomMatchQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<i64>,
     pub keyword: String,
     pub status: Option<RatingStatus>,
     pub since_ms: Option<i64>,
@@ -298,6 +305,8 @@ pub struct CustomMatchQuery {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomMatchSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<i64>,
     pub platform_id: String,
     pub game_id: i64,
     pub game_creation_ms: i64,
@@ -315,6 +324,8 @@ pub struct CustomMatchSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomMatchesResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<i64>,
     pub run_id: String,
     pub rule_version: String,
     pub roster_revision: i64,

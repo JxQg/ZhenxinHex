@@ -52,32 +52,50 @@ const MATCHUPS_SQL: &str = "
     CROSS JOIN rating_subjects s ON s.run_id=peer.run_id AND s.subject_id=peer.subject_id
     WHERE me.puuid=?2 AND mine.subject_id=coalesce(
         (SELECT subject_id FROM subject_accounts WHERE run_id=?1 AND puuid=?2), 'guest:'||?2)
+      AND (?3 IS NULL OR EXISTS (SELECT 1 FROM match_season_assignments a
+          WHERE a.run_id=mine.run_id AND a.platform_id=mine.platform_id
+            AND a.game_id=mine.game_id AND a.season_id=?3))
     GROUP BY s.subject_id ORDER BY count(*) DESC,s.display_name,s.subject_id";
 
-pub fn matchups(db: &Connection, puuid: &str) -> Result<MatchupsResponse> {
+pub fn matchups_for(
+    db: &Connection,
+    puuid: &str,
+    requested: Option<i64>,
+) -> Result<MatchupsResponse> {
     check_account(puuid)?;
     let current = db::active(db)?;
     if current.rule == crate::publication::LEGACY {
         return Err(ApiError::LegacySnapshotUnsupported);
     }
+    let season_id = crate::seasons::scope(db, &current.id, requested)?;
     // 自己仅取当前账号，剔除已纠正为他人的借号局。对方按正式主体合并多账号。
-    let players = db::rows(db, MATCHUPS_SQL, params![current.id, puuid], |row| {
-        let id: String = row.get(0)?;
-        let member: bool = row.get(1)?;
-        // 临时访客不关联到借出的账号，也不暴露内部主体标识。
-        let guest_puuid = id
-            .strip_prefix("guest:")
-            .filter(|p| !member && valid_capture_account(p))
-            .map(str::to_owned);
-        Ok(PlayerMatchup {
-            player_id: member.then_some(id),
-            guest_puuid,
-            display_name: row.get(2)?,
-            ally: stats(db::read_count(row, 3)?, db::read_count(row, 4)?),
-            enemy: stats(db::read_count(row, 5)?, db::read_count(row, 6)?),
-        })
-    })?;
+    let players = if season_id == Some(0) {
+        Vec::new()
+    } else {
+        db::rows(
+            db,
+            MATCHUPS_SQL,
+            params![current.id, puuid, season_id],
+            |row| {
+                let id: String = row.get(0)?;
+                let member: bool = row.get(1)?;
+                // 临时访客不关联到借出的账号，也不暴露内部主体标识。
+                let guest_puuid = id
+                    .strip_prefix("guest:")
+                    .filter(|p| !member && valid_capture_account(p))
+                    .map(str::to_owned);
+                Ok(PlayerMatchup {
+                    player_id: member.then_some(id),
+                    guest_puuid,
+                    display_name: row.get(2)?,
+                    ally: stats(db::read_count(row, 3)?, db::read_count(row, 4)?),
+                    enemy: stats(db::read_count(row, 5)?, db::read_count(row, 6)?),
+                })
+            },
+        )?
+    };
     Ok(MatchupsResponse {
+        season_id,
         run_id: current.id,
         rule_version: current.rule,
         roster_revision: current.roster_revision,
@@ -133,7 +151,10 @@ const CUSTOM_SEATS: &str = "
     LEFT JOIN guest_names g ON g.subject_id=i.subject_id";
 
 const CUSTOM_SCOPE: &str = "m.game_type='CUSTOM_GAME' COLLATE NOCASE AND m.game_creation_ms>=?3
-    AND (?2 IS NULL OR json_extract(d.decision_json,'$.status')=?2)";
+    AND (?2 IS NULL OR json_extract(d.decision_json,'$.status')=?2)
+    AND (?8 IS NULL OR EXISTS (SELECT 1 FROM match_season_assignments a
+        WHERE a.run_id=d.run_id AND a.platform_id=m.platform_id AND a.game_id=m.game_id
+          AND a.season_id=?8))";
 
 fn custom_sql(search: bool) -> String {
     // 无关键词时先分页，只为当前页补名。搜索时从已发布的纠正表筛出查询范围内的访客。
@@ -178,11 +199,13 @@ fn custom_sql(search: bool) -> String {
         ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC LIMIT ?5 OFFSET ?6
     )
     SELECT total, m.raw_detail_json, d.decision_json,
-           (SELECT json_group_object(slot,name) FROM ({CUSTOM_SEATS}))
+           (SELECT json_group_object(slot,name) FROM ({CUSTOM_SEATS})), a.season_id
     FROM (SELECT count(*) AS total {filter})
     LEFT JOIN page ON true
     LEFT JOIN matches m ON m.rowid=page.mid
     LEFT JOIN match_decisions d ON d.rowid=page.did
+    LEFT JOIN match_season_assignments a ON a.run_id=d.run_id
+        AND a.platform_id=d.platform_id AND a.game_id=d.game_id
     ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC"
     )
 }
@@ -205,6 +228,12 @@ pub fn custom_matches(db: &Connection, query: CustomMatchQuery) -> Result<Custom
         RatingStatus::Review => "review",
     });
     let since_ms = query.since_ms.unwrap_or(i64::MIN);
+    let all_seasons = query.season_id == Some(-1);
+    let season_id = if all_seasons {
+        None
+    } else {
+        crate::seasons::scope(db, &current.id, query.season_id)?
+    };
     let mut stmt = db.prepare_cached(&custom_sql(!keyword.is_empty()))?;
     let mut rows = stmt.query(params![
         current.id,
@@ -213,7 +242,8 @@ pub fn custom_matches(db: &Connection, query: CustomMatchQuery) -> Result<Custom
         keyword,
         db::sql_count(page_size)?,
         offset,
-        WHITESPACE
+        WHITESPACE,
+        season_id,
     ])?;
     let mut total_matches = 0;
     let mut matches = Vec::new();
@@ -225,9 +255,10 @@ pub fn custom_matches(db: &Connection, query: CustomMatchQuery) -> Result<Custom
         let game: MatchIngestPayload = serde_json::from_str(&raw)?;
         let decision: MatchDecision = serde_json::from_str(&row.get::<_, String>(2)?)?;
         let names: HashMap<i32, String> = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        matches.push(summary(game, decision.status, names));
+        matches.push(summary(game, decision.status, names, row.get(4)?));
     }
     Ok(CustomMatchesResponse {
+        season_id: if all_seasons { Some(-1) } else { season_id },
         run_id: current.id,
         rule_version: current.rule,
         roster_revision: current.roster_revision,
@@ -242,6 +273,7 @@ fn summary(
     game: MatchIngestPayload,
     status: RatingStatus,
     mut names: HashMap<i32, String>,
+    season_id: Option<i64>,
 ) -> CustomMatchSummary {
     let mut blue = Vec::new();
     let mut red = Vec::new();
@@ -278,6 +310,7 @@ fn summary(
         winning_team = None;
     }
     CustomMatchSummary {
+        season_id,
         platform_id: game.platform_id,
         game_id: game.game_id,
         game_creation_ms: game.game_creation_ms,
@@ -301,6 +334,7 @@ mod tests {
             include_str!("../migrations/001_init.sql"),
             include_str!("../migrations/002_rating_v2.sql"),
             include_str!("../migrations/003_client_accounts.sql"),
+            include_str!("../migrations/005_seasons.sql"),
         ] {
             db.execute_batch(migration).unwrap();
         }
@@ -352,6 +386,161 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn season_readers_use_published_scope_and_keep_lobby_on_current_season() -> Result<()> {
+        use crate::{lobby, service};
+
+        let db = db::Database::open(std::path::Path::new(":memory:"))?;
+        db.run(|db| {
+            let run = db::active(db)?;
+            let plan = [0, 1, 2].map(|id| Season {
+                id,
+                start_ms: id * 1_000_000,
+                end_ms: (id < 2).then_some((id + 1) * 1_000_000),
+                min_duration_secs: 420,
+                ..Default::default()
+            });
+            crate::seasons::store_schedule(db, &run.id, &plan)?;
+            for (id, puuid) in [("a", "account-a"), ("b", "account-b"), ("c", "account-c"), ("d", "account-d")] {
+                db.execute(
+                    "INSERT INTO rating_subjects VALUES(?1,?2,1,?2,'',0,0)",
+                    params![run.id, id],
+                )?;
+                let account = PlayerAccount { puuid: puuid.into(), ..Default::default() };
+                db.execute(
+                    "INSERT INTO subject_accounts VALUES(?1,?2,?3,?4)",
+                    params![run.id, puuid, id, serde_json::to_string(&account)?],
+                )?;
+                for (season, score) in [(1, 1600), (2, 1550)] {
+                    let rating = PlayerRating {
+                        display_score: score,
+                        mu: 25.0,
+                        sigma: 8.0,
+                        games_count: 1,
+                        ..Default::default()
+                    };
+                    let stats = PlayerStats { games_count: 1, ..Default::default() };
+                    let rating_json = serde_json::to_string(&rating)?;
+                    let stats_json = serde_json::to_string(&stats)?;
+                    db.execute(
+                        "INSERT INTO season_rating_snapshots VALUES(?1,?2,?3,?4,?5)",
+                        params![run.id, season, id, rating_json, stats_json],
+                    )?;
+                    if season == 2 {
+                        db.execute(
+                            "INSERT INTO rating_snapshots VALUES(?1,?2,?3,?4)",
+                            params![run.id, id, rating_json, stats_json],
+                        )?;
+                    }
+                }
+            }
+            for season in 0..=2_i64 {
+                let game_id = season + 10;
+                let game = MatchIngestPayload {
+                    platform_id: "CN".into(),
+                    game_id,
+                    game_creation_ms: season * 1_000_000 + 10,
+                    game_duration: 420,
+                    game_mode: "KIWI".into(),
+                    game_type: "CUSTOM_GAME".into(),
+                    participants: [("account-a", 100), ("account-b", if season == 2 { 200 } else { 100 })]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (puuid, team_id))| IngestParticipant {
+                            participant_id: i as i32 + 1, puuid: puuid.into(), team_id,
+                            champion_id: game_id as i32, win: team_id == 100,
+                            ..Default::default()
+                        }).collect(),
+                    ..Default::default()
+                };
+                let raw = serde_json::to_string(&game)?;
+                db.execute(
+                    "INSERT INTO matches(platform_id,game_id,game_creation_ms,game_duration,game_mode,
+                        game_type,queue_id,map_id,created_at,raw_detail_json)
+                     VALUES('CN',?1,?2,420,'KIWI','CUSTOM_GAME',3270,12,0,?3)",
+                    params![game_id, game.game_creation_ms, raw],
+                )?;
+                db.execute("INSERT INTO match_revisions VALUES(?1,'CN',?1,?2,0,1)", params![game_id, raw])?;
+                let decision = MatchDecision {
+                    status: if season == 0 { RatingStatus::Archived } else { RatingStatus::Rated },
+                    ..Default::default()
+                };
+                db.execute(
+                    "INSERT INTO match_decisions VALUES(?1,'CN',?2,?2,?3,NULL,0,'{}',?4)",
+                    params![run.id, game_id, serde_json::to_string(&decision)?, season > 0],
+                )?;
+                crate::seasons::assign(db, &run.id, &game)?;
+                for (seat, subject) in game.participants.iter().zip(["a", "b"]) {
+                    db.execute(
+                        "INSERT INTO match_participants VALUES('CN',?1,?2,?3,?4,?5,?6,?7,1,0,0,0,0)",
+                        params![game_id, seat.participant_id, seat.puuid, subject, seat.team_id, seat.champion_id, seat.win],
+                    )?;
+                    if season > 0 {
+                        db.execute(
+                            "INSERT INTO rating_events VALUES(?1,'CN',?2,?3,?4,
+                                '{\"scoreBefore\":1500,\"scoreAfter\":1530,\"delta\":30}')",
+                            params![run.id, game_id, seat.participant_id, subject],
+                        )?;
+                    }
+                }
+            }
+
+            let historical = db::standings(db, 1)?;
+            assert_eq!(historical.season_id, Some(1));
+            assert_eq!((historical.total_matches, historical.valid_matches), (1, 1));
+            assert_eq!(historical.players[0].rating.display_score, 1600);
+            assert!(db::standings(db, 0).is_err());
+            assert_eq!(db::roster(db)?.players[0].rating.display_score, 1550);
+
+            for (selected, expected) in [(None, 2), (Some(1), 1), (Some(0), 0)] {
+                let record = service::record(db, "account-a", service::RecordQuery {
+                    season_id: selected, ..Default::default()
+                })?;
+                assert_eq!(record.season_id, Some(expected));
+                assert_eq!(record.total_matches, 1);
+                assert_eq!(record.matches[0].game_id, expected + 10);
+                assert_eq!(record.matches[0].season_id, Some(expected));
+                assert_eq!(record.champion_counts[0].champion_id, expected as i32 + 10);
+                assert_eq!(record.entries.len(), usize::from(expected > 0));
+                assert_eq!(record.samples[1].stats.games_count, usize::from(expected > 0));
+                if expected == 0 {
+                    assert_eq!(record.player.rating, PlayerRating::default());
+                    assert_eq!(record.matches[0].score_after, None);
+                }
+            }
+            let recap = service::detail(db, "CN", 10, AuthRole::Admin)?;
+            assert_eq!(recap.season_id, Some(0));
+            assert_eq!(recap.estimated_end_ms, Some(420_010));
+            assert!(recap.decision.prediction.is_none());
+            assert!(recap.deltas.iter().all(|delta| delta.score_after.is_none()));
+
+            let previous = matchups_for(db, "account-a", Some(1))?;
+            let current = matchups_for(db, "account-a", None)?;
+            assert_eq!((previous.players[0].ally.games, previous.players[0].enemy.games), (1, 0));
+            assert_eq!((current.players[0].ally.games, current.players[0].enemy.games), (0, 1));
+            assert!(matchups_for(db, "account-a", Some(0))?.players.is_empty());
+
+            for (season_id, expected) in [(Some(0), vec![0]), (None, vec![2]), (Some(-1), vec![2, 1, 0])] {
+                let history = custom_matches(db, CustomMatchQuery {
+                    season_id, keyword: "a".into(), ..Default::default()
+                })?;
+                assert_eq!(history.total_matches, expected.len());
+                assert_eq!(history.matches.iter().filter_map(|m| m.season_id).collect::<Vec<_>>(), expected);
+            }
+
+            let balance = lobby::balance(db, BalanceRequest {
+                members: ["account-a", "account-b", "account-c", "account-d"].into_iter()
+                    .map(|puuid| LobbyMemberQuery { puuid: puuid.into(), ..Default::default() }).collect(),
+                run_id: run.id,
+                roster_revision: run.roster_revision,
+                ..Default::default()
+            })?;
+            assert!(balance.plans.iter().all(|plan| plan.repeat_cost == 0));
+            assert!(balance.plans.iter().all(|plan| plan.blue.mean_score == 1550.0));
+            Ok(())
+        }).await
+    }
+
     #[test]
     fn repeated_guest_search_scales_linearly_and_shares_the_lookup_with_the_page() {
         use rusqlite::StatementStatus::{Sort, VmStep};
@@ -384,7 +573,16 @@ mod tests {
             let mut stmt = db.prepare(&custom_sql(true)).unwrap();
             let total = stmt
                 .query_row(
-                    params!["run", None::<String>, 0, "nomatch", 1, 0, WHITESPACE],
+                    params![
+                        "run",
+                        None::<String>,
+                        0,
+                        "nomatch",
+                        1,
+                        0,
+                        WHITESPACE,
+                        None::<i64>
+                    ],
                     |r| r.get::<_, i64>(0),
                 )
                 .unwrap();
@@ -401,7 +599,16 @@ mod tests {
             previous = steps;
             let (count, names) = stmt
                 .query_row(
-                    params!["run", None::<String>, 0, "visitor#42", 1, 1, WHITESPACE],
+                    params![
+                        "run",
+                        None::<String>,
+                        0,
+                        "visitor#42",
+                        1,
+                        1,
+                        WHITESPACE,
+                        None::<i64>
+                    ],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(3)?)),
                 )
                 .unwrap();
@@ -412,7 +619,7 @@ mod tests {
             let mut browse = db.prepare(&custom_sql(false)).unwrap();
             let names = browse
                 .query_row(
-                    params!["run", None::<String>, 0, "", 1, 0, WHITESPACE],
+                    params!["run", None::<String>, 0, "", 1, 0, WHITESPACE, None::<i64>],
                     |r| r.get::<_, String>(3),
                 )
                 .unwrap();

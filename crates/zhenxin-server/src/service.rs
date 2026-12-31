@@ -444,8 +444,18 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
     if req.matches.len() > 1000 {
         return Err(ApiError::Bad("单次上传最多 1000 场".into()));
     }
+    let at = now();
+    crate::seasons::advance(db, at)?;
+    let current = active(db)?;
+    let schedule = crate::seasons::load(db, &current.id)?;
+    let current_season = schedule.last().map(|s| s.id);
     for g in &mut req.matches {
         validate(g)?;
+        if current_season.is_some() && g.estimated_end_ms() > at {
+            return Err(ApiError::Bad(
+                "推算结束时间晚于服务器当前时间，请稍后重新同步".into(),
+            ));
+        }
     }
     req.matches.sort_by(|a, b| {
         (a.game_creation_ms, a.game_id, &a.platform_id).cmp(&(
@@ -454,9 +464,32 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
             &b.platform_id,
         ))
     });
-    let current = active(db)?;
+    // 先按上传处理顺序合并同批证据。不能让两份相互矛盾的首报触发自动联动。
+    let mut conflicts = HashSet::new();
+    if current_season.is_some() {
+        let mut seen = HashMap::new();
+        for game in &req.matches {
+            let key = (game.platform_id.as_str(), game.game_id);
+            match seen.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(std::borrow::Cow::Borrowed(game));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    match capture::merge(entry.get(), game) {
+                        MergeResult::Conflict(_) => {
+                            conflicts.insert((game.platform_id.clone(), game.game_id));
+                        }
+                        MergeResult::Enriched(g) | MergeResult::ScoringChange(g) => {
+                            entry.insert(std::borrow::Cow::Owned(g));
+                        }
+                        MergeResult::Unchanged => {}
+                    }
+                }
+            }
+        }
+    }
     let legacy = current.rule == LEGACY;
-    let cfg = if legacy {
+    let mut cfg = if legacy {
         publication::candidate_config(db)?
     } else {
         rule(db, &current.rule)?
@@ -470,12 +503,15 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
         })
         .collect();
     let cutoff:Option<(i64,i64,String)>=db.query_row("SELECT m.game_creation_ms,m.game_id,m.platform_id FROM match_decisions d JOIN matches m USING(platform_id,game_id)
-       WHERE d.run_id=?1 AND d.rated=1 ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC LIMIT 1",[&current.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+       LEFT JOIN match_season_assignments a USING(run_id,platform_id,game_id)
+       WHERE d.run_id=?1 AND d.rated=1 AND (?2 IS NULL OR a.season_id=?2)
+       ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC LIMIT 1",params![current.id,current_season],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let mut result = IngestResponse {
         received: req.matches.len(),
         ..Default::default()
     };
     let mut automatic = false;
+    let mut historical = false;
     let mut refresh_stats = HashSet::new();
     // 同一请求中的重复战报不是额外的采集尝试。
     let mut timeline_attempts = HashSet::new();
@@ -579,16 +615,35 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
             registered: false,
             overrides: HashMap::new(),
         };
+        let season = current_season.map(|_| season_for(&schedule, input.game.estimated_end_ms()));
+        if let Some(id) = season {
+            cfg.min_duration_secs = schedule
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or(ApiError::Internal)?
+                .min_duration_secs;
+        }
         check_registration(db, &mut input, &ids, &accounts, &cfg)?;
         let g = &input.game;
+        if season == Some(0) {
+            let recap = scoring::preseason_game(&input, &accounts, &ids, &cfg);
+            publication::save_game(db, &current.id, revision, &input, &recap, false)?;
+            publication::bump(db)?;
+            continue;
+        }
         let decision = scoring::inspect(&input, &accounts, &ids, &cfg);
+        let old_season = season < current_season;
+        let conflicting_reports = conflicts.contains(&key);
         if decision.status == RatingStatus::Rated
             && !legacy
-            && cutoff
-                .as_ref()
-                .is_none_or(|k| (g.game_creation_ms, g.game_id, &g.platform_id) > (k.0, k.1, &k.2))
+            && !conflicting_reports
+            && (old_season
+                || cutoff.as_ref().is_none_or(|k| {
+                    (g.game_creation_ms, g.game_id, &g.platform_id) > (k.0, k.1, &k.2)
+                }))
         {
             automatic = true;
+            historical |= old_season;
             result.valid_custom += 1;
             continue;
         }
@@ -600,6 +655,8 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
                 "system",
                 if legacy {
                     "等待 V2 迁移发布"
+                } else if conflicting_reports {
+                    "同批首报存在冲突，须管理员核对"
                 } else {
                     "早于或等于最后一次正式结算，须重放历史"
                 },
@@ -634,7 +691,11 @@ pub fn ingest(db: &Connection, mut req: IngestRequest) -> Result<IngestResponse>
         publication::save_game(db, &current.id, revision, &input, &computed, legacy)?;
     }
     if automatic {
-        rating_jobs::automatic(db)?;
+        if historical {
+            rating_jobs::automatic_reason(db, "首次收到合格的旧赛季战报，联动重算后续赛季")?;
+        } else {
+            rating_jobs::automatic(db)?;
+        }
         result.recomputed = true;
     } else if result.inserted > 0 || result.updated_existing > 0 {
         publication::refresh_stats(db, &current.id, &refresh_stats)?;
@@ -691,7 +752,15 @@ pub fn set_override(
             .iter()
             .map(|p| p.id.clone())
             .collect::<Vec<_>>();
-        let d = scoring::inspect(g, &input.accounts, &ids, &input.config);
+        let mut cfg = input.config.clone();
+        let season_id = season_for(&input.seasons, g.game.estimated_end_ms());
+        if let Some(season) = input.seasons.iter().find(|s| s.id == season_id) {
+            if season.id == 0 {
+                return Err(ApiError::Bad("预赛季战报不能改为正式计分局".into()));
+            }
+            cfg.min_duration_secs = season.min_duration_secs;
+        }
+        let d = scoring::inspect(g, &input.accounts, &ids, &cfg);
         if d.status != RatingStatus::Rated {
             return Err(ApiError::Bad(format!(
                 "不符合计分硬条件：{}",
@@ -772,11 +841,36 @@ pub fn detail(
 ) -> Result<MatchDetailResponse> {
     let p = lobby::platform(platform)?;
     let current = active(db)?;
-    let (raw,decision,manual): (String,Option<String>,Option<bool>) = db.query_row(
-        "SELECT m.raw_detail_json,d.decision_json,m.manual_override FROM matches m LEFT JOIN match_decisions d
-         ON d.run_id=?1 AND d.platform_id=m.platform_id AND d.game_id=m.game_id WHERE m.platform_id=?2 AND m.game_id=?3",
-         params![current.id,p,game],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or(ApiError::Missing)?;
+    let (raw, decision, manual, season_id, estimated_end_ms) = db
+        .query_row(
+            "SELECT m.raw_detail_json,d.decision_json,m.manual_override,a.season_id,a.ended_ms
+         FROM matches m LEFT JOIN match_decisions d
+           ON d.run_id=?1 AND d.platform_id=m.platform_id AND d.game_id=m.game_id
+         LEFT JOIN match_season_assignments a
+           ON a.run_id=d.run_id AND a.platform_id=d.platform_id AND a.game_id=d.game_id
+         WHERE m.platform_id=?2 AND m.game_id=?3",
+            params![current.id, p, game],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<bool>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(ApiError::Missing)?;
     let match_data: MatchIngestPayload = serde_json::from_str(&raw)?;
+    let estimated_end_ms = estimated_end_ms.unwrap_or_else(|| match_data.estimated_end_ms());
+    // 审核中的战报也标注归属，但已发布的归属始终以批次为准。
+    let season_id = if season_id.is_some() {
+        season_id
+    } else {
+        let plan = crate::seasons::load(db, &current.id)?;
+        (!plan.is_empty()).then(|| season_for(&plan, estimated_end_ms))
+    };
     let mut decision: MatchDecision = if let Some(raw) = decision {
         serde_json::from_str(&raw)?
     } else {
@@ -798,6 +892,15 @@ pub fn detail(
         }
         d
     };
+    if season_id == Some(0) {
+        if decision.status == RatingStatus::Rated {
+            decision.status = RatingStatus::Archived;
+        }
+        decision.prediction = None;
+        if !decision.reason_codes.iter().any(|c| c == "PRESEASON") {
+            decision.reason_codes.push("PRESEASON".into());
+        }
+    }
     if pending_game(db, &p, game)? && !decision.reason_codes.iter().any(|c| c == "PENDING_HISTORY")
     {
         decision.reason_codes.push("PENDING_HISTORY".into());
@@ -821,11 +924,13 @@ pub fn detail(
         });
         d.display_name=name;
         d.contribution=contribution.map(|s|serde_json::from_str(&s)).transpose()?;
-        if !d.is_roster_member && role!=AuthRole::Admin {
+        if season_id == Some(0) || (!d.is_roster_member && role!=AuthRole::Admin) {
             d.event=None;
             d.score_before=None;
             d.score_after=None;
             d.delta=None;
+        }
+        if !d.is_roster_member && role!=AuthRole::Admin {
             d.subject_id.clear();
         }
         deltas.insert(slot,d);
@@ -836,6 +941,8 @@ pub fn detail(
         .map(|p| deltas.remove(&p.participant_id).ok_or(ApiError::Internal))
         .collect::<Result<Vec<_>>>()?;
     Ok(MatchDetailResponse {
+        season_id,
+        estimated_end_ms: season_id.map(|_| estimated_end_ms),
         run_id: current.id,
         rule_version: current.rule,
         roster_revision: current.roster_revision,
@@ -851,6 +958,8 @@ pub fn detail(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct RecordQuery {
+    #[serde(alias = "seasonId")]
+    pub season_id: Option<i64>,
     #[serde(alias = "championId")]
     pub champion_id: Option<i32>,
     pub page: Option<usize>,
@@ -862,7 +971,8 @@ pub struct RecordQuery {
 
 pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRecordResponse> {
     let current = active(db)?;
-    let player = player(db, key)?;
+    let season_id = crate::seasons::scope(db, &current.id, query.season_id)?;
+    let player = player_for(db, &current, key, season_id)?;
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let limit = sql_count(page_size)?;
@@ -874,24 +984,28 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         "SELECT count(*) FROM (
            SELECT DISTINCT t.platform_id,t.game_id FROM match_participants t
            JOIN match_decisions d ON d.run_id=?3 AND d.platform_id=t.platform_id AND d.game_id=t.game_id
+           LEFT JOIN match_season_assignments a ON a.run_id=d.run_id AND a.platform_id=d.platform_id AND a.game_id=d.game_id
            WHERE t.resolved_player_id=?1 AND (?2 IS NULL OR t.champion_id=?2) AND (?4=0 OR d.rated=1)
+             AND (?5 IS NULL OR a.season_id=?5)
          )",
-        params![player.id, query.champion_id, current.id, query.rated_only],
+        params![player.id, query.champion_id, current.id, query.rated_only, season_id],
         |r| read_count(r, 0),
     )?;
     // 能力和贡献只取目标槽位，荣誉复用已读出的整份原始战报。
     let mut stmt = db.prepare_cached(
         "WITH page AS (
-           SELECT t.platform_id,t.game_id,min(t.participant_id) AS participant_id,m.game_creation_ms
+           SELECT t.platform_id,t.game_id,min(t.participant_id) AS participant_id,m.game_creation_ms,a.season_id
            FROM match_participants t JOIN matches m USING(platform_id,game_id)
            JOIN match_decisions d ON d.run_id=?5 AND d.platform_id=t.platform_id AND d.game_id=t.game_id
+           LEFT JOIN match_season_assignments a ON a.run_id=d.run_id AND a.platform_id=d.platform_id AND a.game_id=d.game_id
            WHERE t.resolved_player_id=?1 AND (?2 IS NULL OR t.champion_id=?2) AND (?6=0 OR d.rated=1)
+             AND (?7 IS NULL OR a.season_id=?7)
            GROUP BY t.platform_id,t.game_id
            ORDER BY m.game_creation_ms DESC,t.game_id DESC,t.platform_id DESC LIMIT ?3 OFFSET ?4
          )
          SELECT m.raw_detail_json,p.participant_id,d.decision_json,d.manual_override,
                 json_extract(e.delta_json,'$.delta'),json_extract(e.delta_json,'$.scoreAfter'),
-                json_extract(c.contribution_json,'$.score'),json_extract(c.contribution_json,'$.badge')
+                json_extract(c.contribution_json,'$.score'),json_extract(c.contribution_json,'$.badge'),p.season_id
          FROM page p JOIN matches m USING(platform_id,game_id)
          JOIN match_decisions d ON d.run_id=?5 AND d.platform_id=p.platform_id AND d.game_id=p.game_id
          LEFT JOIN rating_events e USING(run_id,platform_id,game_id,participant_id)
@@ -905,6 +1019,7 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         offset,
         current.id,
         query.rated_only,
+        season_id,
     ])?;
     let mut matches = Vec::new();
     while let Some(row) = page_rows.next()? {
@@ -921,6 +1036,7 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
             .find(|p| p.participant_id == slot)
             .ok_or(ApiError::Internal)?;
         matches.push(PlayerMatchSummary {
+            season_id: row.get(8)?,
             platform_id: game.platform_id,
             game_id: game.game_id,
             game_creation_ms: game.game_creation_ms,
@@ -932,8 +1048,16 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
             is_valid_custom: d.status == RatingStatus::Rated,
             rating_status: d.status,
             manual_override: row.get(3)?,
-            delta: row.get(4)?,
-            score_after: row.get(5)?,
+            delta: if season_id == Some(0) {
+                None
+            } else {
+                row.get(4)?
+            },
+            score_after: if season_id == Some(0) {
+                None
+            } else {
+                row.get(5)?
+            },
             contribution_score: row.get(6)?,
             badge: row.get(7)?,
             pending_publication,
@@ -950,21 +1074,28 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
          FROM rating_events e JOIN match_decisions d USING(run_id,platform_id,game_id)
          JOIN matches m USING(platform_id,game_id) JOIN match_participants t USING(platform_id,game_id,participant_id)
          WHERE e.run_id=?1 AND e.subject_id=?2 AND (?3 IS NULL OR t.champion_id=?3)
+           AND (?4 IS NULL OR (?4>0 AND EXISTS (SELECT 1 FROM match_season_assignments a
+                WHERE a.run_id=e.run_id AND a.platform_id=e.platform_id AND a.game_id=e.game_id AND a.season_id=?4)))
          ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC",
-        params![current.id,player.id,query.champion_id],
+        params![current.id,player.id,query.champion_id,season_id],
         |r|Ok(RatingEntry {
             platform_id:r.get(0)?,game_id:r.get(1)?,game_creation_ms:r.get(2)?,champion_id:r.get(3)?,
             win:r.get(4)?,kills:r.get(5)?,deaths:r.get(6)?,assists:r.get(7)?,score_before:r.get(8)?,
             score_after:r.get(9)?,delta:r.get(10)?,contribution_score:r.get(11)?,matched_roster_count:read_count(r,12)?,
         }),
     )?;
-    let recent = publication::rated_history(
-        db,
-        &current.id,
-        &player.id,
-        query.champion_id,
-        if query.champion_id.is_none() { 100 } else { -1 },
-    )?;
+    let recent = if season_id == Some(0) {
+        Vec::new()
+    } else {
+        publication::rated_history_for(
+            db,
+            &current.id,
+            &player.id,
+            query.champion_id,
+            if query.champion_id.is_none() { 100 } else { -1 },
+            season_id,
+        )?
+    };
     let samples = [0, 100, 50, 20]
         .into_iter()
         .map(|limit| {
@@ -989,9 +1120,11 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         "SELECT champion_id,count(*) AS cnt FROM (
            SELECT DISTINCT t.platform_id,t.game_id,t.champion_id FROM match_participants t
            JOIN match_decisions d ON d.run_id=?2 AND d.platform_id=t.platform_id AND d.game_id=t.game_id
+           LEFT JOIN match_season_assignments a ON a.run_id=d.run_id AND a.platform_id=d.platform_id AND a.game_id=d.game_id
            WHERE t.resolved_player_id=?1 AND t.champion_id>0 AND (?3=0 OR d.rated=1)
+             AND (?4 IS NULL OR a.season_id=?4)
          ) GROUP BY champion_id ORDER BY cnt DESC,champion_id",
-        params![player.id, current.id, query.rated_only],
+        params![player.id, current.id, query.rated_only, season_id],
         |r| {
             Ok(ChampionCount {
                 champion_id: r.get(0)?,
@@ -1000,6 +1133,7 @@ pub fn record(db: &Connection, key: &str, query: RecordQuery) -> Result<PlayerRe
         },
     )?;
     Ok(PlayerRecordResponse {
+        season_id,
         run_id: current.id,
         rule_version: current.rule,
         roster_revision: current.roster_revision,
@@ -1066,10 +1200,12 @@ pub fn reviews(db: &Connection) -> Result<Vec<ReviewItem>> {
         let proximity=db.query_row("SELECT count(DISTINCT e.subject_id) AS overlap,abs(m.game_creation_ms-?4) AS ms
            FROM rating_events e JOIN matches m USING(platform_id,game_id)
            WHERE e.run_id=?1 AND e.platform_id=?2 AND e.game_id!=?3 AND m.game_creation_ms BETWEEN ?4-5400000 AND ?4+5400000
+           AND (?5 IS NULL OR (?5>0 AND EXISTS (SELECT 1 FROM match_season_assignments a
+               WHERE a.run_id=e.run_id AND a.platform_id=e.platform_id AND a.game_id=e.game_id AND a.season_id=?5)))
            AND e.subject_id IN (SELECT coalesce(i.subject_id,t.resolved_player_id,'guest:'||t.puuid) FROM match_participants t
                 LEFT JOIN match_identity_overrides i USING(platform_id,game_id,participant_id)
                 WHERE t.platform_id=?2 AND t.game_id=?3)
-           GROUP BY e.game_id HAVING overlap>=8 ORDER BY overlap DESC,ms ASC,e.game_id DESC LIMIT 1",params![current.id,p,g,start],
+           GROUP BY e.game_id HAVING overlap>=8 ORDER BY overlap DESC,ms ASC,e.game_id DESC LIMIT 1",params![current.id,p,g,start,detail.season_id],
            |r|Ok((read_count(r,0)?,r.get::<_,i64>(1)?))).optional()?;
         let mut reason = d.explanation();
         if let Some(c) = conflict {

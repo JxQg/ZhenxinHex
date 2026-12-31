@@ -191,6 +191,7 @@ pub fn resolve(db: &Connection, req: LobbyResolveRequest) -> Result<LobbyResolve
     }
     let current = active(db)?;
     let config = db::rule(db, &current.rule)?;
+    let preseason = crate::seasons::scope(db, &current.id, None)? == Some(0);
     let profiles = db::profiles(db, &current.id)?;
     let owners: HashMap<_, _> = profiles
         .iter()
@@ -209,7 +210,9 @@ pub fn resolve(db: &Connection, req: LobbyResolveRequest) -> Result<LobbyResolve
                 |(_, a)| label(&a.game_name, &a.tag_line),
             );
         }
-        let r = if let Some((p, _)) = owner {
+        let r = if preseason {
+            scoring::initial(&config)
+        } else if let Some((p, _)) = owner {
             p.rating.clone()
         } else {
             guest
@@ -267,6 +270,7 @@ pub(crate) fn balance_with_accounts(
         return Err(ApiError::Bad("分组仅接受 2～10 个完整账号".into()));
     }
     let cfg = db::rule(db, &current.rule)?;
+    let season_id = crate::seasons::scope(db, &current.id, None)?;
     let mut resolved = resolve(
         db,
         LobbyResolveRequest {
@@ -288,7 +292,9 @@ pub(crate) fn balance_with_accounts(
             m.player_id = Some(p.id.clone());
             m.display_name.clone_from(&p.display_name);
             m.is_roster_member = true;
-            (m.score, m.mu, m.sigma) = (p.rating.display_score, p.rating.mu, p.rating.sigma);
+            if season_id != Some(0) {
+                (m.score, m.mu, m.sigma) = (p.rating.display_score, p.rating.mu, p.rating.sigma);
+            }
         }
     }
     let mut keys = HashMap::new();
@@ -347,7 +353,10 @@ pub(crate) fn balance_with_accounts(
     let mut last = None;
     for (p,g,id,team) in rows(db,"SELECT e.platform_id,e.game_id,e.subject_id,t.team_id FROM rating_events e
         JOIN matches m USING(platform_id,game_id) JOIN match_participants t USING(platform_id,game_id,participant_id)
-        WHERE e.run_id=?1 ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC,t.participant_id",[&current.id],
+        WHERE e.run_id=?1 AND (?2 IS NULL OR (?2>0 AND EXISTS (
+            SELECT 1 FROM match_season_assignments a WHERE a.run_id=e.run_id
+              AND a.platform_id=e.platform_id AND a.game_id=e.game_id AND a.season_id=?2
+        ))) ORDER BY m.game_creation_ms DESC,m.game_id DESC,m.platform_id DESC,t.participant_id",params![current.id,season_id],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i32>(3)?)))? {
         if !requested.contains(id.as_str()){continue;}
         let game=(p,g);

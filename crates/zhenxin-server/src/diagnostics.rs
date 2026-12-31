@@ -14,8 +14,8 @@ use std::{
     path::Path,
 };
 use zhenxin_core::{
-    ContributionQuality, IngestParticipant, MatchIngestPayload, PlayerProfile, RatingAlgorithm,
-    RatingStatus, ScoringConfig,
+    season_for, ContributionQuality, IngestParticipant, MatchIngestPayload, PlayerProfile,
+    PlayerRating, RatingAlgorithm, RatingStatus, ScoringConfig,
 };
 
 /// A consistent single-file copy only. immutable prevents even SQLite's read-only WAL
@@ -112,15 +112,82 @@ fn audit_copy(path: &Path) -> Result<Value> {
         ..ScoringConfig::v3()
     };
     let (legacy_cfg, verification) = verify_legacy(&db)?;
+    // 对照实验仍以统一先验开始，只取当前正式季；真实的继承链另用正式输入复核。
+    let current = snapshot.seasons.last().map(|s| s.id);
+    let games = snapshot
+        .games
+        .into_iter()
+        .filter(|input| {
+            current.is_none_or(|id| {
+                id > 0 && season_for(&snapshot.seasons, input.game.estimated_end_ms()) == id
+            })
+        })
+        .collect::<Vec<_>>();
     let comparison = compare(
-        &snapshot.games,
+        &games,
         &snapshot.accounts,
         &snapshot.profiles,
         &v2_cfg,
         &v3_cfg,
         &legacy_cfg,
     )?;
-    Ok(json!({"schema":1,"v1_verification":verification,"comparison":comparison}))
+    let mut report = json!({"schema":1,"v1_verification":verification,"comparison":comparison});
+    if current.is_some() {
+        report["season_verification"] = verify_seasons(&db)?;
+    }
+    Ok(report)
+}
+
+/// 不信任保存的继承分，逐季从已批准战报重新计算。输出仅包含数字和布尔值。
+fn verify_seasons(db: &Connection) -> Result<Value> {
+    let run = db::active(db)?.id;
+    let input = publication::snapshot(db, db::scoring(db)?, false, None)?;
+    let mut replay = input.compute();
+    let mut reports = Vec::new();
+    let mut consistent = true;
+    let mut previous = HashMap::<String, PlayerRating>::new();
+    let wrong_assignments = crate::seasons::wrong_assignments(db, &run)?;
+    for season in &input.seasons {
+        let expected = replay.seasons.remove(&season.id).unwrap_or_default();
+        let mut saved: HashMap<_,_> = db::rows(db,
+            "SELECT subject_id,rating_json FROM season_rating_snapshots WHERE run_id=?1 AND season_id=?2",
+            rusqlite::params![run,season.id], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.into_iter().collect();
+        let mut inherited = 0;
+        let mut different = 0;
+        let mut opening_mismatches = 0;
+        for (id, rating) in &expected {
+            let prior = previous.get(id);
+            inherited += usize::from(prior.is_some_and(|r| scoring::can_inherit(id, r)));
+            let opening = prior.map_or(1500, |r| scoring::opening_score(id, r));
+            let Some(raw) = saved.remove(id) else {
+                // 旧季结束后才入册且该季没有比赛的玩家不要求补写旧快照。
+                different += usize::from(
+                    rating.games_count > 0 || Some(season.id) == input.seasons.last().map(|s| s.id),
+                );
+                continue;
+            };
+            let actual: PlayerRating = serde_json::from_str(&raw)?;
+            opening_mismatches += usize::from(actual.season_start_score != Some(opening));
+            different += usize::from(&actual != rating);
+        }
+        different += saved.len();
+        let events: usize = db.query_row(
+            "SELECT count(*) FROM rating_events e JOIN match_season_assignments a
+            USING(run_id,platform_id,game_id) WHERE e.run_id=?1 AND a.season_id=?2",
+            rusqlite::params![run, season.id],
+            |r| db::read_count(r, 0),
+        )?;
+        let expected_events: usize = expected.values().map(|r| r.games_count).sum();
+        consistent &= different == 0 && opening_mismatches == 0 && events == expected_events;
+        reports.push(
+            json!({"season":season.id,"rated_games":expected_events/10,"stored_events":events,
+            "inherited":inherited,"opening_mismatches":opening_mismatches,"different":different}),
+        );
+        previous = expected;
+    }
+    Ok(
+        json!({"consistent":consistent && wrong_assignments==0,"wrong_assignments":wrong_assignments,"seasons":reports}),
+    )
 }
 
 fn v2_baseline(db: &Connection, candidate: &ScoringConfig) -> Result<ScoringConfig> {

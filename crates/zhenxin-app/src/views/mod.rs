@@ -7,6 +7,7 @@ pub mod match_detail;
 pub mod record;
 pub mod room;
 pub mod roster;
+pub(crate) mod seasons;
 pub mod settings;
 
 use crate::theme::{DensityMetrics, Palette};
